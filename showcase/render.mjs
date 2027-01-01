@@ -6,22 +6,33 @@ const LOCALES = ["en", "pt-BR"]
 const OG_LOCALE = { en: "en_US", "pt-BR": "pt_BR" }
 
 // Runs before the stylesheet so a saved theme applies to the first paint. Without `data-theme`, the
-// page follows the system. `data-scripted` shows the controls, which are useless without this script.
+// page follows the system. `data-scripted` shows the switch, which is useless without this script.
+// Only a theme that differs from the system is saved. `unsaved` marks a choice the storage refused:
+// it stays on the page, even when the page cache brings it back.
 const THEME_SCRIPT = `(() => {
   const root = document.documentElement
   const system = matchMedia("(prefers-color-scheme: dark)")
   let mode = "system"
+  let unsaved = false
   const isDark = () => mode === "dark" || (mode === "system" && system.matches)
   const load = () => {
+    if (unsaved) return
     try {
       const saved = localStorage.getItem("theme")
       mode = saved === "light" || saved === "dark" ? saved : "system"
     } catch {}
   }
-  const sync = () => {
-    document.getElementById("theme")?.setAttribute("aria-checked", String(isDark()))
-    document.getElementById("theme-auto")?.setAttribute("aria-pressed", String(mode === "system"))
+  const save = () => {
+    try {
+      if (mode === "system") localStorage.removeItem("theme")
+      else localStorage.setItem("theme", mode)
+      unsaved = false
+    } catch {
+      unsaved = true
+    }
   }
+  const sync = () =>
+    document.getElementById("theme")?.setAttribute("aria-checked", String(isDark()))
   const apply = () => {
     if (mode === "system") delete root.dataset.theme
     else root.dataset.theme = mode
@@ -39,14 +50,12 @@ const THEME_SCRIPT = `(() => {
   root.dataset.scripted = ""
   document.addEventListener("DOMContentLoaded", sync)
   document.addEventListener("click", ({ target }) => {
-    const control = target.closest("#theme, #theme-auto")
-    if (!control) return
-    if (control.id === "theme-auto") mode = "system"
-    else mode = isDark() ? "light" : "dark"
+    if (!target.closest("#theme")) return
+    const dark = !isDark()
+    if (dark === system.matches) mode = "system"
+    else mode = dark ? "dark" : "light"
     applyAtOnce()
-    try {
-      localStorage.setItem("theme", mode)
-    } catch {}
+    save()
   })
   system.addEventListener("change", () => {
     if (mode === "system") applyAtOnce()
@@ -59,7 +68,7 @@ const THEME_SCRIPT = `(() => {
 })()`
 
 /**
- * @typedef {"nav" | "skip" | "language" | "dark" | "auto" | "present" | "results" | "technologies"} UiKey
+ * @typedef {"nav" | "skip" | "language" | "dark" | "present" | "results" | "technologies"} UiKey
  */
 
 /** @type {Record<"en" | "pt-BR", Record<UiKey, string>>} */
@@ -69,7 +78,6 @@ const UI = {
     skip: "Skip to content",
     language: "Language",
     dark: "Dark mode",
-    auto: "Auto: use system theme",
     present: "Present",
     results: "Results",
     technologies: "Technologies",
@@ -79,7 +87,6 @@ const UI = {
     skip: "Pular para o conteúdo",
     language: "Idioma",
     dark: "Modo escuro",
-    auto: "Auto: usar o tema do sistema",
     present: "Atual",
     results: "Resultados",
     technologies: "Tecnologias",
@@ -105,6 +112,14 @@ const externalHref = (value) => {
   return esc(value)
 }
 
+const channelHref = ({ kind, url }) => {
+  if (kind !== "email") return externalHref(url)
+  if (!/^mailto:[^\s@,?&]+@[^\s@,?&]+$/.test(url)) {
+    throw new Error("E-mail links must have a single address")
+  }
+  return esc(url)
+}
+
 const internalHref = (value) => {
   if (!/^(?:#|\/(?![/\\]))[^\s\\]*$/.test(value)) {
     throw new Error("Internal links must be relative to the root")
@@ -117,6 +132,21 @@ const linkHref = (value) => (/^[/#]/.test(value) ? internalHref(value) : externa
 const absolute = (route) => `${ORIGIN}${internalHref(route)}`
 
 const jsonForScript = (value) => JSON.stringify(value).replace(/</g, "\\u003c")
+
+const icon = (name, path) =>
+  `<svg class="${name}" viewBox="0 0 24 24" aria-hidden="true"><path d="${path}"/></svg>`
+
+const SUN = icon(
+  "sun",
+  "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"
+)
+const MOON = icon("moon", "M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z")
+const ARROW = icon("arrow", "M7 17 17 7M8 7h9v9")
+const CHANNEL_ICONS = {
+  linkedin: icon("kind", "M12 4.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7ZM5 20a7 7 0 0 1 14 0"),
+  github: icon("kind", "m8 7-5 5 5 5M16 7l5 5-5 5M13.5 5l-3 14"),
+  email: icon("kind", "M3 6h18v12H3ZM3 7l9 7 9-7"),
+}
 
 const cta = ({ label, href }) => `<a class="cta" href="${linkHref(href)}">${esc(label)}</a>`
 
@@ -209,17 +239,29 @@ const renderExperience = (data, locale) => {
 const renderProjects = (data, locale) =>
   hero("projects", data.pages.projects[locale].title) + projectCards(data, locale, "h2")
 
+/** What the visitor reads of the address, with a line break allowed after each slash. */
+const address = (url) =>
+  esc(url.replace(/^(?:https:\/\/(?:www\.)?|mailto:)/i, "").replace(/\/$/, "")).replaceAll(
+    "/",
+    "/<wbr>"
+  )
+
 const renderContact = (data, locale) => {
   const { title, copy, channelLabels } = data.pages.contact[locale]
-  const channels = data.site.channels[locale] ?? []
-  const list = each(
-    channels,
-    ({ kind, url }) => `<li><a href="${externalHref(url)}">${esc(channelLabels[kind])}</a></li>`
+  // The first channel is the highlighted one.
+  const channels = (data.site.channels[locale] ?? []).toSorted(
+    (a, b) => Number(b.kind === "linkedin") - Number(a.kind === "linkedin")
   )
-  return (
-    hero("contact", title) +
-    section(copy.heading, `<p>${esc(copy.body)}</p><ul class="channels">${list}</ul>`)
-  )
+  const list = each(channels, (channel) => {
+    const { kind, url } = channel
+    const arrow = kind === "email" ? "" : ARROW
+    return `<li><a href="${channelHref(channel)}">${CHANNEL_ICONS[kind]}<span><strong>${esc(channelLabels[kind])}</strong> <small>${address(url)}</small></span>${arrow}</a></li>`
+  })
+  return [
+    `<section class="hero"><h1 class="headline">${esc(title)}</h1><h2>${esc(copy.heading)}</h2>`,
+    `<div class="talk"><p>${esc(copy.body)}</p><ul class="channels">${list}</ul></div>`,
+    `${renderScene("contact")}</section>`,
+  ].join("")
 }
 
 const RENDERERS = {
@@ -285,23 +327,11 @@ const languageChip = (data, page, locale) => {
   return `<div class="language" role="group" aria-label="${UI[locale].language}">${items}</div>`
 }
 
-const icon = (name, path) =>
-  `<svg class="${name}" viewBox="0 0 24 24" aria-hidden="true"><path d="${path}"/></svg>`
+const themeSwitch = (ui) =>
+  `<button type="button" class="theme" id="theme" role="switch" aria-checked="false" aria-label="${ui.dark}"><span class="track"><span class="thumb">${SUN}${MOON}</span></span></button>`
 
-const SUN = icon(
-  "sun",
-  "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"
-)
-const MOON = icon("moon", "M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z")
-
-const themeControls = (ui) =>
-  [
-    `<div class="theme">`,
-    `<button type="button" id="theme" role="switch" aria-checked="false" aria-label="${ui.dark}"><span class="track"><span class="thumb">${SUN}${MOON}</span></span></button>`,
-    `<button type="button" id="theme-auto" aria-pressed="true" aria-label="${ui.auto}"><span class="check" aria-hidden="true">✓</span>Auto</button>`,
-    `</div>`,
-  ].join("")
-
+// The controls come before the menu so the language keeps its place in the focus order, whatever the
+// length of the menu. The stylesheet puts them on the right.
 const renderHeader = (data, page, locale) => {
   const ui = UI[locale]
   const links = each(PAGES, (id) => {
@@ -311,9 +341,7 @@ const renderHeader = (data, page, locale) => {
   })
   return [
     `<header class="site-header"><div class="wrap bar">`,
-    `<a class="brand" href="${internalHref(data.pages.home[locale].route)}">${esc(data.pages.home.jsonLd.name)}</a>`,
-    languageChip(data, page, locale),
-    themeControls(ui),
+    `<div class="controls">${languageChip(data, page, locale)}${themeSwitch(ui)}</div>`,
     `<nav aria-label="${ui.nav}">${links}</nav>`,
     `</div></header>`,
   ].join("\n")
@@ -330,7 +358,7 @@ ${renderHead(data, page, locale, { version, preview })}
 <body>
 <a class="skip" href="#main">${UI[locale].skip}</a>
 ${renderHeader(data, page, locale)}
-<main id="main" class="wrap" tabindex="-1">
+<main id="main" class="wrap" data-page="${page}" tabindex="-1">
 ${RENDERERS[page](data, locale)}
 </main>
 <footer><div class="wrap">${esc(data.pages.home.jsonLd.name)}</div></footer>

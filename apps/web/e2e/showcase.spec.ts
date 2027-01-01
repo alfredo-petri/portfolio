@@ -21,7 +21,6 @@ const UI = {
     other: "pt-BR",
     link: "PT-BR: Português (Brasil)",
     dark: "Dark mode",
-    auto: "Auto: use system theme",
   },
   "pt-BR": {
     chip: "Idioma",
@@ -29,12 +28,11 @@ const UI = {
     other: "en",
     link: "EN: English",
     dark: "Modo escuro",
-    auto: "Auto: usar o tema do sistema",
   },
 } as const
 
-/** The waypoints of the scenes by day and by night. */
-const MARK = { light: "rgb(0, 131, 169)", dark: "rgb(71, 235, 255)" } as const
+/** The 44 px of the design, less what a fractional device pixel ratio can round away. */
+const TARGET = 44 - 0.1
 
 /** The exact local address: a page route comes before the context, which refuses other origins. */
 const isShowcaseSheet = (url: URL, origin: string) => url.href === `${origin}/showcase.css`
@@ -75,20 +73,16 @@ const test = base.extend<
 const controls = (page: Page, locale: Locale) => ({
   language: page.locator("a[hreflang]"),
   dark: page.getByRole("switch", { name: UI[locale].dark, exact: true }),
-  auto: page.getByRole("button", { name: UI[locale].auto, exact: true }),
 })
 
-/** The header in its natural focus order: skip, Home, language, switch, Auto and the menu. */
+/** The header in its natural focus order: skip, language, switch and the menu. */
 const headerStops = (page: Page, locale: Locale): Locator[] => {
-  const { language, dark, auto } = controls(page, locale)
-  const banner = page.getByRole("banner")
-  const menu = banner.getByRole("navigation").getByRole("link")
+  const { language, dark } = controls(page, locale)
+  const menu = page.getByRole("banner").getByRole("navigation").getByRole("link")
   return [
     page.locator('a[href="#main"]'),
-    banner.getByRole("link", { name: SITE, exact: true }),
     language,
     dark,
-    auto,
     ...[0, 1, 2, 3, 4].map((index) => menu.nth(index)),
   ]
 }
@@ -148,32 +142,16 @@ const ratio = (page: Page, first: string, second: string) =>
     [first, second]
   )
 
-const markers = (page: Page) => page.locator("svg.alpine-scene .alpine-marker")
-
-const markerPaints = (page: Page) =>
-  markers(page).evaluateAll((elements) =>
-    elements.map((marker) => {
-      const shapes = "circle, ellipse, path, polygon, rect"
-      return [marker, ...marker.querySelectorAll(shapes)]
-        .filter((element) => element.matches(shapes))
-        .flatMap((shape) => [getComputedStyle(shape).fill, getComputedStyle(shape).stroke])
-        .filter((paint) => paint !== "none")
-    })
+/** Every color painted in the scene, in document order. */
+const scenePaints = (page: Page) =>
+  page.locator("svg.alpine-scene").evaluate((scene) =>
+    [...scene.querySelectorAll("path, circle, use, stop")]
+      .map((shape) => {
+        const { fill, stroke, stopColor } = getComputedStyle(shape)
+        return [fill, stroke, stopColor].join()
+      })
+      .join(";")
   )
-
-/** Every waypoint has the color of the theme, at 3:1 against another paint of its own. */
-const expectMarks = async (page: Page, theme: Theme) => {
-  await expect
-    .poll(async () => {
-      const paints = await markerPaints(page)
-      return paints.length > 0 && paints.every((own) => own.includes(MARK[theme]))
-    }, `waypoints in the ${theme} theme`)
-    .toBe(true)
-  for (const own of await markerPaints(page)) {
-    const ratios = await Promise.all(own.map((paint) => ratio(page, MARK[theme], paint)))
-    expect(Math.max(...ratios)).toBeGreaterThanOrEqual(3)
-  }
-}
 
 const expectScene = async (page: Page, id: string) => {
   // The previous art was a pseudo-element of the opening; none of it may stay behind the scene.
@@ -183,10 +161,6 @@ const expectScene = async (page: Page, id: string) => {
       .evaluate((hero) => getComputedStyle(hero, "::after").backgroundImage)
   ).toBe("none")
   const scene = page.locator("svg.alpine-scene")
-  if (id === "about") {
-    await expect(scene).toHaveCount(0)
-    return
-  }
   await expect(scene).toHaveCount(1)
   await expect(scene).toHaveAttribute("data-scene", id)
   await expect(scene).toBeVisible()
@@ -206,6 +180,87 @@ const expectScene = async (page: Page, id: string) => {
       title.y < art.y + art.height,
     "the scene covers the title"
   ).toBe(false)
+  if (id !== "contact") return
+
+  // The Contact scene closes the page: below the channels, edge to edge and on the footer.
+  const channels = await page.getByRole("main").getByRole("list").boundingBox()
+  const footer = await page.getByRole("contentinfo").boundingBox()
+  if (!channels || !footer) throw new Error("the channels and the footer need a box")
+  const width = await page.evaluate(() => document.documentElement.clientWidth)
+  expect(art.y).toBeGreaterThanOrEqual(channels.y + channels.height)
+  expect(art.x).toBeLessThanOrEqual(0.5)
+  expect(art.x + art.width).toBeGreaterThanOrEqual(width - 0.5)
+  // The lowest strip of the drawing is only ground, trimmed below the line of the footer.
+  const trimmed = await scene.evaluate((element) => {
+    const [, bottom = "0"] =
+      /inset\(\S+ \S+ ([\d.]+)%/.exec(getComputedStyle(element).clipPath) ?? []
+    return Number(bottom) / 100
+  })
+  expect(Math.abs(art.y + art.height * (1 - trimmed) - footer.y)).toBeLessThanOrEqual(1.5)
+}
+
+const boxOf = async (part: Locator) => {
+  const box = await part.boundingBox()
+  if (!box) throw new Error("the element needs a box")
+  return { ...box, right: box.x + box.width, bottom: box.y + box.height }
+}
+
+const expectApart = (boxes: Awaited<ReturnType<typeof boxOf>>[], where: string) =>
+  boxes.forEach((box, index) => {
+    for (const other of boxes.slice(index + 1)) {
+      const apart =
+        box.right <= other.x + 0.1 ||
+        other.right <= box.x + 0.1 ||
+        box.bottom <= other.y + 0.1 ||
+        other.bottom <= box.y + 0.1
+      expect(apart, `target ${index + 1} overlaps another: ${where}`).toBe(true)
+    }
+  })
+
+const SHORT_MENU = {
+  en: ["Home", "About", "Experience", "Projects", "Contact"],
+  "pt-BR": ["Início", "Sobre", "Experiência", "Projetos", "Contato"],
+} as const
+
+/** The long titles of the fictional content always break the menu; these have the usual length. */
+const shortenMenu = (page: Page, locale: Locale) =>
+  page
+    .getByRole("banner")
+    .getByRole("navigation")
+    .getByRole("link")
+    .evaluateAll((links, titles) => {
+      links.forEach((link, index) => {
+        link.textContent = titles[index] ?? ""
+      })
+    }, SHORT_MENU[locale])
+
+/** The language chip and the switch stay together at the right edge, above or beside the menu. */
+const expectHeader = async (page: Page, locale: Locale, where: string) => {
+  const { language, dark } = controls(page, locale)
+  const banner = page.getByRole("banner")
+  const rail = await boxOf(banner.getByRole("group", { name: UI[locale].chip, exact: true }))
+  const track = await boxOf(dark.locator(".track"))
+  const edge = await page.getByRole("main").evaluate((main) => {
+    const { right } = main.getBoundingClientRect()
+    return right - parseFloat(getComputedStyle(main).paddingRight)
+  })
+  expect(Math.abs(track.right - edge), `right edge: ${where}`).toBeLessThanOrEqual(1)
+  expect(rail.right, `chip before the switch: ${where}`).toBeLessThan(track.x)
+  expect(track.x - rail.right, `controls together: ${where}`).toBeLessThanOrEqual(24)
+  expect(Math.abs(rail.height - track.height), `rail height: ${where}`).toBeLessThanOrEqual(1)
+  expect(Math.abs(rail.y - track.y), `rail position: ${where}`).toBeLessThanOrEqual(1)
+
+  const links = await banner.getByRole("navigation").getByRole("link").all()
+  const targets = [language, dark, ...links]
+  const boxes = await Promise.all(targets.map(boxOf))
+  expectApart(boxes, where)
+  const first = boxes[2]
+  if (!first) throw new Error(`no menu: ${where}`)
+  const left = await page.getByRole("main").evaluate((main) => {
+    const { left: start } = main.getBoundingClientRect()
+    return start + parseFloat(getComputedStyle(main).paddingLeft)
+  })
+  expect(Math.abs(first.x - left), `menu on the left: ${where}`).toBeLessThanOrEqual(1)
 }
 
 for (const { id, locale, route } of PAGES) {
@@ -221,7 +276,7 @@ for (const { id, locale, route } of PAGES) {
 
     await page.goto(route)
     const ui = UI[locale]
-    const { language, dark, auto } = controls(page, locale)
+    const { language, dark } = controls(page, locale)
     const banner = page.getByRole("banner")
 
     const chip = banner.getByRole("group", { name: ui.chip, exact: true })
@@ -242,9 +297,10 @@ for (const { id, locale, route } of PAGES) {
 
     await expect(dark).toBeVisible()
     await expect(dark).not.toBeChecked()
-    await expect(auto).toBeVisible()
-    await expect(auto).toHaveAttribute("aria-pressed", "true")
-    await expect(banner.locator("select")).toHaveCount(0)
+    await expect(banner.locator("button, input, select")).toHaveCount(1)
+    await expect(banner.getByText(SITE)).toHaveCount(0)
+    await expect(page.getByRole("contentinfo")).toContainText(SITE)
+    await expectHeader(page, locale, route)
 
     await expectScene(page, id)
     expect(
@@ -257,7 +313,7 @@ for (const { id, locale, route } of PAGES) {
 }
 
 for (const locale of LOCALES) {
-  test(`walks the ${locale} header with Tab and Shift+Tab, language third (CA-02)`, async ({
+  test(`walks the ${locale} header with Tab and Shift+Tab, language second (CA-02)`, async ({
     page,
   }) => {
     await page.goto(routeOf("home", locale))
@@ -274,6 +330,23 @@ for (const locale of LOCALES) {
   })
 }
 
+test("keeps a short menu and the controls on one line at 1280 px (CA-34)", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  for (const locale of LOCALES) {
+    await page.goto(routeOf("home", locale))
+    await shortenMenu(page, locale)
+    await expectHeader(page, locale, `${locale} at 1280px`)
+    const { language, dark } = controls(page, locale)
+    const links = await page.getByRole("banner").getByRole("navigation").getByRole("link").all()
+    const boxes = await Promise.all([language, dark, ...links].map(boxOf))
+    const middles = boxes.map(({ y, height }) => y + height / 2)
+    expect(Math.max(...middles) - Math.min(...middles), `one line: ${locale}`).toBeLessThan(2)
+    const menuEnd = Math.max(...boxes.slice(2).map(({ right }) => right))
+    const chip = page.getByRole("group", { name: UI[locale].chip, exact: true })
+    expect(menuEnd, `menu before the controls: ${locale}`).toBeLessThan((await boxOf(chip)).x)
+  }
+})
+
 test("runs each theme control once with Space and with Enter (CA-34)", async ({ page }) => {
   await page.addInitScript(() => {
     const writes: string[] = []
@@ -283,39 +356,32 @@ test("runs each theme control once with Space and with Enter (CA-34)", async ({ 
       if (key === "theme") writes.push(value)
       setItem.call(this, key, value)
     }
+    const removeItem = Storage.prototype.removeItem
+    Storage.prototype.removeItem = function (key) {
+      if (key === "theme") writes.push("removed")
+      removeItem.call(this, key)
+    }
   })
   const written: string[] = []
-  /** Each action adds exactly one write of the preference. */
+  /** Each action saves or removes the choice exactly once. */
   const expectWrite = async (value: string) => {
     written.push(value)
     expect(await page.evaluate((): unknown => Reflect.get(window, "themeWrites"))).toEqual(written)
   }
   await page.goto("/")
-  const { dark, auto } = controls(page, "en")
+  const { dark } = controls(page, "en")
 
+  // The system is light: dark is saved, and light goes back to the system.
   await dark.focus()
-  await page.keyboard.press("Space")
-  await expect(dark).toBeChecked()
-  await expect(dark).toBeFocused()
-  await expectWrite("dark")
-  await page.keyboard.press("Enter")
-  await expect(dark).not.toBeChecked()
-  await expect(dark).toBeFocused()
-  await expectWrite("light")
-
-  for (const key of ["Enter", "Space"]) {
-    // The system is light: the first click leaves the fixed light or Auto for dark.
-    await dark.click()
-    await expect(auto).toHaveAttribute("aria-pressed", "false")
+  for (const key of ["Space", "Enter"]) {
+    await page.keyboard.press(key)
+    await expect(dark).toBeChecked()
+    await expect(dark).toBeFocused()
     await expectWrite("dark")
-    await auto.focus()
-    // The second press finds Auto already on and keeps it.
-    for (let press = 0; press < 2; press++) {
-      await page.keyboard.press(key)
-      await expect(auto).toHaveAttribute("aria-pressed", "true")
-      await expect(auto).toBeFocused()
-      await expectWrite("system")
-    }
+    await page.keyboard.press(key)
+    await expect(dark).not.toBeChecked()
+    await expect(dark).toBeFocused()
+    await expectWrite("removed")
   }
   await expect(page.getByRole("menu")).toHaveCount(0)
 })
@@ -325,21 +391,16 @@ test("fixes a theme, keeps it across pages and languages, and returns to Auto (C
 }) => {
   await page.emulateMedia({ colorScheme: "light" })
   await page.goto("/")
-  const { dark, auto, language } = controls(page, "en")
-  // The check mark shows Auto without relying on color.
-  const check = auto.locator(".check")
+  const { dark, language } = controls(page, "en")
 
   await expectTheme(page, "light", "auto")
-  await expect(check).toBeVisible()
+  expect(await savedTheme(page)).toBeNull()
   await page.emulateMedia({ colorScheme: "dark" })
   await expectTheme(page, "dark", "auto")
   await expect(dark).toBeChecked()
-  await expect(auto).toHaveAttribute("aria-pressed", "true")
 
   await dark.click()
   await expect(dark).not.toBeChecked()
-  await expect(auto).toHaveAttribute("aria-pressed", "false")
-  await expect(check).toBeHidden()
   await expectTheme(page, "light", "fixed")
   expect(await savedTheme(page)).toBe("light")
 
@@ -358,10 +419,9 @@ test("fixes a theme, keeps it across pages and languages, and returns to Auto (C
   await expect(page).toHaveURL(/\/pt-br\/experiencia$/)
   await expectTheme(page, "light", "fixed")
 
-  await translated.auto.click()
-  await expect(translated.auto).toHaveAttribute("aria-pressed", "true")
-  expect(await savedTheme(page)).toBe("system")
+  await translated.dark.click()
   await expect(translated.dark).toBeChecked()
+  expect(await savedTheme(page)).toBeNull()
   await expectTheme(page, "dark", "auto")
   await page.emulateMedia({ colorScheme: "light" })
   await expect(translated.dark).not.toBeChecked()
@@ -437,8 +497,7 @@ test("starts in Auto when the saved theme is invalid", async ({ page }) => {
   await page.addInitScript(() => window.localStorage.setItem("theme", "sepia"))
   await page.emulateMedia({ colorScheme: "dark" })
   await page.goto("/")
-  const { dark, auto } = controls(page, "en")
-  await expect(auto).toHaveAttribute("aria-pressed", "true")
+  const { dark } = controls(page, "en")
   await expect(dark).toBeChecked()
   await expectTheme(page, "dark", "auto")
 })
@@ -455,13 +514,19 @@ test("applies a choice on the page when storage is blocked", async ({ page }) =>
     })
   })
   await page.goto("/")
-  const { dark, auto } = controls(page, "en")
-  await expect(auto).toHaveAttribute("aria-pressed", "true")
+  const { dark } = controls(page, "en")
+  await expectTheme(page, "light", "auto")
   await dark.click()
   await expect(dark).toBeChecked()
   await expectTheme(page, "dark", "fixed")
-  await auto.click()
-  await expect(auto).toHaveAttribute("aria-pressed", "true")
+  // What the page does when it comes back from the back/forward cache.
+  await page.evaluate(() =>
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }))
+  )
+  await expect(dark).toBeChecked()
+  await expectTheme(page, "dark", "fixed")
+  await dark.click()
+  await expect(dark).not.toBeChecked()
   await expectTheme(page, "light", "auto")
   expect(errors).toEqual([])
 })
@@ -475,160 +540,87 @@ test.describe("without JavaScript", () => {
     }) => {
       await page.emulateMedia({ colorScheme: "dark" })
       await page.goto(routeOf("home", locale))
-      const { language, dark, auto } = controls(page, locale)
+      const { language, dark } = controls(page, locale)
       await expectTheme(page, "dark", "auto")
-      await expectMarks(page, "dark")
+      const night = await scenePaints(page)
       await expect(dark).toHaveCount(0)
-      await expect(auto).toHaveCount(0)
       await expect(
         page.getByRole("banner").locator("select:visible, input:visible, button:visible")
       ).toHaveCount(0)
       await expectScene(page, "home")
 
-      for (let stop = 0; stop < 3; stop++) await page.keyboard.press("Tab")
+      for (let stop = 0; stop < 2; stop++) await page.keyboard.press("Tab")
       await expect(language).toBeFocused()
       await page.emulateMedia({ colorScheme: "light" })
       await expectTheme(page, "light", "auto")
-      await expectMarks(page, "light")
+      expect(await scenePaints(page)).not.toBe(night)
       await page.keyboard.press("Enter")
       await expect(page).toHaveURL(new RegExp(`${routeOf("home", UI[locale].other)}$`))
     })
+
+    test(`keeps the ${locale} language target clear of the menu at 320 px (CA-02)`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 320, height: 568 })
+      await page.goto(routeOf("home", locale))
+      const { language } = controls(page, locale)
+      const menu = page.getByRole("banner").getByRole("navigation").getByRole("link")
+      for (const titles of ["long", "short"]) {
+        if (titles === "short") await shortenMenu(page, locale)
+        const target = await boxOf(language)
+        expect(target.width, titles).toBeGreaterThanOrEqual(TARGET)
+        expect(target.height, titles).toBeGreaterThanOrEqual(TARGET)
+        expectApart([target, ...(await Promise.all((await menu.all()).map(boxOf)))], titles)
+      }
+    })
   }
 })
 
-const SCENE_PAGES = PAGES.filter(({ id, locale }) => locale === "en" && id !== "about")
+const SCENES = PAGES.filter(({ locale }) => locale === "en")
 
-test("colors the waypoints by the effective theme, in Auto and fixed (RA7)", async ({ page }) => {
+test("colors the scenes by the effective theme, chosen or from the system (RA7)", async ({
+  page,
+}) => {
   test.setTimeout(90_000)
-  for (const { route } of SCENE_PAGES) {
+  for (const { route } of SCENES) {
     await page.emulateMedia({ colorScheme: "light" })
     await page.goto(route)
-    const { dark, auto } = controls(page, "en")
-    await expectMarks(page, "light")
+    const { dark } = controls(page, "en")
+    await expectTheme(page, "light", "auto")
+    const day = await scenePaints(page)
     await page.emulateMedia({ colorScheme: "dark" })
-    await expectMarks(page, "dark")
+    await expectTheme(page, "dark", "auto")
+    const night = await scenePaints(page)
+    expect(night, route).not.toBe(day)
+
     await dark.click()
     await expectTheme(page, "light", "fixed")
-    await expectMarks(page, "light")
+    expect(await scenePaints(page), route).toBe(day)
+    await dark.click()
     await page.emulateMedia({ colorScheme: "light" })
     await dark.click()
     await expectTheme(page, "dark", "fixed")
-    await expectMarks(page, "dark")
-    await auto.click()
+    expect(await scenePaints(page), route).toBe(night)
+    await dark.click()
   }
 })
 
-/** Counts the animations that start inside the scene. */
-const countSceneStarts = (page: Page) =>
-  page.addInitScript(() => {
-    Object.assign(window, { sceneStarts: 0 })
-    document.addEventListener("animationstart", ({ target }) => {
-      if (!(target instanceof Element) || !target.closest("svg.alpine-scene")) return
-      Object.assign(window, { sceneStarts: Number(Reflect.get(window, "sceneStarts")) + 1 })
-    })
-  })
-
-const sceneStarts = (page: Page) => page.evaluate(() => Number(Reflect.get(window, "sceneStarts")))
-
-/** The animations the styles declare in the scene, which does not depend on when it is read. */
-const sceneMotion = (page: Page) =>
-  page.locator("svg.alpine-scene").evaluate((scene) =>
-    [scene, ...scene.querySelectorAll("*")].flatMap((element) => {
-      const style = getComputedStyle(element)
-      if (style.animationName === "none") return []
-      return [
-        {
-          marker: element.matches(".alpine-marker"),
-          end: parseFloat(style.animationDelay) + parseFloat(style.animationDuration),
-          iterations: style.animationIterationCount,
-        },
-      ]
-    })
-  )
-
-const markerOpacities = (page: Page) =>
-  markers(page).evaluateAll((elements) => elements.map((e) => getComputedStyle(e).opacity))
-
-/** Lets the next frames deliver the animation events. */
-const nextFrames = (page: Page) =>
-  page.evaluate(
-    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-  )
-
-/** Toggles every theme control and system preference. */
-const changeThemes = async (page: Page) => {
-  const { dark, auto } = controls(page, "en")
-  await dark.click()
-  await dark.click()
-  await page.emulateMedia({ colorScheme: "dark" })
-  await auto.click()
-  await page.emulateMedia({ colorScheme: "light" })
-  await nextFrames(page)
-}
-
-test("highlights the Home waypoints once, within 1.5 s (RA7)", async ({ page }) => {
-  await countSceneStarts(page)
-  await page.goto("/")
-  await expect(markers(page).first()).toBeAttached()
-  const count = await markers(page).count()
-  const motion = await sceneMotion(page)
-  expect(motion.map(({ marker, iterations }) => [marker, iterations])).toEqual(
-    Array.from({ length: count }, () => [true, "1"])
-  )
-  expect(Math.max(...motion.map(({ end }) => end))).toBeLessThanOrEqual(1.5)
-
-  await expect.poll(() => sceneStarts(page)).toBe(count)
-  await page.waitForFunction(() =>
-    document.getAnimations().every((animation) => animation.playState === "finished")
-  )
-  await changeThemes(page)
-  expect(await sceneStarts(page), "the highlight starts again").toBe(count)
-
-  const scene = page.locator("svg.alpine-scene")
-  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight))
-  await expect(scene).not.toBeInViewport()
-  await nextFrames(page)
-  await page.evaluate(() => window.scrollTo(0, 0))
-  await expect(scene).toBeInViewport()
-  await nextFrames(page)
-  expect(await sceneStarts(page), "the highlight starts again on scroll").toBe(count)
-})
-
-test("keeps the scenes of the other pages static (RA7)", async ({ page }) => {
-  await countSceneStarts(page)
-  for (const { route } of SCENE_PAGES.filter(({ id }) => id !== "home")) {
-    await page.goto(route)
-    await expect(markers(page).first()).toBeAttached()
-    expect(await sceneMotion(page), route).toEqual([])
-    await changeThemes(page)
-    expect(await sceneStarts(page), route).toBe(0)
+test("keeps every scene static, whatever the motion preference (RA7)", async ({ page }) => {
+  for (const reducedMotion of ["no-preference", "reduce"] as const) {
+    await page.emulateMedia({ reducedMotion })
+    for (const { id, route } of SCENES) {
+      await page.goto(route)
+      await expectScene(page, id)
+      const moving = await page.locator("svg.alpine-scene").evaluate(
+        (scene) =>
+          [scene, ...scene.querySelectorAll("*")].filter((element) => {
+            const { animationName, transitionDuration } = getComputedStyle(element)
+            return animationName !== "none" || parseFloat(transitionDuration) > 0
+          }).length
+      )
+      expect(moving, `${route} with ${reducedMotion}`).toBe(0)
+    }
   }
-})
-
-test("shows the final scene at once with reduced motion (RA7)", async ({ page }) => {
-  await page.emulateMedia({ reducedMotion: "reduce" })
-  await countSceneStarts(page)
-  for (const { id, route } of SCENE_PAGES) {
-    await page.goto(route)
-    await expectScene(page, id)
-    expect(await sceneMotion(page), route).toEqual([])
-    const opacities = await markerOpacities(page)
-    expect(opacities, route).not.toEqual([])
-    expect(
-      opacities.filter((opacity) => opacity !== "1"),
-      route
-    ).toEqual([])
-    expect(await sceneStarts(page), route).toBe(0)
-  }
-})
-
-test("shows the final Home scene when animations are disabled (RA7)", async ({ page }) => {
-  await page.goto("/")
-  await page.addStyleTag({ content: "*, *::before, *::after { animation: none !important }" })
-  expect(await sceneMotion(page)).toEqual([])
-  const opacities = await markerOpacities(page)
-  expect(opacities).not.toEqual([])
-  expect(opacities.filter((opacity) => opacity !== "1")).toEqual([])
 })
 
 test("reflows at 320 px and at 200% zoom without losing the controls (RA5)", async ({ page }) => {
@@ -642,27 +634,54 @@ test("reflows at 320 px and at 200% zoom without losing the controls (RA5)", asy
     for (const { id, locale, route } of PAGES) {
       const where = `${route} at ${viewport.width}px`
       await page.goto(route)
-      const { language, dark, auto } = controls(page, locale)
-      for (const control of [language, dark, auto, page.getByRole("heading", { level: 1 })]) {
+      const { language, dark } = controls(page, locale)
+      for (const control of [language, dark, page.getByRole("heading", { level: 1 })]) {
         await expect(control, where).toBeVisible()
         const box = await control.boundingBox()
         expect(box?.x, where).toBeGreaterThanOrEqual(0)
         expect((box?.x ?? 0) + (box?.width ?? 0), where).toBeLessThanOrEqual(viewport.width)
       }
-      if (id !== "about") {
-        await expect(markers(page).first(), where).toBeVisible()
-        for (const marker of await markers(page).all()) {
-          const box = await marker.boundingBox()
-          expect(box?.x, where).toBeGreaterThanOrEqual(0)
-          expect((box?.x ?? 0) + (box?.width ?? 0), where).toBeLessThanOrEqual(viewport.width)
-        }
-      }
+      await expectHeader(page, locale, where)
+      await expectScene(page, id)
       expect(
         await page.evaluate(
           () => document.documentElement.scrollWidth - document.documentElement.clientWidth
         ),
         where
       ).toBeLessThanOrEqual(0)
+    }
+  }
+})
+
+test("keeps the Contact channels readable and large enough in both themes (CA-34)", async ({
+  page,
+}) => {
+  await page.goto(routeOf("contact", "en"))
+  for (const theme of THEMES) {
+    await page.emulateMedia({ colorScheme: theme })
+    await expectTheme(page, theme, "auto")
+    const title = page.getByRole("heading", { level: 1 })
+    const question = page.getByRole("heading", { level: 2 })
+    const size = (element: Element) => parseFloat(getComputedStyle(element).fontSize)
+    expect(await question.evaluate(size)).toBeGreaterThan(1.5 * (await title.evaluate(size)))
+
+    const channels = page.getByRole("main").getByRole("listitem").getByRole("link")
+    await expect(channels).toHaveCount(2)
+    await expect(channels.first()).toHaveAttribute("href", /\/profile\?/)
+    for (const channel of await channels.all()) {
+      const box = await channel.boundingBox()
+      expect(box?.height).toBeGreaterThanOrEqual(TARGET)
+      for (const hovered of [false, true]) {
+        if (hovered) await channel.hover()
+        for (const text of [channel.locator("strong"), channel.locator("small")]) {
+          await expect.poll(() => contrastRatio(text)).toBeGreaterThanOrEqual(4.5)
+        }
+      }
+      await channel.focus()
+      const indicators = await focusIndicatorContrasts(channel)
+      expect(
+        indicators.filter(({ width, againstAncestor }) => width >= 2 && againstAncestor >= 3)
+      ).not.toEqual([])
     }
   }
 })
@@ -689,12 +708,11 @@ for (const theme of THEMES) {
     await preferTheme(page, theme)
     await page.goto("/")
     await expectTheme(page, theme, "fixed")
-    const { language, dark, auto } = controls(page, "en")
+    const { language, dark } = controls(page, "en")
     for (const text of [
       page.getByRole("heading", { level: 1 }),
       page.getByRole("banner").locator('[aria-current="true"]'),
       language,
-      auto,
       page.getByRole("navigation").getByRole("link").first(),
       page.getByRole("contentinfo"),
     ]) {
@@ -742,8 +760,8 @@ for (const theme of THEMES) {
       })
       expect(placed.offset, `stop ${index + 1}`).toBeGreaterThanOrEqual(0)
       expect(placed.uncovered, `stop ${index + 1} is covered`).toBe(true)
-      // Language, switch and Auto follow the 44 px of the design; the others, the WCAG minimum.
-      const minimum = index >= 2 && index <= 4 ? 44 : 24
+      // The language and the switch follow the 44 px of the design; the others, the WCAG minimum.
+      const minimum = index === 1 || index === 2 ? TARGET : 24
       const box = await stop.boundingBox()
       expect(box?.width, `stop ${index + 1}`).toBeGreaterThanOrEqual(minimum)
       expect(box?.height, `stop ${index + 1}`).toBeGreaterThanOrEqual(minimum)

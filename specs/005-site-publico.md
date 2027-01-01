@@ -4,6 +4,8 @@
 
 **Emenda aprovada para implementação em 2027-01-01:** [identidade visual e controles](#identidade-visual-e-controles), com o [aceite](#roteiro-de-acessibilidade-e-movimento) e a [transição da vitrine](#entregas-visuais-e-transição).
 
+**Ajustes decididos pelo proprietário em 2027-01-01**, depois de ver a vitrine no ar: [o que mudou e o que foi substituído](#ajustes-de-2027-01-01). Valem já na vitrine; as páginas em Astro os recebem depois, com o mesmo comportamento.
+
 **Bibliotecas lidas nas tags:** [Scriptum v0.7.0](https://github.com/alfredo-petri/scriptum/tree/v0.7.0/docs) e [Morpheus v0.9.0](https://github.com/alfredo-petri/morpheus/tree/v0.9.0/docs). Onde um guia interno discorda da tag, vale a tag ([divergências](#divergências-encontradas)).
 
 O proprietário definiu as [escolhas da P4](#decisões-da-p4). A aprovação final abrangeu a spec, o plano e as [emendas à spec 004](#emendas-propostas-à-spec-004), incluindo o canal local de leitura entre web e API e o quinto login no banco.
@@ -496,26 +498,48 @@ P4a migra `SeoHead` e os testes de `alternates(id, site)` para a nova assinatura
 
 ### Identidade visual e controles
 
-**Percurso (RA7, D5).** Manter a marca, a paleta e os tokens do Hybrid. A mesma cordilheira tem céu transparente, sem astros nem halos. A luz refletida na neve e no gelo sugere a posição do sol ou da lua. Concentrar os pinheiros nos vales, com poucos nas alturas. Marcos cheios indicam as etapas percorridas e um alvo vazado indica a meta. Não ligar os marcos da ilustração com traço. Essa regra não se aplica à linha do tempo de Experiência.
+**Percurso (RA7, D5).** Manter a marca, a paleta e os tokens do Hybrid. A mesma cordilheira tem céu transparente, sem astros nem halos. A luz refletida na neve e no gelo sugere a posição do sol ou da lua. Concentrar os pinheiros nos vales, com poucos nas alturas. As cenas não têm marcos nem trilha desenhada: o percurso vem da paisagem e da luz. Essa regra não se aplica à linha do tempo de Experiência.
 
 | Página | Cena | Claro | Escuro |
 | --- | --- | --- | --- |
 | Home | Junto à apresentação, o lago congelado reflete o primeiro cume (RG7, RH1) | Amanhecer | Nascer da lua |
-| Sobre | Coluna de leitura, sem cena | — | — |
+| Sobre | Vale aberto com um rio, na abertura, antes da coluna de leitura | Manhã | Lua em ascensão |
 | Experiência | Primeiro cume conquistado | Sol alto | Lua alta |
 | Projetos | Passagem de altitude | Fim de tarde | Lua descendente |
-| Contato | Outra margem, meta em aberto, sem sugerir envio | Entardecer | Ocaso lunar |
+| Contato | Outra margem, sem sugerir envio; de borda a borda, fecha a página sobre o rodapé | Entardecer | Ocaso lunar |
 
-Só a página e o tema efetivo determinam a fase, sem relógio, progresso salvo, JS de arte ou vínculo com a rolagem. Na abertura, destacar só os marcos, uma vez, por até 1,5 s no total. Com `reduce` ou sem animação, mostrar de imediato o estado final. Preservar o espaço e a ordem do conteúdo. A decoração fica fora da árvore de acessibilidade e não disputa IDs com controles, âncoras ou outras figuras.
+Só a página e o tema efetivo determinam a fase, sem relógio, progresso salvo, JS de arte ou vínculo com a rolagem. As cenas são estáticas. Preservar o espaço e a ordem do conteúdo. A decoração fica fora da árvore de acessibilidade e não disputa IDs com controles, âncoras ou outras figuras.
 
-**Idioma (RG3).** No chip `EN | PT-BR`, a ordem é fixa. O idioma atual é texto distinguível sem cor. Só o outro é link HTML, com `lang` e `hreflang` do destino e nome acessível com o código visível e o nome completo do idioma. É o terceiro foco nativo, depois do salto para `main` e da Home. Sem equivalente, nomear também a saída de RG3 no texto visível do link e associar o aviso de falta de tradução só quando couber.
+**Cabeçalho.** O menu fica à esquerda; o chip de idioma e o `switch`, nesta ordem, ficam à direita em todas as larguras. Quando não cabem na mesma linha, os controles ocupam a primeira e o menu, a seguinte. O nome do site não se repete ali como link: o menu já leva à Home, e o nome continua no rodapé e nos metadados.
 
-**Tema.** Substituir o `<select>` da vitrine e o menu Radix do Astro pelos mesmos dois controles. Da [002, R6](002-web-astro.md#tema), muda só o menu. Manter a ilha `ThemeToggle` no Astro.
+No HTML, os controles vêm antes do menu. É a única ordem que mantém RG3 com menus de tamanhos diferentes. Em duas linhas, ela é a própria ordem visual. Em uma linha, o foco passa pelos controles, à direita, e depois percorre o menu da esquerda para a direita. São dois grupos independentes, e a ordem dentro de cada um é a visual (WCAG 2.4.3). Não usar `tabindex` para mudar isso.
 
-- O `switch` tem nome localizado estável e dois estados: ligado no escuro e desligado no claro, inclusive em Auto. Um acionamento inverte o tema efetivo e fixa a escolha.
-- O botão **Auto** ao lado volta a seguir o sistema. Indicar visualmente e ao leitor de tela se Auto está ativo. Só em Auto acompanhar mudanças de `matchMedia`.
+**Contato.** O `h1`, com o nome da página, é um rótulo pequeno acima da pergunta, que é o `h2` e a maior voz da página. Depois vêm o texto e os canais, e a cena encerra a página. Cada canal é um bloco inteiro clicável, com nome e endereço visíveis e seta só quando leva a outro site. LinkedIn vem primeiro, maior e preenchido; sem ele, o destaque é do primeiro canal da lista. A ordem dos demais é a do conteúdo. Ordem e preenchimento indicam o peso, não só a cor. Funciona com 1, 2 ou 3 canais.
 
-Manter `localStorage.theme` (`light`, `dark`, `system`) entre páginas, idiomas e recargas. Iniciar em Auto se faltar a chave, o valor for inválido ou a leitura estiver bloqueada. Se a escrita falhar, aplicar a escolha na página sem erro. O primeiro script do `head`, síncrono e anterior aos estilos, aplica o tema e `color-scheme` já na primeira pintura. Na troca, suspender transições até o próximo quadro e respeitar movimento reduzido. Sem JS, seguir o sistema, manter idioma e arte funcionais e não exibir controles de tema inertes.
+**Idioma (RG3).** No chip `EN | PT-BR`, a ordem é fixa. O idioma atual é texto distinguível sem cor. Só o outro é link HTML, com `lang` e `hreflang` do destino e nome acessível com o código visível e o nome completo do idioma. É o segundo foco nativo, logo depois do salto para `main`. Até receber estes ajustes, o cabeçalho em Astro mantém o link da Home e o idioma como terceiro foco. O trilho do chip tem a altura do trilho do `switch`, cerca de 28 px; a área de toque do link tem ao menos 44 × 44 px e não invade os alvos vizinhos. Sem equivalente, nomear também a saída de RG3 no texto visível do link e associar o aviso de falta de tradução só quando couber.
+
+**Tema.** Substituir o `<select>` da vitrine e o menu Radix do Astro pelo mesmo `switch`, único controle de tema. Da [002, R6](002-web-astro.md#tema), muda só o menu. Manter a ilha `ThemeToggle` no Astro.
+
+- O `switch` tem nome localizado estável e dois estados: ligado no escuro e desligado no claro, seja o tema escolhido ou do sistema.
+- Sem escolha salva, a página está em modo automático: segue o sistema e acompanha as mudanças de `matchMedia`.
+- Um acionamento inverte o tema efetivo. Se o novo tema difere do sistema, salva a escolha. Se coincide, remove a escolha salva e volta ao modo automático.
+- Uma escolha salva não muda quando o sistema muda, mesmo que os dois passem a coincidir. Só um acionamento a remove.
+
+A escolha fica em `localStorage.theme` e vale entre páginas, idiomas e recargas. Os valores já gravados continuam válidos: `light` e `dark` são escolhas; `system` equivale a não ter escolha. Iniciar em modo automático se faltar a chave, o valor for inválido ou a leitura estiver bloqueada. O armazenamento bloqueado nunca impede a troca: se gravar ou remover falhar, aplicar o novo tema na página sem erro. Ao restaurar a página do cache de navegação (`pageshow` com `persisted`), ler a escolha de novo. Se a leitura falhar, ou se a última gravação falhou, manter o tema que a página já mostrava. O primeiro script do `head`, síncrono e anterior aos estilos, aplica o tema e `color-scheme` já na primeira pintura. Na troca, suspender transições até o próximo quadro e respeitar movimento reduzido. Sem JS, seguir o sistema, manter idioma e arte funcionais e não exibir o controle de tema inerte.
+
+#### Ajustes de 2027-01-01
+
+Decisões do proprietário sobre a emenda visual da mesma data, já incorporadas ao texto acima.
+
+| Antes | Agora |
+| --- | --- |
+| `switch` e botão Auto | Só o `switch`; coincidir com o sistema remove a escolha salva |
+| Chip com 46 px de altura visual | Trilho de cerca de 28 px, como o do `switch`, com toque de 44 px |
+| Controles à esquerda em telas largas e separados nas pequenas | Chip e `switch` juntos à direita em todas as larguras |
+| Nome do site como link da Home no cabeçalho; idioma no terceiro foco | Sem esse link; idioma no segundo foco |
+| Contato com `h1` grande, cena no meio e lista de links | Opção A · Horizonte: pergunta em destaque, canais em blocos e cena no fim |
+| Sobre sem cena | Sobre com cena própria |
+| Marcos nas cenas, destacados uma vez na Home | Cenas sem marcos e sem animação |
 
 ### Conteúdo versionado
 
@@ -802,7 +826,7 @@ A P2 e a P3 já entregam validação, idempotência, limites de envio, eliminaç
 - **RA4.** Texto a 4,5:1, inclusive código e datas; links reconhecíveis sem depender de cor. *(navegador)*
 - **RA5.** Sem perda de conteúdo a 320 px de largura e a 200% de zoom. *(navegador)*
 - **RA6.** `prefers-reduced-motion` reduz animações e desliga rolagem suave. *(navegador)*
-- **RA7.** Na [direção alpina](../aicontext/design-system.md#direção-alpina-da-p4), a abertura da Home mostra uma trilha com marcos até o cume de uma montanha nevada junto à apresentação (RG7, RH1). Retomar o motivo discretamente em Experiência e Projetos e concluir em Contato. Animação breve e finita na abertura, independente da rolagem, sem adiar leitura ou interação. Com `reduce` ou animações desativadas, exibir a composição final desde o início. Reservar espaço; a decoração não exige JS, não recebe foco, não intercepta controles nem transmite informação exclusiva. *(navegador)*
+- **RA7.** Na [direção alpina](../aicontext/design-system.md#direção-alpina-da-p4), a abertura da Home mostra uma montanha nevada junto à apresentação (RG7, RH1). Retomar o motivo discretamente em Sobre, Experiência e Projetos e concluir em Contato. Cenas estáticas e sem marcos, sem adiar leitura ou interação. Reservar espaço; a decoração não exige JS, não recebe foco, não intercepta controles nem transmite informação exclusiva. *(navegador)*
 
 **Desempenho:**
 
@@ -839,7 +863,7 @@ Separar as naturezas por arquivo e distribuir a prova pelas fatias que entregam 
 | CA-05 | Build padrão sem variáveis: nenhuma rota sob demanda, formulário, CSP ou RUM; `/blog` é `404`; Home sem artigos | RN1, RH3, RC2 | P4a, P4i | Node |
 | CA-06 | Build Node: Home e Contato sob demanda, inclusive Contato sem canais nem formulário respondendo `404`; no padrão, Home estática e Contato apenas com canais. Com formulário desligado, comparar todas as estáticas comuns: HTML igual, salvo metadados de versão e indexação. Ligá-lo sem canais só pode acrescentar o link de Contato ao menu dessas páginas no idioma habilitado. Provar o [isolamento das variantes](#variantes-de-ca-06-ca-19-e-ca-40) | RN1, RC1, RH3, RG2 | P4i, P4l | Node, Docker, navegador |
 | CA-07 | Página sob demanda expõe versão, SHA e canonical do descritor, sem `noindex`, com o ambiente de execução limpo | RN2, RX1 | P4i | Docker |
-| CA-08 | P4d: título sem perfil, apresentação com percurso até o cume sem exigir biografia ou especialidades, ordem e limites de RH1 apenas com itens do idioma, contato ao final quando disponível. P4k: 0, 1 e 4 artigos exibem respectivamente 0, 1 e 3; canal ausente, lento e com erro: `200` sem a seção em até 2 s | RG7, RH1, RH2, RA7 | P4d, P4k | Node, navegador |
+| CA-08 | P4d: título sem perfil, apresentação com a cena alpina sem exigir biografia ou especialidades, ordem e limites de RH1 apenas com itens do idioma, contato ao final quando disponível. P4k: 0, 1 e 4 artigos exibem respectivamente 0, 1 e 3; canal ausente, lento e com erro: `200` sem a seção em até 2 s | RG7, RH1, RH2, RA7 | P4d, P4k | Node, navegador |
 | CA-09 | Sobre sem biografia: `404`; com biografia, funciona sem opcionais. Conferir foto com alt local, medida de leitura e links profissionais só no idioma autorizado, independentes dos canais. Experiência: só itens do idioma, `404` sem nenhum, ordem, período aberto, só ano, `datetime` exato, âncoras iguais para o mesmo ID. Marcos não substituem datas ou resultados | RS1, RE1, RE2, RG5 | P4b | DOM, navegador |
 | CA-10 | Projetos: `links: {}` sem botões vazios, destaque conforme `featured`, filtro com e sem resultado, tecnologia inválida, sem JavaScript, itens só no outro idioma com e sem página neste. Arte não oculta filtros nem altera a grade | RP1, RP2, RP3, RP4 | P4c | DOM, navegador |
 | CA-11 | **Rascunho nunca aparece.** Usar sentinelas fictícias distintas em rascunho, revisão, aprovado, nova revisão ainda não publicada, tradução pendente e artigo retirado, inclusive em SEO e alt. Nenhuma aparece em artigo, lista, busca, filtro, Home, feed, sitemap, alternates, dados estruturados, erro, log ou resposta do canal. Conferir também a versão publicada esperada | RB1, RB2, RB9, RD8, RX1, RX3, RX4, RX5 | P4g, P4j, P4k, P4m | banco, navegador |
@@ -934,10 +958,10 @@ Em termo compartilhado, corrigir só nome, só slug e ambos em `pt-BR`. Conferir
 ### Roteiro de acessibilidade e movimento
 
 - **CA-34:** axe, teclado, foco não encoberto, alvos e contraste medidos no navegador em celular, tablet e desktop. Incluir 320 px, textos longos e ausência de rolagem horizontal da página. Registrar no PR o roteiro humano de leitor de tela e zoom de 200%.
-- **CA-02 e CA-34:** percorrer com Tab e Shift+Tab o salto, Home, link de idioma, `switch`, Auto e links variáveis. Conferir nomes, estados e RG3 com menus assimétricos. Sem JS, conferir o terceiro foco, a saída e o aviso, o tema do sistema e a ausência dos dois controles.
-- **CA-34, regressão do #44:** no DOM, disparar a primeira tecla na mesma tarefa de `hydrateRoot`. No navegador, reter a ilha, focar por teclado, liberar e confirmar a hidratação sem perder o foco. Nos dois casos, testar Espaço e Enter separadamente em cada controle: a primeira tecla executa a ação exatamente uma vez, sem abrir menu nem mover o foco.
-- **Tema:** com um toque, passar de Auto ao tema oposto fixo e, com outro em Auto, voltar ao sistema. Conferir tema e `color-scheme` antes de hidratar, após recarga e nas trocas do sistema em Auto e em modo fixo. Repetir com preferência ausente, inválida e com armazenamento bloqueado.
-- **RA7:** conferir as [cenas por página e tema](#identidade-visual-e-controles), percurso até o cume, leitura sem sobreposição e IDs sem colisão. Medir a ênfase única de até 1,5 s, sem repetição ao rolar ou trocar o tema; com `reduce` desde a carga e com animações desativadas, conferir a cena final imediata. Sem JS, preservar composição e navegação. Sem decoração, preservar todas as informações e ações. Incluir as páginas com arte nas medições de CA-35.
+- **CA-02 e CA-34:** percorrer com Tab e Shift+Tab o salto, o link de idioma, o `switch` e os links variáveis. Conferir nomes, estados e RG3 com menus assimétricos. Conferir chip e `switch` à direita em todas as larguras, a altura dos trilhos e alvos de 44 px sem sobreposição. Sem JS, conferir o segundo foco, a saída e o aviso, o tema do sistema e a ausência do controle de tema.
+- **CA-34, regressão do #44:** no DOM, disparar a primeira tecla na mesma tarefa de `hydrateRoot`. No navegador, reter a ilha, focar por teclado, liberar e confirmar a hidratação sem perder o foco. Nos dois casos, testar Espaço e Enter separadamente no `switch`: a primeira tecla executa a ação exatamente uma vez, sem abrir menu nem mover o foco.
+- **Tema:** com um toque, passar do modo automático ao tema oposto, salvo; com outro, voltar ao sistema, sem nada salvo. Conferir tema e `color-scheme` antes de hidratar, após recarga e nas trocas do sistema com e sem escolha salva. Repetir com `light`, `dark` e `system` já gravados, com preferência ausente ou inválida e com leitura, gravação e remoção bloqueadas, inclusive ao voltar do cache de navegação.
+- **RA7:** conferir as [cenas por página e tema](#identidade-visual-e-controles), ausência de marcos e de animação, leitura sem sobreposição e IDs sem colisão. Em Contato, conferir a cena de borda a borda sobre o rodapé, abaixo dos canais, e o destaque com 1, 2 e 3 canais. Sem JS, preservar composição e navegação. Sem decoração, preservar todas as informações e ações. Incluir as páginas com arte nas medições de CA-35.
 
 ### Primeiros testes a falhar
 
@@ -985,7 +1009,7 @@ As naturezas de teste de cada fatia são as das linhas dela na matriz.
 
 ### Entregas visuais e transição
 
-1. **Vitrine.** As dez rotas da [exceção temporária](#exceção-temporária-na-vercel) podem receber arte e controles antes do SEO, em entrega independente. Começar em `scripts/showcase.test.mts` pela ausência do chip, do `switch` e de Auto. Manter o script de tema fixo, independente do conteúdo. Aplicar a [exceção de alvo](#8-matriz-de-testes) só à prova adicional em Playwright: testar os dez HTML fictícios e o CSS servidos em isolamento (CA-02, CA-34 e RA7 no que se aplica).
+1. **Vitrine.** As dez rotas da [exceção temporária](#exceção-temporária-na-vercel) podem receber arte e controles antes do SEO, em entrega independente. Começar em `scripts/showcase.test.mts` pela ausência do chip e do `switch`. Manter o script de tema fixo, independente do conteúdo. Aplicar a [exceção de alvo](#8-matriz-de-testes) só à prova adicional em Playwright: testar os dez HTML fictícios e o CSS servidos em isolamento (CA-02, CA-34 e RA7 no que se aplica).
 2. **Astro, em paralelo.** Começar os controles compartilhados pela regressão do #44. Provar a composição em cada fatia: Sobre e Experiência na P4b, Projetos na P4c, Home e Contato na P4d. O SEO não depende da entrega visual. Preservar a prova nos dois sentidos da origem dos textos na futura ativação do SEO (CA-48), o inventário de ilhas e scripts (CA-40) e os limites de RF1 e RF2 (CA-35).
 3. **P4d.** Migrar juntas as dez versões para Astro. Antes da troca, exigir aprovação e prova das cinco páginas reais nos dois idiomas. Conferir no navegador os links, o destino de cada fragmento inclusive após redirecionamento, os controles e a preferência salva. Se faltar uma prova, manter toda a vitrine. Na troca, retirar a sobreposição, seu comando, `showcase/` e a exceção. Em reversão, recuperar o conjunto inteiro.
 

@@ -58,7 +58,7 @@
 <path fill="var(--alpine-experience-31)" d="M0 255L56 258 267 334 565 284 641 290 764 262 648 317 727 322 570 401 0 399Z"/>
 <g transform="translate(273 171) scale(1 0.76667)">
 <g transform="scale(0.805000 1)">
-<path fill="var(--alpine-experience-29)" d="M0 0L-32 25 -68 68 -94 72 -137 107 -169 110 -225 167 -266 177 -321 232 -360 249 -456 318 -497 397H2V0Z"/>
+<path fill="var(--alpine-experience-29)" d="M0 0L-32 25 -68 68 -94 72 -137 107 -169 110 -225 167 -266 177 -321 232 -360 249 -456 318 -497 397H2Z"/>
 <path fill="url(#alpine-experience-face)" d="M0 0L-32 25 -68 68 -94 72 -137 107 -169 110 -225 167 -266 177 -321 232 -360 249 -456 318 -325 276 -353 302 -242 239 -261 274 -112 174 -145 230 -55 157 -69 201 -3 123Z"/>
 <path d="M0 0L-32 25 -68 68 -94 72 -137 107 -169 110 -225 167 -266 177 -315 228 -250 188 -257 204 -166 132 -183 160 -81 92 -91 117 -45 76Z" fill="url(#alpine-experience-lit)"/>
 <path fill="var(--alpine-experience-31)" d="M0 0L-36 90 -60 115 -33 106 -81 167 -51 158 -80 208 -43 178 -100 283 -85 267 -116 344 2 381ZM-169 110L-208 160 -186 149 -235 204 -199 184 -246 245 -173 204 -192 208 -151 160 -164 167 -132 125 -154 141Z"/>
@@ -101,18 +101,5 @@
 <path fill="var(--alpine-experience-29)" d="M-1 13L-4 22 -2 21ZM-1 24L-6 32 -3 31ZM-3 36L-8 42 -5 41ZM-4 45L-9 51 -5 50ZM-5 55L-11 61 -6 59ZM-6 65L-13 71 -7 69Z" opacity=".76"/>
 </g>
 <path fill="var(--alpine-shared-4)" d="M1440 357Q1211 361 977 448H1440Z"/>
-<g class="alpine-marker">
-<circle cx="273" cy="171" r="10" fill="var(--alpine-shared-6)"/>
-<circle cx="273" cy="171" r="6.8" fill="var(--alpine-shared-7)"/>
-</g>
-<g class="alpine-marker">
-<circle cx="702" cy="297" r="10" fill="var(--alpine-shared-6)"/>
-<circle cx="702" cy="297" r="6.8" fill="var(--alpine-shared-7)"/>
-</g>
-<g class="alpine-marker">
-<circle cx="906" cy="65" r="14.5" fill="var(--alpine-shared-6)"/>
-<circle cx="906" cy="65" r="11.8" fill="var(--alpine-shared-7)"/>
-<circle cx="906" cy="65" r="6.6" fill="var(--alpine-shared-6)"/>
-</g>
 </g>
 </svg>

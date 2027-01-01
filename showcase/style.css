@@ -175,40 +175,45 @@ main:focus {
   border-bottom: 1px solid var(--border);
 }
 
+/*
+ * In the HTML the controls come first. The reversed row puts them on the right and the menu on the
+ * left; without room for both, the controls keep the first line and the menu takes the next one.
+ */
 .bar {
   display: flex;
-  flex-wrap: wrap;
+  flex-flow: row-reverse wrap;
   align-items: center;
-  column-gap: 1rem;
+  column-gap: 1.5rem;
   padding-block: 0.5rem;
 }
 
-.brand {
-  display: inline-flex;
+/* Without JavaScript there is no switch, and the chip alone is shorter than its touch area. */
+.controls {
+  display: flex;
   align-items: center;
+  gap: 0.75rem;
   min-height: 2.75rem;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  text-decoration: none;
 }
 
-/* The current language is text on a filled segment; the other one is the only link. */
+/* The rail is as tall as the one of the switch. The current language fills its own segment. */
 .language {
-  display: inline-flex;
-  margin-left: auto;
+  display: flex;
+  align-items: center;
+  height: 1.75rem;
   border: 1px solid var(--muted-foreground);
   border-radius: 999px;
   background: var(--muted);
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
+  line-height: 1;
 }
 
 .language > * {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   justify-content: center;
   min-width: 2.75rem;
-  min-height: 2.75rem;
-  padding-inline: 0.75rem;
+  height: 100%;
+  padding-inline: 0.625rem;
   border-radius: 999px;
   white-space: nowrap;
 }
@@ -219,47 +224,29 @@ main:focus {
   font-weight: 600;
 }
 
-/* The look follows the root attributes, set before the first paint, and not the ARIA states. */
+/* The link has no background: only its touch area goes past the rail. */
+.language > a {
+  flex: none;
+  height: 2.75rem;
+}
+
+/* The look follows the root attributes, set before the first paint, and not the ARIA state. */
 .theme {
   display: inline-flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem;
+  justify-content: center;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--foreground);
+  cursor: pointer;
 }
 
 :root:not([data-scripted]) .theme {
   display: none;
-}
-
-.theme button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.25rem;
-  min-width: 2.75rem;
-  min-height: 2.75rem;
-  padding: 0 0.25rem;
-  border: 1px solid transparent;
-  border-radius: 999px;
-  background: none;
-  color: var(--foreground);
-  font: inherit;
-  font-size: 0.875rem;
-  cursor: pointer;
-}
-
-.theme #theme-auto {
-  padding-inline: 0.75rem;
-  border-color: var(--foreground);
-}
-
-:root[data-theme] #theme-auto:not(:hover) {
-  border-color: var(--border);
-  color: var(--muted-foreground);
-}
-
-:root[data-theme] .check {
-  visibility: hidden;
 }
 
 .track {
@@ -308,34 +295,11 @@ main:focus {
   transition: none !important;
 }
 
-@media (max-width: 30rem) {
-  .brand {
-    flex-basis: 100%;
-  }
-
-  .language {
-    margin-left: 0;
-  }
-
-  .theme {
-    margin-left: auto;
-  }
-}
-
 .site-header nav {
-  flex-basis: 100%;
-}
-
-.site-header nav,
-.site-header nav ul {
   display: flex;
+  flex: 1 1 auto;
   flex-wrap: wrap;
   column-gap: 1.25rem;
-}
-
-.site-header nav ul {
-  padding: 0;
-  list-style: none;
 }
 
 .site-header nav a {
@@ -356,21 +320,6 @@ main:focus {
   border-bottom-color: var(--primary);
   color: var(--foreground);
   font-weight: 600;
-}
-
-@media (min-width: 56rem) {
-  .bar {
-    padding-block: 0.75rem;
-  }
-
-  .language {
-    margin-left: 0;
-  }
-
-  .site-header nav {
-    flex-basis: auto;
-    margin-left: auto;
-  }
 }
 
 /* Opening */
@@ -487,7 +436,7 @@ h1 {
   line-height: 1.5;
 }
 
-/* Experience: the trail continues as a line with waypoints. */
+/* Experience: a line with one point per role. */
 
 .timeline {
   max-width: 52rem;
@@ -616,33 +565,171 @@ a.cta:hover {
   background: var(--muted-foreground);
 }
 
+/* Contact: the text takes the sky and the landscape closes the page. */
+
+main[data-page="contact"] {
+  display: flex;
+  flex-direction: column;
+}
+
+main[data-page="contact"] + footer {
+  margin-top: 0;
+}
+
+[data-page="contact"] .hero {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  padding-block: clamp(1.75rem, 5vw, 3.5rem) 0;
+}
+
+[data-page="contact"] h1 {
+  max-width: none;
+  font-size: 1.125rem;
+  line-height: 1.5;
+  letter-spacing: -0.015em;
+}
+
+[data-page="contact"] h2 {
+  margin-top: 0.5rem;
+  font-size: clamp(2.125rem, 1.25rem + 4.4vw, 5rem);
+  line-height: 1.04;
+  letter-spacing: -0.045em;
+}
+
+.talk {
+  display: grid;
+  gap: 1.5rem 3rem;
+  margin-block: clamp(1.25rem, 3vw, 2.5rem) clamp(1.5rem, 4vw, 3rem);
+}
+
+.talk > p {
+  max-width: 62ch;
+  color: var(--muted-foreground);
+  font-size: clamp(1.0625rem, 1rem + 0.35vw, 1.25rem);
+}
+
 .channels {
-  max-width: 44rem;
+  display: grid;
+  gap: 0.75rem;
   padding: 0;
-  border-bottom: 1px solid var(--border);
   list-style: none;
 }
 
-.channels > * {
-  display: flex;
-  flex-wrap: wrap;
+.channels a {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.25rem 1.5rem;
-  min-height: 4rem;
-  padding-block: 0.75rem;
-  border-top: 1px solid var(--border);
+  gap: 0.25rem 1rem;
+  height: 100%;
+  min-height: 4.5rem;
+  padding: 0.875rem 1rem;
+  border: 1px solid var(--muted-foreground);
+  border-radius: var(--radius);
+  line-height: 1.4;
+  text-decoration: none;
 }
 
-.channels a {
-  min-width: 0;
-  font-size: 1.0625rem;
-  font-weight: 500;
+.channels a:hover {
+  border-color: var(--foreground);
+  background: var(--muted);
+}
+
+.channels li:first-child a {
+  border-color: transparent;
+  background: var(--foreground);
+  color: var(--background);
+}
+
+.channels li:first-child a:hover {
+  background: var(--muted-foreground);
+}
+
+.channels svg {
+  width: 1.5rem;
+  height: 1.5rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.channels strong,
+.channels small {
+  display: block;
   overflow-wrap: anywhere;
 }
 
-.channels li > a {
-  padding-block: 0.5rem;
+.channels strong {
+  font-size: 1.1875rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.channels small {
+  color: var(--muted-foreground);
+  font-size: 0.875rem;
+}
+
+.channels li:first-child small {
+  color: inherit;
+}
+
+@media (min-width: 40rem) {
+  .channels {
+    grid-template-columns: 3fr 2fr;
+  }
+
+  /* Alone or followed by two others, the first channel takes the whole row. */
+  .channels li:first-child:nth-last-child(odd) {
+    grid-column: 1 / -1;
+  }
+
+  .channels:has(> :nth-child(3)) {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .channels a {
+    grid-template-columns: 1fr auto;
+    align-content: space-between;
+    row-gap: 1.25rem;
+    padding: 1.25rem;
+  }
+
+  .channels a > span {
+    grid-area: 2 / 1 / auto / -1;
+  }
+
+  .channels strong {
+    font-size: 1.5rem;
+  }
+}
+
+@media (min-width: 56rem) {
+  .talk {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  }
+}
+
+/*
+ * The lowest 76 of the 480 units of the drawing are only ground: trimmed, the landscape rests on
+ * the footer. The margin takes the same strip out of the flow.
+ */
+[data-page="contact"] .alpine-scene {
+  flex: none;
+  margin-top: auto;
+  margin-bottom: calc(-76 / var(--alpine-crop-width) * 100cqw);
+  clip-path: inset(0 0 15.833% 0);
+}
+
+@media (min-width: 30rem) {
+  [data-page="contact"] .alpine-scene {
+    width: 100cqw;
+    max-width: none;
+    margin-bottom: calc(-76 / 1440 * 100cqw);
+    margin-left: calc(50% - 50cqw);
+  }
 }
 
 /* Footer */
@@ -698,6 +785,10 @@ footer a:hover {
     border-color: LinkText;
   }
 
+  .channels li:first-child a {
+    border: 3px solid LinkText;
+  }
+
   .site-header nav a[aria-current="page"] {
     border-bottom-color: Highlight;
   }
@@ -728,7 +819,7 @@ footer a:hover {
 
 /*
  * Small screens crop the sides: the box ratio sets the visible width, in viewBox units, and the
- * offset sets where it starts. Every waypoint and reflection stays inside.
+ * offset sets where it starts. Every summit and reflection stays inside.
  */
 
 .alpine-scene {
@@ -751,19 +842,24 @@ footer a:hover {
   --alpine-crop-width: 1206;
 }
 
+.alpine-scene[data-scene="about"] {
+  --alpine-crop-start: 226;
+  --alpine-crop-width: 1130;
+}
+
 .alpine-scene[data-scene="experience"] {
   --alpine-crop-start: 31;
-  --alpine-crop-width: 1048;
+  --alpine-crop-width: 1095;
 }
 
 .alpine-scene[data-scene="projects"] {
-  --alpine-crop-start: 336;
-  --alpine-crop-width: 774;
+  --alpine-crop-start: 130;
+  --alpine-crop-width: 1130;
 }
 
 .alpine-scene[data-scene="contact"] {
   --alpine-crop-start: 74;
-  --alpine-crop-width: 1188;
+  --alpine-crop-width: 1250;
 }
 
 /* Wider screens show the whole drawing: large on Home, discreet on the inner pages. */
@@ -812,8 +908,6 @@ footer a:hover {
   --alpine-shared-3: var(--alpine-day, #1d5074) var(--alpine-night, #123856);
   --alpine-shared-4: var(--alpine-day, #092641) var(--alpine-night, #07182d);
   --alpine-shared-5: var(--alpine-day, #143858) var(--alpine-night, #0b203b);
-  --alpine-shared-6: var(--alpine-day, #ffffff) var(--alpine-night, #082f4e);
-  --alpine-shared-7: var(--alpine-day, #0083a9) var(--alpine-night, #47ebff);
 }
 
 .alpine-scene[data-scene="home"] {
@@ -840,6 +934,43 @@ footer a:hover {
   --alpine-home-21: var(--alpine-day, #98dce7) var(--alpine-night, #4c94b3);
   --alpine-home-22: var(--alpine-day, #cef6fa) var(--alpine-night, #99d7ef);
   --alpine-home-23: var(--alpine-day, #fff0cb) var(--alpine-night, #bbeaff);
+}
+
+.alpine-scene[data-scene="about"] {
+  --alpine-about-1: var(--alpine-day, #ffe0b2) var(--alpine-night, #f5fdff);
+  --alpine-about-2: var(--alpine-day, #fff1da) var(--alpine-night, #cdedff);
+  --alpine-about-3: var(--alpine-day, #ffffff) var(--alpine-night, #86b8df);
+  --alpine-about-4: var(--alpine-day, #ffecd3) var(--alpine-night, #b4d6f4);
+  --alpine-about-5: var(--alpine-day, #e2eff8) var(--alpine-night, #6fa3d3);
+  --alpine-about-6: var(--alpine-day, #bcdaed) var(--alpine-night, #3d6a98);
+  --alpine-about-7: var(--alpine-day, #4f83ac) var(--alpine-night, #315d88);
+  --alpine-about-8: var(--alpine-day, #2c648f) var(--alpine-night, #1a3d66);
+  --alpine-about-9: var(--alpine-day, #1a4b73) var(--alpine-night, #0e264a);
+  --alpine-about-10: var(--alpine-day, #103754) var(--alpine-night, #0c1c38);
+  --alpine-about-11: var(--alpine-day, #fff6e8) var(--alpine-night, #e0f4ff);
+  --alpine-about-12: var(--alpine-day, #edf6fc) var(--alpine-night, #a9d6f6);
+  --alpine-about-13: var(--alpine-day, #c6dff0) var(--alpine-night, #659bcc);
+  --alpine-about-14: var(--alpine-day, #8cb8d5) var(--alpine-night, #41709f);
+  --alpine-about-15: var(--alpine-day, #c9e1f0) var(--alpine-night, #9ccbee);
+  --alpine-about-16: var(--alpine-day, #92bad8) var(--alpine-night, #5f93c8);
+  --alpine-about-17: var(--alpine-day, #5f95bd) var(--alpine-night, #37699d);
+  --alpine-about-18: var(--alpine-day, #3a6f97) var(--alpine-night, #1f4570);
+  --alpine-about-19: var(--alpine-day, #fff4e0) var(--alpine-night, #8fbfe0);
+  --alpine-about-20: var(--alpine-day, #ffedca) var(--alpine-night, #cdeaff);
+  --alpine-about-21: var(--alpine-day, #fffdf8) var(--alpine-night, #78abd3);
+  --alpine-about-22: var(--alpine-day, #3a86ae) var(--alpine-night, #14375a);
+  --alpine-about-23: var(--alpine-day, #62b4cf) var(--alpine-night, #28658c);
+  --alpine-about-24: var(--alpine-day, #a3e0ea) var(--alpine-night, #559dbb);
+  --alpine-about-25: var(--alpine-day, #d3f7fa) var(--alpine-night, #9cd9f0);
+  --alpine-about-26: var(--alpine-day, #dbe9f3) var(--alpine-night, #1b3157);
+  --alpine-about-27: var(--alpine-day, #abcde2) var(--alpine-night, #244a72);
+  --alpine-about-28: var(--alpine-day, #93bfd9) var(--alpine-night, #305e86);
+  --alpine-about-29: var(--alpine-day, #c5e0f0) var(--alpine-night, #467fb0);
+  --alpine-about-30: var(--alpine-day, #76aaca) var(--alpine-night, #37739a);
+  --alpine-about-31: var(--alpine-day, #a3c8df) var(--alpine-night, #3c6c9a);
+  --alpine-about-32: var(--alpine-day, #578eb5) var(--alpine-night, #2b5586);
+  --alpine-about-33: var(--alpine-day, #38739c) var(--alpine-night, #204677);
+  --alpine-about-34: var(--alpine-day, #fff3d6) var(--alpine-night, #c4ecff);
 }
 
 .alpine-scene[data-scene="experience"] {
@@ -959,32 +1090,6 @@ footer a:hover {
   --alpine-contact-40: var(--alpine-day, #bfe7f2) var(--alpine-night, #87bcde);
   --alpine-contact-41: var(--alpine-day, #ffbd94) var(--alpine-night, #99bdff);
   --alpine-contact-42: var(--alpine-day, #13395e) var(--alpine-night, #102948);
-}
-
-/* The Home waypoints light up once, from the valley to the summit, in 1.4s. */
-
-@media (prefers-reduced-motion: no-preference) {
-  [data-scene="home"] .alpine-marker {
-    animation: alpine-marker 500ms ease-out backwards;
-  }
-
-  [data-scene="home"] .alpine-marker + .alpine-marker {
-    animation-delay: 300ms;
-  }
-
-  [data-scene="home"] .alpine-marker + .alpine-marker + .alpine-marker {
-    animation-delay: 600ms;
-  }
-
-  [data-scene="home"] .alpine-marker + .alpine-marker + .alpine-marker + .alpine-marker {
-    animation-delay: 900ms;
-  }
-}
-
-@keyframes alpine-marker {
-  from {
-    opacity: 0.2;
-  }
 }
 
 @media print {

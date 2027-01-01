@@ -433,6 +433,289 @@
       }
     }
   ],
-  "removals": [],
+  "removals": [
+    {
+      "file": "scripts/showcase.test.mts",
+      "groups": ["provisional static showcase"],
+      "title": "names the theme switch and Auto and hides both without JavaScript",
+      "reason": "The Auto button was removed; the switch keeps its own test",
+      "context": {
+        "runner": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "scripts/showcase.test.mts",
+      "groups": ["provisional static showcase"],
+      "title": "animates scenes only without reduced motion and leaves them out of print",
+      "reason": "No scene is animated; the new test checks that and the print rule",
+      "context": {
+        "runner": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "scripts/showcase.test.mts",
+      "groups": ["provisional static showcase"],
+      "title": "ends each opening with its decorative scene and leaves About without one",
+      "reason": "About has a scene now; the new test requires one on every page",
+      "context": {
+        "runner": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "walks the en header with Tab and Shift+Tab, language third (CA-02)",
+      "reason": "The language is now the second stop, covered by the test that says so",
+      "context": {
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "walks the pt-BR header with Tab and Shift+Tab, language third (CA-02)",
+      "reason": "The language is now the second stop, covered by the test that says so",
+      "context": {
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "colors the waypoints by the effective theme, in Auto and fixed (RA7)",
+      "reason": "The scenes have no waypoints; a new test compares every color of the scene",
+      "context": {
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "highlights the Home waypoints once, within 1.5 s (RA7)",
+      "reason": "The waypoints and their animation were removed",
+      "context": {
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "keeps the scenes of the other pages static (RA7)",
+      "reason": "Every scene is static now, Home included, in a single new test",
+      "context": {
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "shows the final scene at once with reduced motion (RA7)",
+      "reason": "No scene is animated; the new static test also runs with reduced motion",
+      "context": {
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "shows the final Home scene when animations are disabled (RA7)",
+      "reason": "No scene is animated, so there is no final state to reach",
+      "context": {
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "walks the en header with Tab and Shift+Tab, language third (CA-02)",
+      "reason": "The language is now the second stop, covered by the test that says so",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "walks the pt-BR header with Tab and Shift+Tab, language third (CA-02)",
+      "reason": "The language is now the second stop, covered by the test that says so",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "colors the waypoints by the effective theme, in Auto and fixed (RA7)",
+      "reason": "The scenes have no waypoints; a new test compares every color of the scene",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "highlights the Home waypoints once, within 1.5 s (RA7)",
+      "reason": "The waypoints and their animation were removed",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "keeps the scenes of the other pages static (RA7)",
+      "reason": "Every scene is static now, Home included, in a single new test",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "shows the final scene at once with reduced motion (RA7)",
+      "reason": "No scene is animated; the new static test also runs with reduced motion",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "shows the final Home scene when animations are disabled (RA7)",
+      "reason": "No scene is animated, so there is no final state to reach",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "walks the en header with Tab and Shift+Tab, language third (CA-02)",
+      "reason": "The language is now the second stop, covered by the test that says so",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "walks the pt-BR header with Tab and Shift+Tab, language third (CA-02)",
+      "reason": "The language is now the second stop, covered by the test that says so",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "colors the waypoints by the effective theme, in Auto and fixed (RA7)",
+      "reason": "The scenes have no waypoints; a new test compares every color of the scene",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "highlights the Home waypoints once, within 1.5 s (RA7)",
+      "reason": "The waypoints and their animation were removed",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "keeps the scenes of the other pages static (RA7)",
+      "reason": "Every scene is static now, Home included, in a single new test",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "shows the final scene at once with reduced motion (RA7)",
+      "reason": "No scene is animated; the new static test also runs with reduced motion",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "shows the final Home scene when animations are disabled (RA7)",
+      "reason": "No scene is animated, so there is no final state to reach",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    }
+  ],
   "support": []
 }
