@@ -48,7 +48,7 @@ Home, Sobre, Experiência, Projetos e Contato saem de `showcase/` só na Vercel,
 - Fora de `VERCEL_ENV=production`, as páginas são geradas como prévia, sem indexação.
 - Os textos de interface, em inglês e português, são próprios de `showcase/`. Não vêm dos catálogos do Astro.
 - O tema segue a preferência do sistema, inclusive sem JavaScript. Com JavaScript, um `<select>` nativo opcional permite trocar e guarda a escolha no navegador, na chave `theme`.
-- Projetos aparecem todos, sem filtro nesta versão. As dez páginas não têm RUM.
+- Na Home, entram até 3 projetos com texto no idioma e `featured: true`, na ordem do catálogo, filtrando os dois critérios antes do limite. Sem nenhum elegível, a seção de projetos e seu CTA são omitidos nesse idioma. Em Projetos, aparecem todos os itens com texto no idioma, sem filtro nem limite nesta versão. As dez páginas não têm RUM.
 - A [autorização por item e idioma](../../specs/005-site-publico.md#insumos-para-publicação) vale também para `showcase/content.json`. Nenhum dado privado entra ali, porque o repositório é público.
 - O teste [`scripts/showcase.test.mts`](../../scripts/showcase.test.mts) usa só dados fictícios.
 - `pnpm build`, `pnpm dev` e as imagens Docker não usam `showcase/`.
