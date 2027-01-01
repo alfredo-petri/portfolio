@@ -295,7 +295,7 @@ describe("local selection", () => {
       const owners = jobs.filter(({ units }) => units.some(({ files }) => files.includes(file)))
       assert.deepEqual(
         owners.map(({ name }) => name),
-        ["fast"]
+        ["tooling"]
       )
       const units = owners.flatMap((job) => job.units)
       assert.deepEqual(reportUnits(units, ci), units)
@@ -320,7 +320,7 @@ describe("local selection", () => {
       assert.match(problems(), /suite-push-run\.test\.mts did not run/)
       // The final check of the CI compares with the whole plan, whatever a job left out.
       const plan = owners.map((job) => ({ ...job, units: [planned] }))
-      const reports = [{ job: "fast", units: [{ ...report("passed"), files: [] }] }]
+      const reports = [{ job: "tooling", units: [{ ...report("passed"), files: [] }] }]
       const missing = planProblems(plan, reports, []).join("\n")
       assert.match(missing, /suite-push-run\.test\.mts did not run/)
     }
