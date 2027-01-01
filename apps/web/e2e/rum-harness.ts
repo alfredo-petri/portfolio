@@ -6,6 +6,8 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
+import { astroCacheOf, checkoutBuild } from "../src/test/checkout-build.ts"
+
 export const ORIGIN = "https://alfredopetri.dev.br"
 export const VERSION = (
   JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8")) as {
@@ -50,32 +52,59 @@ export type WebBuild = {
 /** `app` may be a disposable copy of the web, with other pages or content. */
 export const buildNodeWeb = (app = APP): WebBuild => {
   // Always below the app, where the build finds its packages.
-  const cache = app === APP ? CACHE : app
+  const fromCheckout = app === APP
+  const cache = fromCheckout ? CACHE : app
   mkdirSync(cache, { recursive: true })
   const outDir = mkdtempSync(join(cache, "web-rum-e2e-"))
   const base = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !BUILD_KEYS.includes(key))
   )
-  execFileSync(join(app, "node_modules/.bin/astro"), ["build", "--outDir", outDir], {
-    cwd: app,
-    env: {
-      ...base,
-      ASTRO_TELEMETRY_DISABLED: "1",
-      WEB_ADAPTER: "node",
-      WEB_RUM: "true",
-      PUBLIC_ORIGIN: ORIGIN,
-      SERVICE_VERSION: VERSION,
-      SERVICE_COMMIT_SHA: COMMIT,
-    },
-    stdio: "pipe",
-  })
+  // A copy already has its own cache, in its node_modules.
+  const own = fromCheckout
+    ? checkoutBuild(outDir)
+    : { args: ["build", "--outDir", outDir], env: {} }
+  const folders = fromCheckout ? [outDir, astroCacheOf(outDir)] : [outDir]
+  const cleanup = () => {
+    const errors: unknown[] = []
+    for (const folder of folders) {
+      try {
+        rmSync(folder, { recursive: true, force: true })
+      } catch (error) {
+        errors.push(error)
+      }
+    }
+    if (errors.length > 0) throw errors[0]
+  }
+  try {
+    execFileSync(join(app, "node_modules/.bin/astro"), own.args, {
+      cwd: app,
+      env: {
+        ...base,
+        ...own.env,
+        ASTRO_TELEMETRY_DISABLED: "1",
+        WEB_ADAPTER: "node",
+        WEB_RUM: "true",
+        PUBLIC_ORIGIN: ORIGIN,
+        SERVICE_VERSION: VERSION,
+        SERVICE_COMMIT_SHA: COMMIT,
+      },
+      stdio: "pipe",
+    })
+  } catch (error) {
+    try {
+      cleanup()
+    } catch {
+      // Keep the original build error, including the Astro output.
+    }
+    throw error
+  }
   const serverDir = join(outDir, "server")
   return {
     outDir,
     clientDir: join(outDir, "client"),
     serverDir,
     entryUrl: pathToFileURL(join(serverDir, "entry.mjs")).href,
-    cleanup: () => rmSync(outDir, { recursive: true, force: true }),
+    cleanup,
   }
 }
 

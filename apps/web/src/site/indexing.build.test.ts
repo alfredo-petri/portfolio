@@ -4,6 +4,8 @@ import { join, resolve } from "node:path"
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
+import { checkoutBuild } from "../test/checkout-build.ts"
+
 const APP = resolve(import.meta.dirname, "../..")
 // Inside the app: Astro moves build files with rename(), which fails across filesystems.
 const CACHE = join(APP, "node_modules/.cache")
@@ -18,9 +20,10 @@ const build = (name: string, env: Record<string, string>) => {
       ([key]) => key !== "VERCEL_ENV" && key !== "NODE_ENV" && key !== "WEB_RUM"
     )
   )
-  execFileSync("pnpm", ["exec", "astro", "build", "--outDir", outDir], {
+  const own = checkoutBuild(outDir)
+  execFileSync("pnpm", ["exec", "astro", ...own.args], {
     cwd: APP,
-    env: { ...base, ASTRO_TELEMETRY_DISABLED: "1", ...env },
+    env: { ...base, ASTRO_TELEMETRY_DISABLED: "1", ...env, ...own.env },
     stdio: "pipe",
   })
   return (file: string) => readFileSync(join(outDir, file), "utf8")
