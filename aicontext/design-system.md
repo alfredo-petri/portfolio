@@ -24,20 +24,24 @@ No padrão inicial, usar `border border-border bg-card rounded-lg p-4 md:p-6` no
 
 ## Direção alpina da P4
 
-Direção escolhida para o site público, com [spec e plano aprovados](../specs/005-site-publico.md#7-acessibilidade-e-desempenho). Na abertura da Home, uma composição original de montanhas e neve mostra uma trilha com marcos até o cume. Usar Geist Sans e Mono, planos Zinc e um único acento ciano pelos tokens atuais, nos dois temas. Reservar o ciano de baixo contraste para detalhes decorativos. Morpheus fica para a P5.
+Direção escolhida para o site público, com [spec e plano aprovados](../specs/005-site-publico.md#7-acessibilidade-e-desempenho). Na abertura da Home, uma composição original de montanhas e neve mostra o vale, o lago e os cumes. Usar Geist Sans e Mono, planos Zinc e um único acento ciano pelos tokens atuais, nos dois temas. Reservar o ciano de baixo contraste para detalhes decorativos. Morpheus fica para a P5.
 
-Em Experiência e Projetos, retomar discretamente a trilha sem competir com datas, filtros e links. Contato encerra o percurso sem sugerir que uma mensagem foi enviada. Em Sobre e nos artigos, preservar a coluna de leitura. A metáfora não cria etapas de navegação nem muda rotas, telas ou ordem das seções.
+Em Sobre, Experiência e Projetos, retomar discretamente a paisagem sem competir com texto, datas, filtros e links. Contato encerra o percurso sem sugerir que uma mensagem foi enviada. Em Sobre e nos artigos, preservar a coluna de leitura; os artigos não têm cena. A metáfora não cria etapas de navegação nem muda rotas, telas ou ordem das seções.
 
-Uma animação breve e finita destaca o percurso na abertura. A cena estática já mostra a chegada ao cume. Com movimento reduzido, exibi-la diretamente, sem depender da redução global de duração. Sem JS decorativo obrigatório, captura da rolagem ou sobreposição ao texto. Conferir o [roteiro de acessibilidade e movimento](../specs/005-site-publico.md#roteiro-de-acessibilidade-e-movimento).
+As cenas são estáticas e não têm marcos nem trilha desenhada ([decisão de 2027-01-01](../specs/005-site-publico.md#ajustes-de-2027-01-01)). Sem JS decorativo obrigatório, captura da rolagem ou sobreposição ao texto. Conferir o [roteiro de acessibilidade e movimento](../specs/005-site-publico.md#roteiro-de-acessibilidade-e-movimento).
 
 ### O que já existe
 
-A [identidade visual e os controles](../specs/005-site-publico.md#identidade-visual-e-controles) da Spec 005 detalham esta direção: fase da luz por página e tema, marcos sem traço entre eles e os dois controles de tema.
+A [identidade visual e os controles](../specs/005-site-publico.md#identidade-visual-e-controles) da Spec 005 detalham esta direção: fase da luz por página e tema, ordem do cabeçalho, composição de Contato e controle de tema.
 
-- **Implementado só na vitrine (V1):** as [páginas provisórias da Vercel](modulos/portfolio.md#páginas-provisórias-na-vercel) têm as cenas de Home, Experiência, Projetos e Contato, o chip de idioma, o `switch` de tema e o botão Auto. Sobre não tem cena.
+- **Implementado só na vitrine (V1):** as [páginas provisórias da Vercel](modulos/portfolio.md#páginas-provisórias-na-vercel) têm uma cena em cada uma das cinco páginas, o chip de idioma e o `switch` de tema.
 - **Em andamento no Astro:** as páginas em Astro continuam sem cena, com o alternador de idioma e o menu de tema Radix descritos neste guia. As regras de menu acima valem enquanto ele existir.
 
-Na vitrine, a cena é o último elemento da abertura, em fluxo, com proporção fixa no CSS e fora da árvore de acessibilidade. Cada cor da ilustração é um par claro e escuro em variáveis `--alpine-*`, de uso exclusivo da arte; texto e controles usam os tokens. Os IDs do SVG começam por `alpine-<página>-`, para não colidir com âncoras e controles. Abaixo de 30rem, as laterais são cortadas sem perder marcos. Só os marcos da Home se destacam, uma vez, em 1,4 s, e apenas sem `prefers-reduced-motion: reduce`. A impressão omite a cena.
+Na vitrine, a cena é o último elemento da abertura, em fluxo, com proporção fixa no CSS e fora da árvore de acessibilidade. Cada cor da ilustração é um par claro e escuro em variáveis `--alpine-*`, de uso exclusivo da arte; texto e controles usam os tokens. Os IDs do SVG começam por `alpine-<página>-`, para não colidir com âncoras e controles. Abaixo de 30rem, as laterais são cortadas sem perder cumes nem reflexos; em Projetos, o corte deixa os pinheiros de fora. A impressão omite a cena.
+
+**Larguras:** a cena da Home ocupa a tela até 1440 px; as de Sobre, Experiência e Projetos têm no máximo 40rem, à direita; a de Contato vai de borda a borda em qualquer largura. Em Contato, as 76 unidades mais baixas do desenho são só terreno: o CSS as corta e as tira do fluxo para a paisagem assentar no rodapé. Se o desenho mudar, rever esse número em `style.css`. Em telas altas, o que cresce é o céu.
+
+**Cabeçalho:** o HTML traz os controles antes do menu, e uma linha flexível invertida os coloca à direita. Sem espaço, o menu desce para a linha de baixo, sem ponto de quebra fixo. Motivo da ordem na [Spec 005](../specs/005-site-publico.md#identidade-visual-e-controles).
 
 ## Estados e acessibilidade
 
@@ -58,8 +62,9 @@ Toda listagem e operação assíncrona acima de 200 ms exige carregamento contex
 | HomeContent | [componente](../apps/web/src/components/HomeContent.astro), Astro | `locale`; conteúdo da Home |
 | ThemeToggle | [ilha](../apps/web/src/theme/ThemeToggle.tsx), React `client:load` | `labels` (`label`, `light`, `dark`, `system`); menu de rádio Radix com o [hook](../apps/web/src/theme/use-theme.ts) `useTheme` |
 | Button, DropdownMenu | [ui](../apps/web/src/components/ui/), shadcn/ui (Radix) | Primitivos gerados pelo CLI do shadcn; variantes `default`, `ghost` e tamanhos, entre outras. O foco usa `outline-foreground`; os itens do menu usam contorno interno e não animam o contorno |
-| Chip de idioma (vitrine) | [`languageChip`](../showcase/render.mjs), HTML, sem JS | `EN` e `PT-BR` em ordem fixa; o atual é texto com `aria-current`, o outro é o único link, terceiro foco da página |
-| Controles de tema (vitrine) | [`themeControls`](../showcase/render.mjs), HTML e script do `head` | `switch` `#theme` com nome fixo e estado do tema efetivo; botão `#theme-auto` com `aria-pressed` e ✓. Ocultos sem JS |
-| Cenas alpinas (vitrine) | [`renderScene`](../showcase/scenes.mjs), [SVG](../showcase/scenes/) inline | Página; devolve a cena decorativa ou, em Sobre, texto vazio. Página desconhecida é erro |
+| Chip de idioma (vitrine) | [`languageChip`](../showcase/render.mjs), HTML, sem JS | `EN` e `PT-BR` em ordem fixa; o atual é texto com `aria-current`, o outro é o único link, segundo foco da página. Trilho de 28 px; link com 44 px de altura e largura mínima, sem fundo, para a área de toque não aparecer |
+| Tema (vitrine) | [`themeSwitch`](../showcase/render.mjs), HTML e script do `head` | `switch` `#theme` com nome fixo e estado do tema efetivo, trilho de 52 × 28 px em alvo de 52 × 44 px. Oculto sem JS |
+| Canais de Contato (vitrine) | [`renderContact`](../showcase/render.mjs), HTML, sem JS | 1 a 3 canais `linkedin`, `github` ou `email`, com ícone próprio, nome e endereço visíveis; seta só nos que abrem outro site. LinkedIn vem primeiro; o primeiro é preenchido e maior, os outros são contornados |
+| Cenas alpinas (vitrine) | [`renderScene`](../showcase/scenes.mjs), [SVG](../showcase/scenes/) inline | Página; devolve a cena decorativa. Página desconhecida é erro |
 
 Registrar cada novo componente na mesma alteração, com tipo, caminho, função, entradas e variantes. Colocar componentes usados por mais de um módulo em `src/components/` da aplicação; específicos em `src/features/<domínio>/components/`. Layouts de rota permanecem na camada de apresentação.

@@ -7,7 +7,7 @@ const read = (page) =>
 
 const SCENES = new Map([
   ["home", read("home")],
-  ["about", ""],
+  ["about", read("about")],
   ["experience", read("experience")],
   ["projects", read("projects")],
   ["contact", read("contact")],

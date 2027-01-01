@@ -99,18 +99,5 @@
 <path transform="scale(-1 1)" fill="var(--alpine-contact-29)" d="M-1 13L-4 22 -2 21ZM-1 24L-6 32 -3 31ZM-3 36L-8 42 -5 41ZM-4 45L-9 51 -5 50ZM-5 55L-11 61 -6 59ZM-6 65L-13 71 -7 69Z" opacity=".76"/>
 </g>
 <path fill="var(--alpine-shared-4)" d="M0 380L279 454H0ZM1440 367Q1220 375 1033 440H1440Z"/>
-<g class="alpine-marker">
-<circle cx="457" cy="71" r="10" fill="var(--alpine-shared-6)"/>
-<circle cx="457" cy="71" r="6.8" fill="var(--alpine-shared-7)"/>
-</g>
-<g class="alpine-marker">
-<circle cx="752" cy="310" r="10" fill="var(--alpine-shared-6)"/>
-<circle cx="752" cy="310" r="6.8" fill="var(--alpine-shared-7)"/>
-</g>
-<g class="alpine-marker">
-<circle cx="1183" cy="154" r="14.5" fill="var(--alpine-shared-6)"/>
-<circle cx="1183" cy="154" r="11.8" fill="var(--alpine-shared-7)"/>
-<circle cx="1183" cy="154" r="6.6" fill="var(--alpine-shared-6)"/>
-</g>
 </g>
 </svg>

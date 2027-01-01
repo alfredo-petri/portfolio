@@ -239,10 +239,12 @@ const focusablesOf = (document: ReturnType<typeof parse>): Element[] =>
       (name === "a" && attributes.has("href")) || ["button", "select", "input"].includes(name)
   )
 
+type Blocked = "nothing" | "reads" | "writes" | "everything"
+
 /** Runs the page script against the few browser features it uses. */
 const runTheme = (
   code: string,
-  { saved, dark, blocked = false }: { saved?: string; dark: boolean; blocked?: boolean }
+  { saved, dark, blocked = "nothing" }: { saved?: string; dark: boolean; blocked?: Blocked }
 ) => {
   const listeners = new Map<string, ((event: unknown) => void)[]>()
   const listen = (type: string, listener: (event: unknown) => void): void => {
@@ -251,20 +253,15 @@ const runTheme = (
   const emit = (type: string, event: unknown = {}): void => {
     for (const listener of listeners.get(type) ?? []) listener(event)
   }
-  const controlOf = (id: string) => {
-    const attributes = new Map<string, string>()
-    return {
-      id,
-      attributes,
-      setAttribute: (name: string, value: string) => attributes.set(name, value),
-    }
+  const attributes = new Map<string, string>()
+  const control = {
+    id: "theme",
+    setAttribute: (name: string, value: string) => attributes.set(name, value),
   }
-  const controls = { theme: controlOf("theme"), "theme-auto": controlOf("theme-auto") }
   const store = new Map<string, string>(saved === undefined ? [] : [["theme", saved]])
   const writes: string[] = []
-  const storage = <T,>(run: () => T): T => {
-    if (blocked) throw new Error("storage-blocked")
-    return run()
+  const guard = (kind: "reads" | "writes"): void => {
+    if (blocked === kind || blocked === "everything") throw new Error("storage-blocked")
   }
   const system = {
     matches: dark,
@@ -280,16 +277,24 @@ const runTheme = (
   runInNewContext(code, {
     document: {
       documentElement: html,
-      getElementById: (id: keyof typeof controls) => (parsed ? controls[id] : null),
+      getElementById: (id: string) => (parsed && id === control.id ? control : null),
       addEventListener: listen,
     },
     localStorage: {
-      getItem: (key: string) => storage(() => store.get(key) ?? null),
-      setItem: (key: string, value: string) =>
-        storage(() => {
-          writes.push(`${key}=${value}`)
-          store.set(key, value)
-        }),
+      getItem: (key: string) => {
+        guard("reads")
+        return store.get(key) ?? null
+      },
+      setItem: (key: string, value: string) => {
+        guard("writes")
+        writes.push(`${key}=${value}`)
+        store.set(key, value)
+      },
+      removeItem: (key: string) => {
+        guard("writes")
+        writes.push(`-${key}`)
+        store.delete(key)
+      },
     },
     matchMedia: () => system,
     addEventListener: listen,
@@ -308,24 +313,24 @@ const runTheme = (
     store,
     writes,
     beforeParsing,
-    /** Fixed theme, color scheme, switch state and Auto state. */
+    /** Saved theme on the page, color scheme and switch state. */
     state: () =>
-      [
-        html.dataset.theme ?? "none",
-        html.style.colorScheme,
-        controls.theme.attributes.get("aria-checked"),
-        controls["theme-auto"].attributes.get("aria-pressed"),
-      ].join("/"),
-    press: (id: keyof typeof controls) =>
+      [html.dataset.theme ?? "none", html.style.colorScheme, attributes.get("aria-checked")].join(
+        "/"
+      ),
+    press: () =>
       emit("click", {
         target: {
           closest: (selector: string) =>
-            selector.split(/\s*,\s*/).includes(`#${id}`) ? controls[id] : null,
+            selector.split(/\s*,\s*/).includes("#theme") ? control : null,
         },
       }),
     changeSystem: (matches: boolean) => {
       system.matches = matches
       emit("system", { matches })
+    },
+    block: (kind: Blocked) => {
+      blocked = kind
     },
     restore: () => emit("pageshow", { persisted: true }),
     nextFrame: () => {
@@ -556,8 +561,8 @@ describe("provisional static showcase", () => {
         check(parse(chip).anchors.length === 1, `chip-links: ${code}`)
         check(parse(chip).anchors[0]?.text === words(codes[other]), `chip-code: ${code}`)
 
-        const link = focusablesOf(document)[2]?.attributes
-        check(link?.get("href") === routeOf(page.id, other), `third-focus: ${code}`)
+        const link = focusablesOf(document)[1]?.attributes
+        check(link?.get("href") === routeOf(page.id, other), `second-focus: ${code}`)
         check(link?.get("lang") === other, `chip-lang: ${code}`)
         check(link?.get("hreflang") === other, `chip-hreflang: ${code}`)
         const name = link?.get("aria-label") ?? ""
@@ -566,24 +571,20 @@ describe("provisional static showcase", () => {
     })
   })
 
-  it("names the theme switch and Auto and hides both without JavaScript", async () => {
+  it("names the theme switch and hides it without JavaScript", async () => {
     const switches: Record<Locale, string> = { en: "Dark mode", "pt-BR": "Modo escuro" }
     await withShowcase(createContent(SPECIAL), false, ({ read }) => {
       for (const page of PAGES) {
         const code = codeOf(page)
         const document = parse(read(fileOf(page.route)))
-        const [toggle, auto] = focusablesOf(document).slice(3, 5)
-        for (const control of [toggle, auto]) {
-          check(control?.name === "button", `theme-button: ${code}`)
-          check(control?.attributes.get("type") === "button", `theme-button-type: ${code}`)
-        }
+        check(document.named("button").length === 1, `theme-controls: ${code}`)
+        const toggle = focusablesOf(document)[2]
+        check(toggle?.name === "button", `theme-button: ${code}`)
+        check(toggle?.attributes.get("type") === "button", `theme-button-type: ${code}`)
         check(toggle?.attributes.get("id") === "theme", `switch-id: ${code}`)
         check(toggle?.attributes.get("role") === "switch", `switch-role: ${code}`)
         check(toggle?.attributes.has("aria-checked") === true, `switch-state: ${code}`)
         check(toggle?.attributes.get("aria-label") === switches[page.locale], `switch: ${code}`)
-        check(auto?.attributes.get("id") === "theme-auto", `auto-id: ${code}`)
-        check(auto?.attributes.has("aria-pressed") === true, `auto-state: ${code}`)
-        check(auto?.attributes.get("aria-label")?.includes("Auto") === true, `auto-name: ${code}`)
         check(
           !document.elements.some(({ attributes }) => Number(attributes.get("tabindex")) > 0),
           `tabindex: ${code}`
@@ -615,30 +616,26 @@ describe("provisional static showcase", () => {
         const [own, opposite] = dark ? ["dark", "light"] : ["light", "dark"]
         const page = runTheme(code, { dark })
         check(page.beforeParsing.scripted !== undefined, `scripted: ${own}`)
-        check(page.state() === `none/light dark/${dark}/true`, `auto: ${own}`)
+        check(page.state() === `none/light dark/${dark}`, `auto: ${own}`)
 
-        page.press("theme")
+        page.press()
         check(page.html.dataset.switching !== undefined, `transitions-running: ${own}`)
         page.nextFrame()
         check(page.html.dataset.switching === undefined, `transitions-suspended: ${own}`)
-        check(page.state() === `${opposite}/${opposite}/${!dark}/false`, `opposite: ${own}`)
+        check(page.state() === `${opposite}/${opposite}/${!dark}`, `opposite: ${own}`)
         check(page.store.get("theme") === opposite, `saved-opposite: ${own}`)
 
+        // A saved choice stays, even while the system has the same theme.
         page.changeSystem(!dark)
         page.changeSystem(dark)
-        check(page.state() === `${opposite}/${opposite}/${!dark}/false`, `fixed: ${own}`)
+        check(page.state() === `${opposite}/${opposite}/${!dark}`, `fixed: ${own}`)
 
-        page.press("theme-auto")
-        check(page.state() === `none/light dark/${dark}/true`, `back-to-auto: ${own}`)
-        check(page.store.get("theme") === "system", `saved-auto: ${own}`)
-        page.press("theme-auto")
-        check(page.state() === `none/light dark/${dark}/true`, `auto-again: ${own}`)
-        check(
-          page.writes.join() === `theme=${opposite},theme=system,theme=system`,
-          `one-write-per-press: ${own}`
-        )
+        page.press()
+        check(page.state() === `none/light dark/${dark}`, `back-to-auto: ${own}`)
+        check(!page.store.has("theme"), `choice-removed: ${own}`)
+        check(page.writes.join() === `theme=${opposite},-theme`, `one-write-per-press: ${own}`)
         page.changeSystem(!dark)
-        check(page.state() === `none/light dark/${!dark}/true`, `follows-system: ${own}`)
+        check(page.state() === `none/light dark/${!dark}`, `follows-system: ${own}`)
       }
     })
   })
@@ -650,23 +647,178 @@ describe("provisional static showcase", () => {
         const page = runTheme(code, { saved, dark: saved === "light" })
         check(page.beforeParsing.theme === saved, `first-paint: ${saved}`)
         check(page.beforeParsing.scheme === saved, `first-scheme: ${saved}`)
-        check(page.state() === `${saved}/${saved}/${saved === "dark"}/false`, `saved: ${saved}`)
+        check(page.state() === `${saved}/${saved}/${saved === "dark"}`, `saved: ${saved}`)
         page.store.set("theme", "system")
         page.restore()
-        check(page.state() === `none/light dark/${saved === "light"}/true`, `restored: ${saved}`)
+        check(page.state() === `none/light dark/${saved === "light"}`, `restored: ${saved}`)
+
+        // Saved by an earlier version while the system already had the same theme.
+        const same = runTheme(code, { saved, dark: saved === "dark" })
+        same.changeSystem(saved === "light")
+        check(same.state() === `${saved}/${saved}/${saved === "dark"}`, `saved-as-system: ${saved}`)
+        same.press()
+        check(same.state() === `none/light dark/${saved === "light"}`, `left-saved: ${saved}`)
+        check(!same.store.has("theme"), `left-saved-removed: ${saved}`)
       }
       for (const saved of [undefined, "system", "sepia", ""]) {
         const page = runTheme(code, { saved, dark: true })
-        check(page.state() === "none/light dark/true/true", `fallback: ${saved}`)
+        check(page.state() === "none/light dark/true", `fallback: ${saved}`)
+        page.press()
+        check(page.state() === "light/light/false", `fallback-choice: ${saved}`)
       }
-      const blocked = runTheme(code, { dark: false, blocked: true })
-      check(blocked.state() === "none/light dark/false/true", "blocked-start")
-      blocked.press("theme")
-      check(blocked.state() === "dark/dark/true/false", "blocked-choice")
+      const blocked = runTheme(code, { dark: false, blocked: "everything" })
+      check(blocked.state() === "none/light dark/false", "blocked-start")
+      blocked.press()
+      check(blocked.state() === "dark/dark/true", "blocked-choice")
     })
   })
 
-  it("ends each opening with its decorative scene and leaves About without one", async () => {
+  it("keeps the theme on screen when storage is blocked, also after the page cache", async () => {
+    await withShowcase(createContent(SPECIAL), false, ({ read }) => {
+      const code = themeScriptOf(read)
+      for (const blocked of ["reads", "writes", "everything"] as const) {
+        const page = runTheme(code, { dark: false, blocked })
+        page.press()
+        check(page.state() === "dark/dark/true", `choice: ${blocked}`)
+        page.restore()
+        check(page.state() === "dark/dark/true", `choice-restored: ${blocked}`)
+        page.press()
+        check(page.state() === "none/light dark/false", `auto: ${blocked}`)
+        page.changeSystem(true)
+        page.restore()
+        check(page.state() === "none/light dark/true", `auto-restored: ${blocked}`)
+      }
+
+      // The old choice cannot be removed, and must not come back with the page.
+      const stuck = runTheme(code, { saved: "dark", dark: false, blocked: "writes" })
+      stuck.press()
+      stuck.restore()
+      check(stuck.state() === "none/light dark/false", "old-choice-returned")
+      stuck.block("nothing")
+      stuck.press()
+      stuck.press()
+      stuck.store.set("theme", "dark")
+      stuck.restore()
+      check(stuck.state() === "dark/dark/true", "storage-ignored-after-recovery")
+
+      const late = runTheme(code, { saved: "dark", dark: false })
+      late.block("reads")
+      late.restore()
+      check(late.state() === "dark/dark/true", "saved-choice-lost")
+    })
+  })
+
+  it("puts the controls before the menu and leaves the Home link to it", async () => {
+    const data = createContent(SPECIAL)
+    await withShowcase(data, false, ({ read }) => {
+      for (const page of PAGES) {
+        const code = codeOf(page)
+        const html = read(fileOf(page.route))
+        const header = /<header[\s\S]*?<\/header>/.exec(html)?.[0] ?? ""
+        const stops = focusablesOf(parse(header)).map(
+          ({ name, attributes }) => attributes.get("href") ?? name
+        )
+        const menu = PAGES.filter(({ locale }) => locale === page.locale).map(({ route }) => route)
+        const other = routeOf(page.id, page.locale === "en" ? "pt-BR" : "en")
+        check(stops.join() === [other, "button", ...menu].join(), `header-order: ${code}`)
+        const site = words(data.pages.home.jsonLd.name)
+        check(!parse(header).text.includes(site), `name-in-header: ${code}`)
+        const footer = /<footer[\s\S]*?<\/footer>/.exec(html)?.[0] ?? ""
+        check(parse(footer).text === site, `name-in-footer: ${code}`)
+      }
+    })
+  })
+
+  it("leads Contact with the question and LinkedIn, for one, two or three channels", async () => {
+    const urls: Record<string, string> = {
+      email: "mailto:person@example.com",
+      github: "https://www.example.com/code/",
+      linkedin: "https://www.example.com/profile/",
+    }
+    const addresses: Record<string, string> = {
+      email: "person@example.com",
+      github: "example.com/code",
+      linkedin: "example.com/profile",
+    }
+    for (const [kinds, order] of [
+      [["github"], ["github"]],
+      [["linkedin"], ["linkedin"]],
+      [
+        ["linkedin", "github"],
+        ["linkedin", "github"],
+      ],
+      [
+        ["email", "github", "linkedin"],
+        ["linkedin", "email", "github"],
+      ],
+    ]) {
+      const data = createContent(SPECIAL)
+      for (const locale of ["en", "pt-BR"] as const) {
+        data.site.channels[locale] = kinds.map((kind) => ({ kind, url: urls[kind] }))
+        Object.assign(data.pages.contact[locale].channelLabels, { email: `Sample mail ${locale}` })
+      }
+      await withShowcase(data, false, ({ read }) => {
+        for (const locale of ["en", "pt-BR"] as const) {
+          const code = `${kinds.join("+")}/${locale}`
+          const html = read(fileOf(routeOf("contact", locale)))
+          const { title, copy, channelLabels } = data.pages.contact[locale]
+          const labels = new Map(Object.entries(channelLabels))
+          const main = /<main[\s\S]*?<\/main>/.exec(html)?.[0] ?? ""
+          const text = parse(main).text
+          const places = [title, copy.heading, copy.body, ...order.map((k) => labels.get(k) ?? "")]
+          const found = places.map((place) => text.indexOf(words(place).trimEnd()))
+          check(!found.includes(-1), `contact-text: ${code}`)
+          check(found.join() === [...found].sort((a, b) => a - b).join(), `contact-order: ${code}`)
+          check(/<h1[^>]*>[^<]*<\/h1><h2>/.test(main), `question-after-title: ${code}`)
+          const { anchors, named } = parse(main)
+          check(
+            anchors.map(({ href }) => href).join() === order.map((kind) => urls[kind]).join(),
+            `channel-order: ${code}`
+          )
+          check(
+            anchors.every(({ text: link }, index) => link.endsWith(words(addresses[order[index]]))),
+            `channel-address: ${code}`
+          )
+          check(named("li").length === kinds.length, `channel-count: ${code}`)
+          // The arrow means another site, and an e-mail opens none.
+          const arrows = main
+            .split("<li>")
+            .slice(1)
+            .map((item) => item.includes('class="arrow"'))
+          check(
+            arrows.join() === order.map((kind) => kind !== "email").join(),
+            `channel-arrow: ${code}`
+          )
+          check(/<\/ul><\/div><svg class="alpine-scene"/.test(main), `scene-last: ${code}`)
+        }
+      })
+    }
+  })
+
+  it("refuses a channel whose address does not fit its kind", async () => {
+    const buildShowcase = await loadBuild()
+    const https = { message: "External links must use HTTPS" }
+    const single = { message: "E-mail links must have a single address" }
+    for (const { kind, url, error } of [
+      { kind: "linkedin", url: "http://example.com/profile", error: https },
+      { kind: "github", url: "mailto:person@example.com", error: https },
+      { kind: "email", url: "https://example.com/mail", error: single },
+      { kind: "email", url: "mailto:person@example.com?bcc=other@example.com", error: single },
+      { kind: "email", url: "mailto:one@example.com,two@example.com", error: single },
+    ]) {
+      const data = createContent(SPECIAL)
+      data.site.channels.en = [{ kind, url }]
+      Object.assign(data.pages.contact.en.channelLabels, { email: "Sample mail" })
+      const outDir = mkdtempSync(join(tmpdir(), "portfolio-showcase-"))
+      try {
+        assert.throws(() => buildShowcase(outDir, data, { version: VERSION, preview: true }), error)
+      } finally {
+        rmSync(outDir, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it("ends the opening of every page with its own decorative scene", async () => {
     await withShowcase(createContent(SPECIAL), false, ({ read }) => {
       for (const page of PAGES) {
         const code = codeOf(page)
@@ -674,9 +826,8 @@ describe("provisional static showcase", () => {
         const scenes = parse(html)
           .named("svg")
           .filter(({ attributes }) => attributes.get("class") === "alpine-scene")
-        const expected = page.id === "about" ? "" : page.id
         check(
-          scenes.map(({ attributes }) => attributes.get("data-scene")).join() === expected,
+          scenes.map(({ attributes }) => attributes.get("data-scene")).join() === page.id,
           `scene: ${code}`
         )
         check(
@@ -684,10 +835,7 @@ describe("provisional static showcase", () => {
           `scene-exposed: ${code}`
         )
         const opening = /<section class="hero">[\s\S]*?<\/section>/.exec(html)?.[0] ?? ""
-        check(
-          opening.endsWith("</svg></section>") === (page.id !== "about"),
-          `scene-position: ${code}`
-        )
+        check(opening.endsWith("</svg></section>"), `scene-position: ${code}`)
       }
     })
   })
@@ -707,7 +855,7 @@ describe("provisional static showcase", () => {
     await withShowcase(createContent(SPECIAL), false, ({ read }) => {
       const css = read("showcase.css")
       check(!/url\(|@import/i.test(css), "stylesheet-loads-file")
-      for (const page of PAGES.filter(({ id }) => id !== "about")) {
+      for (const page of PAGES) {
         const code = codeOf(page)
         const html = read(fileOf(page.route))
         const scene = /<svg class="alpine-scene"[\s\S]*?<\/svg>/.exec(html)?.[0] ?? ""
@@ -717,6 +865,7 @@ describe("provisional static showcase", () => {
           `scene-element: ${code}`
         )
         check(text.trim() === "", `scene-text: ${code}`)
+        check(!/marker/i.test(scene), `waypoint: ${code}`)
         check(!/https?:|\/\/|data:|javascript:|@import/i.test(scene), `scene-address: ${code}`)
 
         check(
@@ -754,17 +903,11 @@ describe("provisional static showcase", () => {
     })
   })
 
-  it("animates scenes only without reduced motion and leaves them out of print", async () => {
+  it("keeps scenes static and leaves them out of print", async () => {
     await withShowcase(createContent(SPECIAL), false, ({ read }) => {
       const css = read("showcase.css")
-      const reduced = css.replace(
-        /@media \(prefers-reduced-motion: no-preference\) \{[\s\S]*?\n\}/g,
-        ""
-      )
-      check(/\banimation: alpine-marker 500ms ease-out backwards;/.test(css), "animation-missing")
-      check(!/\banimation(?:-\w+)?:/.test(reduced), "animation-with-reduced-motion")
-      const ends = [...css.matchAll(/animation-delay: (\d+)ms;/g)].map(([, delay]) => +delay + 500)
-      check(Math.max(...ends) <= 1500, "animation-too-long")
+      check(!/\banimation(?:-\w+)?:|@keyframes/.test(css), "animation")
+      check(!css.includes("alpine-marker"), "waypoint-style")
       // The print rule has the same specificity, so it only wins as the last one.
       const displays = [...css.matchAll(/\.alpine-scene \{[^}]*?\bdisplay: (\w+);/g)]
       check(displays.map(([, display]) => display).join() === "block,none", "scene-printed")
