@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
@@ -163,6 +164,13 @@ describe("builds with invented content", () => {
       expect(xml).toContain(`hreflang="pt-BR" href="${ORIGIN}/pt-br"`)
       expect(xml).not.toContain("sobre")
     }
+  }, 90_000)
+
+  it("keeps the cache of Astro in the copy, where no other build replaces it", () => {
+    const { app, status, output } = buildCopy("own-cache", {})
+    expect(status, output).toBe(0)
+    const cache = "node_modules/.astro/vite-sync"
+    expect(realpathSync(join(app, cache))).toBe(join(realpathSync(app), cache))
   }, 90_000)
 
   it("fails when a published page has no file, instead of linking to a 404", () => {

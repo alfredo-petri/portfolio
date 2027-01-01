@@ -22,6 +22,7 @@ import { pathToFileURL } from "node:url"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 import type { SitePages } from "../i18n/routes.ts"
+import { checkoutBuild } from "../test/checkout-build.ts"
 import { createWebHandler, type MiddlewareHandler } from "./app.ts"
 import { loadWebConfig, type WebConfig } from "./config.ts"
 import { readPages } from "./pages.ts"
@@ -59,10 +60,12 @@ beforeAll(async () => {
   const base = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !SERVICE_KEYS.includes(key))
   )
-  execFileSync("pnpm", ["exec", "astro", "build", "--outDir", outDir], {
+  const own = checkoutBuild(outDir)
+  execFileSync("pnpm", ["exec", "astro", ...own.args], {
     cwd: APP,
     env: {
       ...base,
+      ...own.env,
       ASTRO_TELEMETRY_DISABLED: "1",
       WEB_ADAPTER: "node",
       PUBLIC_ORIGIN: ORIGIN,
