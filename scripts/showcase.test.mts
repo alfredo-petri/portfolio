@@ -4,10 +4,17 @@ import { tmpdir } from "node:os"
 import { join, relative, resolve, sep } from "node:path"
 import { describe, it } from "node:test"
 import { pathToFileURL } from "node:url"
+import { runInNewContext } from "node:vm"
 
-type Locale = "en" | "pt-BR"
-type PageId = "home" | "about" | "experience" | "projects" | "contact"
-type Localized<T> = Record<Locale, T>
+import {
+  createContent,
+  PAGES,
+  projectOf,
+  routeOf,
+  type Content,
+  type Locale,
+  type PageId,
+} from "./showcase-fixture.mts"
 
 interface Element {
   name: string
@@ -28,154 +35,8 @@ const VERSION = "9.8.7+showcase-test"
 const SPECIAL = `& <R> "quoted" 'single'`
 const PROBE = `</script><script data-probe="1">0</script><img data-probe="2" src="x"> & "'`
 
-const PAGES: { id: PageId; locale: Locale; route: string }[] = [
-  { id: "home", locale: "en", route: "/" },
-  { id: "about", locale: "en", route: "/about" },
-  { id: "experience", locale: "en", route: "/experience" },
-  { id: "projects", locale: "en", route: "/projects" },
-  { id: "contact", locale: "en", route: "/contact" },
-  { id: "home", locale: "pt-BR", route: "/pt-br" },
-  { id: "about", locale: "pt-BR", route: "/pt-br/sobre" },
-  { id: "experience", locale: "pt-BR", route: "/pt-br/experiencia" },
-  { id: "projects", locale: "pt-BR", route: "/pt-br/projetos" },
-  { id: "contact", locale: "pt-BR", route: "/pt-br/contato" },
-]
-
 const fileOf = (route: string): string => `${route}/index.html`.replace(/^\/+/, "")
 const codeOf = ({ id, locale }: { id: PageId; locale: Locale }): string => `${id}/${locale}`
-const routeOf = (id: PageId, locale: Locale): string =>
-  PAGES.find((page) => page.id === id && page.locale === locale)?.route ?? ""
-
-const both = <T,>(make: (locale: Locale) => T): Localized<T> => ({
-  en: make("en"),
-  "pt-BR": make("pt-BR"),
-})
-
-type ProjectText = { slug: string; title: string; description: string }
-
-type Project = {
-  id: string
-  stack: string[]
-  links: { github: string }
-  featured: boolean
-  type: "web"
-  text: Record<Locale, ProjectText | null>
-}
-
-const projectOf = (
-  name: string,
-  mark: string,
-  { featured = true, locales = ["en", "pt-BR"] }: { featured?: boolean; locales?: Locale[] } = {}
-): Project => {
-  const text = (locale: Locale): ProjectText => ({
-    slug: `project-${name}`,
-    title: `Sample project ${name} ${locale} ${mark}`,
-    description: `Sample description ${name} ${locale} ${mark}`,
-  })
-  return {
-    id: `project-${name}`,
-    stack: ["TypeScript"],
-    links: { github: `https://example.com/${name}?a=1&b=2` },
-    featured,
-    type: "web",
-    text: {
-      en: locales.includes("en") ? text("en") : null,
-      "pt-BR": locales.includes("pt-BR") ? text("pt-BR") : null,
-    },
-  }
-}
-
-/** Fictional content (RG8): every text names its field and language and ends with `mark`. */
-const createContent = (mark: string, projects?: Project[]) => {
-  const text = (label: string, locale: Locale) => `Sample ${label} ${locale} ${mark}`
-  const page = (id: PageId, locale: Locale) => ({
-    title: text(`${id} title`, locale),
-    route: routeOf(id, locale),
-    seo: {
-      title: text(`${id} seo title`, locale),
-      description: text(`${id} seo description`, locale),
-    },
-  })
-  const roleLink = (name: string, locale: Locale) => ({
-    label: text(`role link ${name}`, locale),
-    href: `${routeOf("experience", locale)}#role-${name}`,
-  })
-  return {
-    profile: both((locale) => ({
-      headline: text("headline", locale),
-      introduction: text("introduction", locale),
-      biography: [text("biography one", locale), text("biography two", locale)],
-      specialties: [text("specialty one", locale), text("specialty two", locale)],
-    })),
-    experience: ["alpha", "beta", "gamma", "delta"].map((name, index) => ({
-      id: `role-${name}`,
-      start: `${2023 - index}-01`,
-      end: index === 0 ? null : `${2023 - index}-12`,
-      technologies: ["TypeScript"],
-      text: both((locale) => ({
-        organization: text(`organization ${name}`, locale),
-        role: text(`role ${name}`, locale),
-        summary: text(`summary ${name}`, locale),
-        results: [text(`result ${name}`, locale)],
-      })),
-    })),
-    projects: projects ?? ["alpha", "beta", "gamma"].map((name) => projectOf(name, mark)),
-    site: {
-      channels: both((locale) => [
-        { kind: "linkedin", url: `https://example.com/profile?lang=${locale}&from=site` },
-        { kind: "github", url: `https://example.com/code?lang=${locale}&from=site` },
-      ]),
-      blogInNavigation: both(() => false),
-      privacyNotice: both(() => null),
-    },
-    pages: {
-      home: {
-        ...both((locale) => ({
-          ...page("home", locale),
-          specialties: { title: text("specialties heading", locale) },
-          projects: {
-            title: text("projects heading", locale),
-            cta: { label: text("projects link", locale), href: routeOf("projects", locale) },
-          },
-          experience: {
-            title: text("experience heading", locale),
-            items: {
-              "role-alpha": roleLink("alpha", locale),
-              "role-beta": roleLink("beta", locale),
-            },
-          },
-          contact: {
-            cta: { label: text("contact link", locale), href: routeOf("contact", locale) },
-          },
-        })),
-        jsonLd: { "@type": "WebSite", name: `Sample site ${mark}` },
-      },
-      about: {
-        ...both((locale) => page("about", locale)),
-        jsonLd: { "@type": "Person", name: `Sample person ${mark}` },
-      },
-      experience: both((locale) => page("experience", locale)),
-      projects: both((locale) => ({
-        ...page("projects", locale),
-        linkLabels: {
-          "project-alpha": { github: text("code alpha", locale) },
-          "project-beta": { github: text("code beta", locale) },
-          "project-gamma": { github: text("code gamma", locale) },
-        },
-      })),
-      contact: both((locale) => ({
-        ...page("contact", locale),
-        copy: { heading: text("contact heading", locale), body: text("contact body", locale) },
-        channelLabels: {
-          linkedin: text("linkedin label", locale),
-          github: text("github label", locale),
-        },
-      })),
-    },
-  }
-}
-
-type Content = ReturnType<typeof createContent>
 
 type BuildShowcase = (
   outDir: string,
@@ -371,6 +232,110 @@ const alternatesOf = (elements: Element[]): Map<string, string> =>
       ])
   )
 
+/** Elements that take focus without `tabindex`, in the order Tab visits them. */
+const focusablesOf = (document: ReturnType<typeof parse>): Element[] =>
+  document.elements.filter(
+    ({ name, attributes }) =>
+      (name === "a" && attributes.has("href")) || ["button", "select", "input"].includes(name)
+  )
+
+/** Runs the page script against the few browser features it uses. */
+const runTheme = (
+  code: string,
+  { saved, dark, blocked = false }: { saved?: string; dark: boolean; blocked?: boolean }
+) => {
+  const listeners = new Map<string, ((event: unknown) => void)[]>()
+  const listen = (type: string, listener: (event: unknown) => void): void => {
+    listeners.set(type, [...(listeners.get(type) ?? []), listener])
+  }
+  const emit = (type: string, event: unknown = {}): void => {
+    for (const listener of listeners.get(type) ?? []) listener(event)
+  }
+  const controlOf = (id: string) => {
+    const attributes = new Map<string, string>()
+    return {
+      id,
+      attributes,
+      setAttribute: (name: string, value: string) => attributes.set(name, value),
+    }
+  }
+  const controls = { theme: controlOf("theme"), "theme-auto": controlOf("theme-auto") }
+  const store = new Map<string, string>(saved === undefined ? [] : [["theme", saved]])
+  const writes: string[] = []
+  const storage = <T,>(run: () => T): T => {
+    if (blocked) throw new Error("storage-blocked")
+    return run()
+  }
+  const system = {
+    matches: dark,
+    addEventListener: (_type: string, listener: (event: unknown) => void) =>
+      listen("system", listener),
+  }
+  const html: { dataset: Record<string, string>; style: Record<string, string> } = {
+    dataset: {},
+    style: {},
+  }
+  const frames: (() => void)[] = []
+  let parsed = false
+  runInNewContext(code, {
+    document: {
+      documentElement: html,
+      getElementById: (id: keyof typeof controls) => (parsed ? controls[id] : null),
+      addEventListener: listen,
+    },
+    localStorage: {
+      getItem: (key: string) => storage(() => store.get(key) ?? null),
+      setItem: (key: string, value: string) =>
+        storage(() => {
+          writes.push(`${key}=${value}`)
+          store.set(key, value)
+        }),
+    },
+    matchMedia: () => system,
+    addEventListener: listen,
+    getComputedStyle: () => ({ opacity: "1" }),
+    requestAnimationFrame: (frame: () => void) => frames.push(frame),
+  })
+  const beforeParsing = {
+    scripted: html.dataset.scripted,
+    theme: html.dataset.theme,
+    scheme: html.style.colorScheme,
+  }
+  parsed = true
+  emit("DOMContentLoaded")
+  return {
+    html,
+    store,
+    writes,
+    beforeParsing,
+    /** Fixed theme, color scheme, switch state and Auto state. */
+    state: () =>
+      [
+        html.dataset.theme ?? "none",
+        html.style.colorScheme,
+        controls.theme.attributes.get("aria-checked"),
+        controls["theme-auto"].attributes.get("aria-pressed"),
+      ].join("/"),
+    press: (id: keyof typeof controls) =>
+      emit("click", {
+        target: {
+          closest: (selector: string) =>
+            selector.split(/\s*,\s*/).includes(`#${id}`) ? controls[id] : null,
+        },
+      }),
+    changeSystem: (matches: boolean) => {
+      system.matches = matches
+      emit("system", { matches })
+    },
+    restore: () => emit("pageshow", { persisted: true }),
+    nextFrame: () => {
+      for (const frame of frames.splice(0)) frame()
+    },
+  }
+}
+
+const themeScriptOf = (read: Output["read"]): string => parse(read(fileOf("/"))).code[0] ?? ""
+
 describe("provisional static showcase", () => {
   it("writes the ten pages, the stylesheet and the sitemap", async () => {
     await withShowcase(createContent(SPECIAL), false, ({ files, read }) => {
@@ -561,16 +526,249 @@ describe("provisional static showcase", () => {
       await withShowcase(createContent(mark), false, ({ read }) => {
         for (const page of PAGES) {
           const document = parse(read(fileOf(page.route)))
-          const themes = document
-            .named("select")
-            .filter(({ attributes }) => attributes.get("id") === "theme")
+          const themes = document.elements.filter(
+            ({ attributes }) => attributes.get("id") === "theme"
+          )
           check(themes.length === 1, `theme: ${codeOf(page)}`)
+          check(themes[0]?.attributes.get("role") === "switch", `switch: ${codeOf(page)}`)
           check(document.code.join("") !== "", `script-missing: ${codeOf(page)}`)
           scripts.add(JSON.stringify(document.code))
         }
       })
     }
     check(scripts.size === 1, "script-varies")
+  })
+
+  it("shows both languages in a fixed order and links only the other one", async () => {
+    const codes: Record<Locale, string> = { en: "EN", "pt-BR": "PT-BR" }
+    const names: Record<Locale, string> = { en: "English", "pt-BR": "Português (Brasil)" }
+    await withShowcase(createContent(SPECIAL), false, ({ read }) => {
+      for (const page of PAGES) {
+        const code = codeOf(page)
+        const html = read(fileOf(page.route))
+        const document = parse(html)
+        const other = page.locale === "en" ? "pt-BR" : "en"
+        const chip = /<div class="language"[^>]*>([\s\S]*?)<\/div>/.exec(html)?.[1] ?? ""
+        check(parse(chip).text === words("EN PT-BR"), `chip-order: ${code}`)
+
+        const current = new RegExp(`<span aria-current="true">${codes[page.locale]}</span>`)
+        check(current.test(chip), `chip-current: ${code}`)
+        check(parse(chip).anchors.length === 1, `chip-links: ${code}`)
+        check(parse(chip).anchors[0]?.text === words(codes[other]), `chip-code: ${code}`)
+
+        const link = focusablesOf(document)[2]?.attributes
+        check(link?.get("href") === routeOf(page.id, other), `third-focus: ${code}`)
+        check(link?.get("lang") === other, `chip-lang: ${code}`)
+        check(link?.get("hreflang") === other, `chip-hreflang: ${code}`)
+        const name = link?.get("aria-label") ?? ""
+        check(name.includes(codes[other]) && name.includes(names[other]), `chip-name: ${code}`)
+      }
+    })
+  })
+
+  it("names the theme switch and Auto and hides both without JavaScript", async () => {
+    const switches: Record<Locale, string> = { en: "Dark mode", "pt-BR": "Modo escuro" }
+    await withShowcase(createContent(SPECIAL), false, ({ read }) => {
+      for (const page of PAGES) {
+        const code = codeOf(page)
+        const document = parse(read(fileOf(page.route)))
+        const [toggle, auto] = focusablesOf(document).slice(3, 5)
+        for (const control of [toggle, auto]) {
+          check(control?.name === "button", `theme-button: ${code}`)
+          check(control?.attributes.get("type") === "button", `theme-button-type: ${code}`)
+        }
+        check(toggle?.attributes.get("id") === "theme", `switch-id: ${code}`)
+        check(toggle?.attributes.get("role") === "switch", `switch-role: ${code}`)
+        check(toggle?.attributes.has("aria-checked") === true, `switch-state: ${code}`)
+        check(toggle?.attributes.get("aria-label") === switches[page.locale], `switch: ${code}`)
+        check(auto?.attributes.get("id") === "theme-auto", `auto-id: ${code}`)
+        check(auto?.attributes.has("aria-pressed") === true, `auto-state: ${code}`)
+        check(auto?.attributes.get("aria-label")?.includes("Auto") === true, `auto-name: ${code}`)
+        check(
+          !document.elements.some(({ attributes }) => Number(attributes.get("tabindex")) > 0),
+          `tabindex: ${code}`
+        )
+        check(
+          document.named("html")[0]?.attributes.has("data-scripted") === false,
+          `scripted-markup: ${code}`
+        )
+      }
+      check(
+        /:root:not\(\[data-scripted\]\) \.theme \{\s*display: none;/.test(read("showcase.css")),
+        "theme-shown-without-script"
+      )
+      const thumb = /\n\.thumb \{([^}]*)\}/.exec(read("showcase.css"))?.[1] ?? ""
+      check(/\bbackground: var\(--background\);/.test(thumb), "thumb-background")
+      check(/\bcolor: var\(--foreground\);/.test(thumb), "thumb-icon")
+      check(!/\bborder(?:-color)?:/.test(thumb), "thumb-border")
+      check(
+        !/\.language a[^{]*\{[^}]*text-decoration[^}]*none/.test(read("showcase.css")),
+        "language-underline"
+      )
+    })
+  })
+
+  it("switches from Auto to the opposite theme and back to the system", async () => {
+    await withShowcase(createContent(SPECIAL), false, ({ read }) => {
+      const code = themeScriptOf(read)
+      for (const dark of [false, true]) {
+        const [own, opposite] = dark ? ["dark", "light"] : ["light", "dark"]
+        const page = runTheme(code, { dark })
+        check(page.beforeParsing.scripted !== undefined, `scripted: ${own}`)
+        check(page.state() === `none/light dark/${dark}/true`, `auto: ${own}`)
+
+        page.press("theme")
+        check(page.html.dataset.switching !== undefined, `transitions-running: ${own}`)
+        page.nextFrame()
+        check(page.html.dataset.switching === undefined, `transitions-suspended: ${own}`)
+        check(page.state() === `${opposite}/${opposite}/${!dark}/false`, `opposite: ${own}`)
+        check(page.store.get("theme") === opposite, `saved-opposite: ${own}`)
+
+        page.changeSystem(!dark)
+        page.changeSystem(dark)
+        check(page.state() === `${opposite}/${opposite}/${!dark}/false`, `fixed: ${own}`)
+
+        page.press("theme-auto")
+        check(page.state() === `none/light dark/${dark}/true`, `back-to-auto: ${own}`)
+        check(page.store.get("theme") === "system", `saved-auto: ${own}`)
+        page.press("theme-auto")
+        check(page.state() === `none/light dark/${dark}/true`, `auto-again: ${own}`)
+        check(
+          page.writes.join() === `theme=${opposite},theme=system,theme=system`,
+          `one-write-per-press: ${own}`
+        )
+        page.changeSystem(!dark)
+        check(page.state() === `none/light dark/${!dark}/true`, `follows-system: ${own}`)
+      }
+    })
+  })
+
+  it("applies the saved theme before parsing and falls back to Auto", async () => {
+    await withShowcase(createContent(SPECIAL), false, ({ read }) => {
+      const code = themeScriptOf(read)
+      for (const saved of ["light", "dark"]) {
+        const page = runTheme(code, { saved, dark: saved === "light" })
+        check(page.beforeParsing.theme === saved, `first-paint: ${saved}`)
+        check(page.beforeParsing.scheme === saved, `first-scheme: ${saved}`)
+        check(page.state() === `${saved}/${saved}/${saved === "dark"}/false`, `saved: ${saved}`)
+        page.store.set("theme", "system")
+        page.restore()
+        check(page.state() === `none/light dark/${saved === "light"}/true`, `restored: ${saved}`)
+      }
+      for (const saved of [undefined, "system", "sepia", ""]) {
+        const page = runTheme(code, { saved, dark: true })
+        check(page.state() === "none/light dark/true/true", `fallback: ${saved}`)
+      }
+      const blocked = runTheme(code, { dark: false, blocked: true })
+      check(blocked.state() === "none/light dark/false/true", "blocked-start")
+      blocked.press("theme")
+      check(blocked.state() === "dark/dark/true/false", "blocked-choice")
+    })
+  })
+
+  it("ends each opening with its decorative scene and leaves About without one", async () => {
+    await withShowcase(createContent(SPECIAL), false, ({ read }) => {
+      for (const page of PAGES) {
+        const code = codeOf(page)
+        const html = read(fileOf(page.route))
+        const scenes = parse(html)
+          .named("svg")
+          .filter(({ attributes }) => attributes.get("class") === "alpine-scene")
+        const expected = page.id === "about" ? "" : page.id
+        check(
+          scenes.map(({ attributes }) => attributes.get("data-scene")).join() === expected,
+          `scene: ${code}`
+        )
+        check(
+          scenes.every(({ attributes }) => attributes.get("aria-hidden") === "true"),
+          `scene-exposed: ${code}`
+        )
+        const opening = /<section class="hero">[\s\S]*?<\/section>/.exec(html)?.[0] ?? ""
+        check(
+          opening.endsWith("</svg></section>") === (page.id !== "about"),
+          `scene-position: ${code}`
+        )
+      }
+    })
+  })
+
+  it("keeps each scene inert, self-contained and colored by the stylesheet", async () => {
+    const shapes = [
+      "svg",
+      "defs",
+      "g",
+      "path",
+      "circle",
+      "use",
+      "clippath",
+      "lineargradient",
+      "stop",
+    ]
+    await withShowcase(createContent(SPECIAL), false, ({ read }) => {
+      const css = read("showcase.css")
+      check(!/url\(|@import/i.test(css), "stylesheet-loads-file")
+      for (const page of PAGES.filter(({ id }) => id !== "about")) {
+        const code = codeOf(page)
+        const html = read(fileOf(page.route))
+        const scene = /<svg class="alpine-scene"[\s\S]*?<\/svg>/.exec(html)?.[0] ?? ""
+        const { elements, ids, text } = parse(scene)
+        check(
+          elements.every(({ name }) => shapes.includes(name)),
+          `scene-element: ${code}`
+        )
+        check(text.trim() === "", `scene-text: ${code}`)
+        check(!/https?:|\/\/|data:|javascript:|@import/i.test(scene), `scene-address: ${code}`)
+
+        check(
+          ids.every((id) => id.startsWith(`alpine-${page.id}-`)),
+          `scene-id: ${code}`
+        )
+        check(new Set(ids).size === ids.length, `scene-id-repeated: ${code}`)
+        const references = new Set<string>()
+        const colors = new Set<string>()
+        for (const { attributes } of elements) {
+          for (const [name, value] of attributes) {
+            check(!/^(?:on|style$|tabindex$|xlink:)/.test(name), `scene-attribute: ${code}`)
+            const reference = /^url\(#([\w-]+)\)$/.exec(value)?.[1]
+            if (name === "href") {
+              check(value.startsWith("#"), `scene-href: ${code}`)
+              references.add(value.slice(1))
+            } else if (reference) references.add(reference)
+            else check(!value.includes("url("), `scene-url: ${code}`)
+            if (!["fill", "stroke", "stop-color"].includes(name) || reference) continue
+            const color = /^var\((--alpine-[\w-]+)\)$/.exec(value)?.[1]
+            check(color !== undefined || value === "none", `scene-color: ${code}`)
+            if (color) colors.add(color)
+          }
+        }
+        check(
+          [...references].every((id) => ids.includes(id)),
+          `scene-reference: ${code}`
+        )
+        check(colors.size > 0, `scene-unpainted: ${code}`)
+        for (const color of colors) {
+          const pair = `${color}: var\\(--alpine-day, #[\\da-f]{6}\\) var\\(--alpine-night, #[\\da-f]{6}\\);`
+          check(new RegExp(pair).test(css), `scene-undeclared ${color}: ${code}`)
+        }
+      }
+    })
+  })
+
+  it("animates scenes only without reduced motion and leaves them out of print", async () => {
+    await withShowcase(createContent(SPECIAL), false, ({ read }) => {
+      const css = read("showcase.css")
+      const reduced = css.replace(
+        /@media \(prefers-reduced-motion: no-preference\) \{[\s\S]*?\n\}/g,
+        ""
+      )
+      check(/\banimation: alpine-marker 500ms ease-out backwards;/.test(css), "animation-missing")
+      check(!/\banimation(?:-\w+)?:/.test(reduced), "animation-with-reduced-motion")
+      const ends = [...css.matchAll(/animation-delay: (\d+)ms;/g)].map(([, delay]) => +delay + 500)
+      check(Math.max(...ends) <= 1500, "animation-too-long")
+      // The print rule has the same specificity, so it only wins as the last one.
+      const displays = [...css.matchAll(/\.alpine-scene \{[^}]*?\bdisplay: (\w+);/g)]
+      check(displays.map(([, display]) => display).join() === "block,none", "scene-printed")
+    })
   })
 
   it("escapes a text that tries to close a script or open an element", async () => {

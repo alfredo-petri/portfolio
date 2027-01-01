@@ -2,6 +2,8 @@
 
 **Aprovada em 2026-12-28**, com o plano em fatias e as emendas à spec 004 ([registro da revisão final](https://github.com/alfredo-petri/portfolio/pull/39#issuecomment-8172179436)). Etapa P4: Home, Sobre, Experiência, Projetos, Blog, Contato, mídia no R2, SEO e navegação por ID entre idiomas. Base: `main` em `61d4b95e`. A aprovação autoriza implementar as fatias. Não autoriza publicação de conteúdo, deploy, DNS, bucket nem credencial.
 
+**Emenda aprovada para implementação em 2027-01-01:** [identidade visual e controles](#identidade-visual-e-controles), com o [aceite](#roteiro-de-acessibilidade-e-movimento) e a [transição da vitrine](#entregas-visuais-e-transição).
+
 **Bibliotecas lidas nas tags:** [Scriptum v0.7.0](https://github.com/alfredo-petri/scriptum/tree/v0.7.0/docs) e [Morpheus v0.9.0](https://github.com/alfredo-petri/morpheus/tree/v0.9.0/docs). Onde um guia interno discorda da tag, vale a tag ([divergências](#divergências-encontradas)).
 
 O proprietário definiu as [escolhas da P4](#decisões-da-p4). A aprovação final abrangeu a spec, o plano e as [emendas à spec 004](#emendas-propostas-à-spec-004), incluindo o canal local de leitura entre web e API e o quinto login no banco.
@@ -226,7 +228,7 @@ O proprietário autorizou publicar já, só na Vercel, uma versão estática pro
 
 - **Como sai:** o comando de build da Vercel roda `showcase/build.mjs` depois do Astro e substitui apenas os dez HTML e `sitemap-0.xml`, acrescentando a folha de estilo. Mantém 404, demais arquivos, `robots.txt`, redirecionamentos e os [caminhos registrados](#rotas-e-urls), sem blog. Prévia não é indexada.
 - **O que não muda:** build do Astro, `apps/web/content/`, imagens Docker, CI e suas medições. Nenhuma evidência destas páginas vale como aceite das definitivas.
-- **Interface:** textos próprios nos dois idiomas, fora dos catálogos do Astro. O tema segue o sistema, inclusive sem JavaScript; um `<select>` nativo opcional guarda outra escolha no navegador, na chave `theme`. Projetos não tem filtro nesta versão, e nenhuma das dez páginas tem RUM.
+- **Interface:** textos próprios nos dois idiomas, fora dos catálogos do Astro. O tema segue o sistema, inclusive sem JavaScript; até a [entrega visual](#entregas-visuais-e-transição), um `<select>` nativo opcional guarda outra escolha no navegador, na chave `theme`. Projetos não tem filtro nesta versão, e nenhuma das dez páginas tem RUM.
 - **Alcance:** enquanto durar, RG4, RG6, RG7, RP2, RP3, RN5, RN6 e a composição das páginas não se aplicam a esses dez HTML. As demais regras continuam valendo, inclusive privacidade e [autorização editorial por item e idioma](#insumos-para-publicação).
 - **Teste:** `scripts/showcase.test.mts`, só com dados fictícios.
 - **Fim:** remover a exceção e `showcase/` na entrega que publicar as páginas em Astro.
@@ -491,6 +493,29 @@ alternates(equivalents: Equivalents, site: URL): ReadonlyArray<Alternate>
 ```
 
 P4a migra `SeoHead` e os testes de `alternates(id, site)` para a nova assinatura. Cabeçalho, alternador, SEO e sitemaps usam a mesma disponibilidade por ID e idioma. Registrar um caminho não publica a página. O destino de saída de RG3 não cria um equivalente. Manter o primeiro foco no link para o conteúdo e posicionar o alternador antes dos links variáveis na ordem natural, sem `tabindex` positivo ou links fictícios.
+
+### Identidade visual e controles
+
+**Percurso (RA7, D5).** Manter a marca, a paleta e os tokens do Hybrid. A mesma cordilheira tem céu transparente, sem astros nem halos. A luz refletida na neve e no gelo sugere a posição do sol ou da lua. Concentrar os pinheiros nos vales, com poucos nas alturas. Marcos cheios indicam as etapas percorridas e um alvo vazado indica a meta. Não ligar os marcos da ilustração com traço. Essa regra não se aplica à linha do tempo de Experiência.
+
+| Página | Cena | Claro | Escuro |
+| --- | --- | --- | --- |
+| Home | Junto à apresentação, o lago congelado reflete o primeiro cume (RG7, RH1) | Amanhecer | Nascer da lua |
+| Sobre | Coluna de leitura, sem cena | — | — |
+| Experiência | Primeiro cume conquistado | Sol alto | Lua alta |
+| Projetos | Passagem de altitude | Fim de tarde | Lua descendente |
+| Contato | Outra margem, meta em aberto, sem sugerir envio | Entardecer | Ocaso lunar |
+
+Só a página e o tema efetivo determinam a fase, sem relógio, progresso salvo, JS de arte ou vínculo com a rolagem. Na abertura, destacar só os marcos, uma vez, por até 1,5 s no total. Com `reduce` ou sem animação, mostrar de imediato o estado final. Preservar o espaço e a ordem do conteúdo. A decoração fica fora da árvore de acessibilidade e não disputa IDs com controles, âncoras ou outras figuras.
+
+**Idioma (RG3).** No chip `EN | PT-BR`, a ordem é fixa. O idioma atual é texto distinguível sem cor. Só o outro é link HTML, com `lang` e `hreflang` do destino e nome acessível com o código visível e o nome completo do idioma. É o terceiro foco nativo, depois do salto para `main` e da Home. Sem equivalente, nomear também a saída de RG3 no texto visível do link e associar o aviso de falta de tradução só quando couber.
+
+**Tema.** Substituir o `<select>` da vitrine e o menu Radix do Astro pelos mesmos dois controles. Da [002, R6](002-web-astro.md#tema), muda só o menu. Manter a ilha `ThemeToggle` no Astro.
+
+- O `switch` tem nome localizado estável e dois estados: ligado no escuro e desligado no claro, inclusive em Auto. Um acionamento inverte o tema efetivo e fixa a escolha.
+- O botão **Auto** ao lado volta a seguir o sistema. Indicar visualmente e ao leitor de tela se Auto está ativo. Só em Auto acompanhar mudanças de `matchMedia`.
+
+Manter `localStorage.theme` (`light`, `dark`, `system`) entre páginas, idiomas e recargas. Iniciar em Auto se faltar a chave, o valor for inválido ou a leitura estiver bloqueada. Se a escrita falhar, aplicar a escolha na página sem erro. O primeiro script do `head`, síncrono e anterior aos estilos, aplica o tema e `color-scheme` já na primeira pintura. Na troca, suspender transições até o próximo quadro e respeitar movimento reduzido. Sem JS, seguir o sistema, manter idioma e arte funcionais e não exibir controles de tema inertes.
 
 ### Conteúdo versionado
 
@@ -801,6 +826,8 @@ Cada linha começa com um teste que falha. A natureza diz do que ele precisa; os
 
 **Node:** funções, HTML renderizado, builds e servidores em processo. **DOM:** componente React em DOM simulado. **banco:** PostgreSQL 18 real. **Docker:** imagens, topologia, MinIO e `pg_dump`. **navegador:** Playwright sobre as imagens de release, com a web real ou a de teste.
 
+**Exceção de alvo:** esta emenda autoriza o uso de Playwright fora das imagens apenas para a [prova adicional da vitrine](#entregas-visuais-e-transição), sem alterar os alvos das provas existentes. Servir em isolamento os dez HTML gerados com dados fictícios e o CSS da vitrine, sem publicar essa saída nem incluí-la em imagem Docker. Manter todas as provas das imagens e incluir a prova adicional no inventário da CI.
+
 Separar as naturezas por arquivo e distribuir a prova pelas fatias que entregam cada comportamento. Seguir os [projetos e a CI](../aicontext/testes.md#projetos-e-ci), inclusive a prova do navegador efetivo. Para a base normal da `main`, exigir inventário da base exata e última tentativa verde do evento de push mais recente para aquele SHA, conforme [releases](../aicontext/releases.md). A suíte completa roda no GitHub; `ci` decide a integração.
 
 | ID | Verificação | Cobre | Fatia | Natureza |
@@ -838,7 +865,7 @@ Separar as naturezas por arquivo e distribuir a prova pelas fatias que entregam 
 | CA-31 | Canal nos dois slots: só o UID da web conecta; sem contato, autenticação, administração ou TCP; validador recusa variável, montagem ou slot errado. Promoção: sem contrato de manutenção, ensaio ou digest correto, bloquear. Simular troca efetiva com saída `3` por outro serviço e provar que não se promove o próximo nem se repete a troca | RD6, RD8 | P4h | Node, Docker |
 | CA-32 | Artigos e termos: saída, códigos, auditoria, sem `owner`, código vencido, slug alterado, revisão antiga, tradução, 301ª publicação e falha entre aprovar e publicar. Após retirar `p1`, conferir histórico `published`, `publishedRevisionId: null` e `conflict` em `submitForReview` e `publish` de `p1`; só nova revisão aprovada permite republicar conforme CA-12. Markdown: blocos, linha da recusa e campo extra. Revogar entre autorização e transação do Scriptum impede escrita; repetir após falha no avanço da política. Na P4m, criar, editar, traduzir e remover o par social; rejeitar campo isolado, texto em branco e chave não registrada. Uma revisão não muda a imagem pública antes de publicada | RD7, RD8, RD9, RD11, RB1, RB11, RX1 | P4n, P4p, P4m | Node, banco |
 | CA-33 | Upload: tipo falso, EXIF, limites, colisão, falha do R2 e sem `R2_*`. Conferir origem, isolamento da credencial e acesso público de leitura. Remoção em uso recusada; sem uso, marcada antes de apagar. Com revisão corrente aprovada e apta a publicar, apagar a imagem ainda registrada e em cache: exigir `image_missing` e nenhuma publicação. Em controle idêntico com imagem presente e sem marca, publicar. Repetir com referência só no corpo e só na imagem social, inclusive em CA-47. Figura informativa com alt local, decorativa com alt vazio; sem objeto ou sem `R2_PUBLIC_URL`, sem deslocamento. Marca vazia, sem listagem pública; credencial ausente dos demais serviços | RM1, RM2, RM3, RM4, RM5, RM6 | P4m | banco, Docker, navegador |
-| CA-34 | Em todas as páginas e estados, aplicar o [roteiro de acessibilidade e movimento](#roteiro-de-acessibilidade-e-movimento) nos dois temas e idiomas. Conferir a composição alpina desde a fatia que entrega cada superfície | RA1, RA2, RA3, RA4, RA5, RA6, RA7 | Cada fatia com página | navegador |
+| CA-34 | Em todas as páginas e estados, aplicar o [roteiro de acessibilidade e movimento](#roteiro-de-acessibilidade-e-movimento) nos dois temas e idiomas. Conferir a composição alpina desde a fatia que entrega cada superfície e a primeira ação na hidratação da ilha | RA1, RA2, RA3, RA4, RA5, RA6, RA7 | Controles e cada fatia com página | DOM, navegador |
 | CA-35 | RF1 e RF2 conforme seção 7 desde cada entrega, incluindo build estático em RF1. Medir também com a composição alpina presente. Relatório com ausências na real e todas as amostras. Página de erro rápida ou `200` sem o conteúdo esperado reprova | RF1, RF2 | P4r, cada fatia com página, P4o | Node, navegador |
 | CA-36 | Nos dois slots, lista e detalhe: sem linha, `closed`, `restored`, `publication_pending`, outro cluster ou OID: `409`; ilegível: `503`. Exercitar a [leitura durante a pendência](#limites-de-ca-39). P4n prepara rascunho; recusar `term` fora do preparo inicial, `publish` e `withdraw` sem proteção, inclusive após rollback. Primeira abertura só com prova inédita externa; reuso, linha sumida, conflito ou código vencido recusam. `merge` exige conferência mesmo com backup antigo sem linha ou no mesmo banco. Cópia física aberta, IDs iguais: `close --restored`, depois `close` comum, ainda `restored`; `open` sem conferência ou com opção indevida falha. `close` e `export` sem `owner`. Pausar `term`, `open`, `publish` ou `remove`: `close` termina em até 10 s e invalida `open`; após a trava de linha, fecha em seguida | RD8, RD9 | P4g, P4n, P4p, P4m | banco, Docker |
 | CA-37 | Sockets falsos: ausente, recusado, cortado, resposta inválida, `503` e travado levam ao outro slot; `409` e `404` do detalhe não. Entrega antes e depois dos 2 s, sem reiniciar prazo: até 5 s pode atender o próximo visitante; depois descartar. Cache: prazo desde o início, renovação antecipada, 8 MiB com artigos no tamanho máximo, pausa de 2 s após falha e compartilhamento de buscas simultâneas | RN9, RB8, RD6 | P4q | Node |
@@ -906,8 +933,11 @@ Em termo compartilhado, corrigir só nome, só slug e ambos em `pt-BR`. Conferir
 
 ### Roteiro de acessibilidade e movimento
 
-- **CA-34:** axe, teclado, foco não encoberto, alvos e contraste medidos no navegador em celular, tablet e desktop. Incluir 320 px, textos longos e ausência de rolagem horizontal da página. Registrar no PR o roteiro humano de leitor de tela e zoom de 200%. Conferir `colorScheme` antes da hidratação e na troca de tema, abertura por teclado do menu com foco no primeiro item habilitado e retorno por Escape. Manter a regressão de hidratação do #44.
-- **RA7:** verificar percurso até o cume, referências discretas nas demais superfícies e leitura sem sobreposição. Conferir o término da animação, sem repetição ao rolar; com `reduce` desde a carga e com animações desativadas, conferir a cena final imediata. Sem JS, preservar composição e navegação. Sem decoração, preservar todas as informações e ações. Incluir as páginas com arte nas medições de CA-35.
+- **CA-34:** axe, teclado, foco não encoberto, alvos e contraste medidos no navegador em celular, tablet e desktop. Incluir 320 px, textos longos e ausência de rolagem horizontal da página. Registrar no PR o roteiro humano de leitor de tela e zoom de 200%.
+- **CA-02 e CA-34:** percorrer com Tab e Shift+Tab o salto, Home, link de idioma, `switch`, Auto e links variáveis. Conferir nomes, estados e RG3 com menus assimétricos. Sem JS, conferir o terceiro foco, a saída e o aviso, o tema do sistema e a ausência dos dois controles.
+- **CA-34, regressão do #44:** no DOM, disparar a primeira tecla na mesma tarefa de `hydrateRoot`. No navegador, reter a ilha, focar por teclado, liberar e confirmar a hidratação sem perder o foco. Nos dois casos, testar Espaço e Enter separadamente em cada controle: a primeira tecla executa a ação exatamente uma vez, sem abrir menu nem mover o foco.
+- **Tema:** com um toque, passar de Auto ao tema oposto fixo e, com outro em Auto, voltar ao sistema. Conferir tema e `color-scheme` antes de hidratar, após recarga e nas trocas do sistema em Auto e em modo fixo. Repetir com preferência ausente, inválida e com armazenamento bloqueado.
+- **RA7:** conferir as [cenas por página e tema](#identidade-visual-e-controles), percurso até o cume, leitura sem sobreposição e IDs sem colisão. Medir a ênfase única de até 1,5 s, sem repetição ao rolar ou trocar o tema; com `reduce` desde a carga e com animações desativadas, conferir a cena final imediata. Sem JS, preservar composição e navegação. Sem decoração, preservar todas as informações e ações. Incluir as páginas com arte nas medições de CA-35.
 
 ### Primeiros testes a falhar
 
@@ -922,9 +952,9 @@ Cada fatia é um PR com testes, guias e changeset próprios, e mantém verde o b
 | --- | --- | --- | --- | --- |
 | **P4a** Rotas e conteúdo | Registro, equivalentes, navegação, schemas, arquivos vazios; lista de páginas gerada no build | — | `apps/web/src/{i18n,content,components,layouts,server}`, `apps/web/content` | Sem mudança visível |
 | **P4r** Imagem de teste | Conteúdo fictício, segunda imagem, barreiras, job próprio da CI e Lighthouse nela | P4a | `apps/web/test/content`, `docker`, `.github/workflows/ci.yml`, `scripts/release-*` | Nunca vai ao ar |
-| **P4b** Sobre e Experiência | RS e RE | P4r | `apps/web/src/{pages,features/profile}` | Vercel, com o texto aprovado |
-| **P4c** Projetos | RP | P4r | `apps/web/src/features/projects` | Vercel, com o texto aprovado |
-| **P4d** Home e Contato estáticos | Seções da Home, abertura alpina e canais diretos | P4b, P4c | `apps/web/src/{pages,features}` | Vercel, com o conteúdo autorizado |
+| **P4b** Sobre e Experiência | RS e RE | P4r | `apps/web/src/{pages,features/profile}` | Vitrine até a P4d |
+| **P4c** Projetos | RP | P4r | `apps/web/src/features/projects` | Vitrine até a P4d |
+| **P4d** Home e Contato estáticos | Seções da Home, abertura alpina e canais diretos | P4b, P4c | `apps/web/src/{pages,features}` | [Troca conjunta na Vercel](#entregas-visuais-e-transição) |
 | **P4e** Rotas de RUM no gateway | Lista fechada ampliada | — | `apps/rum-gateway/src/rum` | Depois do corte |
 | **P4f** Scriptum no banco | Schema, migração, privilégios dos papéis atuais, prontidão da API, backup e restauração | PR #36 | `packages/{db,operations}`, `apps/api/src/health` | Depois do corte |
 | **P4g** Leitura editorial | Política, registro de blocos, canal opcional na API, trava com privilégios de API e backup, fotografia única por lista ou detalhe desde a leitura do canal, limites, recuperação do pool, encerramento e medição da lista | P4f | `packages/{content,access,db}`, `apps/api` | Canal desligado |
@@ -952,6 +982,16 @@ As naturezas de teste de cada fatia são as das linhas dela na matriz.
 **Dependência operacional:** antes do preparo real de termos, validar a procedência da instalação e a autoridade independente. Antes da ativação da P4p, comprovar também a gravação e a recuperação no equipamento do operador, o acesso administrativo verificado e os ensaios T31/T41 no digest candidato. A CI usa apenas material sintético em ambiente isolado. A P4m e a P4o repetem as provas com a projeção vigente.
 
 **Dependência da P3:** desenvolvimento e ensaios isolados não exigem corte real. Integrar código não autoriza ativação. Entre a release candidata da P3 e o fim da contingência, só entra fatia da P4 com liberação da sessão principal, para não mudar o digest ensaiado. P4o confere a regra de [congelamento e reativação](#o-que-muda-com-o-corte).
+
+### Entregas visuais e transição
+
+1. **Vitrine.** As dez rotas da [exceção temporária](#exceção-temporária-na-vercel) podem receber arte e controles antes do SEO, em entrega independente. Começar em `scripts/showcase.test.mts` pela ausência do chip, do `switch` e de Auto. Manter o script de tema fixo, independente do conteúdo. Aplicar a [exceção de alvo](#8-matriz-de-testes) só à prova adicional em Playwright: testar os dez HTML fictícios e o CSS servidos em isolamento (CA-02, CA-34 e RA7 no que se aplica).
+2. **Astro, em paralelo.** Começar os controles compartilhados pela regressão do #44. Provar a composição em cada fatia: Sobre e Experiência na P4b, Projetos na P4c, Home e Contato na P4d. O SEO não depende da entrega visual. Preservar a prova nos dois sentidos da origem dos textos na futura ativação do SEO (CA-48), o inventário de ilhas e scripts (CA-40) e os limites de RF1 e RF2 (CA-35).
+3. **P4d.** Migrar juntas as dez versões para Astro. Antes da troca, exigir aprovação e prova das cinco páginas reais nos dois idiomas. Conferir no navegador os links, o destino de cada fragmento inclusive após redirecionamento, os controles e a preferência salva. Se faltar uma prova, manter toda a vitrine. Na troca, retirar a sobreposição, seu comando, `showcase/` e a exceção. Em reversão, recuperar o conjunto inteiro.
+
+**Testes na P4d.** Na mesma entrega, migrar para Astro a cobertura aplicável de `scripts/showcase.test.mts` e da prova adicional em Playwright, retirar os testes exclusivos da vitrine e a exceção de alvo e conciliar as guardas de configuração, build e testes. Tanto na troca quanto na reversão por PR sobre a `main` certificada, registrar em `removals` uma declaração nova e justificada por ocorrência da [identidade exata](../aicontext/testes.md#o-que-o-job-ci-garante) removida em relação à base, inclusive ao mudar de arquivo.
+
+Em cada entrega visual, preservar conteúdo, URLs, 404, identificação de versão e regras de segurança, sem ampliar as exceções.
 
 ## 10. Riscos, alternativas e migração
 

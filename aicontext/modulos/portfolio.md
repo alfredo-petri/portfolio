@@ -47,10 +47,13 @@ Home, Sobre, Experiência, Projetos e Contato saem de `showcase/` só na Vercel,
 - Os caminhos repetem o [registro de rotas](../../apps/web/src/i18n/routes.ts). Rota diferente em `content.json` para o build antes de gravar qualquer página.
 - Fora de `VERCEL_ENV=production`, as páginas são geradas como prévia, sem indexação.
 - Os textos de interface, em inglês e português, são próprios de `showcase/`. Não vêm dos catálogos do Astro.
-- O tema segue a preferência do sistema, inclusive sem JavaScript. Com JavaScript, um `<select>` nativo opcional permite trocar e guarda a escolha no navegador, na chave `theme`.
+- **Tema:** segue o sistema por padrão, inclusive sem JavaScript, quando os controles não aparecem. Com JavaScript, o `switch` fixa o tema oposto ao que está na tela e o botão Auto volta ao sistema. A escolha fica no navegador, na chave `theme` (`light`, `dark` ou `system`). Ausente, inválida ou com leitura bloqueada, vale Auto. No HTML, `:root[data-theme]` só existe com tema fixo; em Auto, o CSS usa `prefers-color-scheme`.
+- **Idioma:** o chip `EN | PT-BR` segue a [regra do alternador](../internacionalizacao.md#critérios-para-a-web-e-o-cms).
+- **Cenas:** [`scenes.mjs`](../../showcase/scenes.mjs) insere no HTML os SVG de `showcase/scenes/`, sem requisição própria. As cores e o recorte ficam no fim de `style.css`. Regras visuais no [design system](../design-system.md#o-que-já-existe).
+- Cenas e controles novos existem só nestas páginas. As páginas em Astro ainda estão em andamento e só substituem a vitrine na [troca conjunta](../../specs/005-site-publico.md#entregas-visuais-e-transição).
 - Na Home, entram até 3 projetos com texto no idioma e `featured: true`, na ordem do catálogo, filtrando os dois critérios antes do limite. Sem nenhum elegível, a seção de projetos e seu CTA são omitidos nesse idioma. Em Projetos, aparecem todos os itens com texto no idioma, sem filtro nem limite nesta versão. As dez páginas não têm RUM.
 - A [autorização por item e idioma](../../specs/005-site-publico.md#insumos-para-publicação) vale também para `showcase/content.json`. Nenhum dado privado entra ali, porque o repositório é público.
-- O teste [`scripts/showcase.test.mts`](../../scripts/showcase.test.mts) usa só dados fictícios.
+- O teste [`scripts/showcase.test.mts`](../../scripts/showcase.test.mts) usa só dados fictícios, da massa em [`showcase-fixture.mts`](../../scripts/showcase-fixture.mts).
 - `pnpm build`, `pnpm dev` e as imagens Docker não usam `showcase/`.
 - Ao publicar as páginas em Astro, remover `showcase/`, o trecho do comando em [`vercel-config.ts`](../../apps/web/src/deploy/vercel-config.ts) (e gerar `vercel.json` de novo), a linha do `.dockerignore`, esta seção e a exceção da spec.
 

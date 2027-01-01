@@ -15,6 +15,8 @@
 
 **Uma só fonte de disponibilidade (P4a):** cabeçalho, alternador, `hreflang` e sitemap leem o mesmo mapa por ID e idioma. Sem equivalente, o [alternador](../apps/web/src/i18n/language-target.ts) leva à saída (Home ou lista do blog), diz o destino e nunca entra no `hreflang`. O alternador vem antes dos links variáveis no HTML. O build Node grava o mapa em `dist/server/pages.json`; o servidor monta o sitemap com ele e não inicia sem uma lista válida. No build estático, os pares do sitemap também vêm do mapa, porque o plugin do Astro só reconhece caminhos iguais.
 
+**Chip da vitrine (V1):** nas [páginas provisórias da Vercel](modulos/portfolio.md#páginas-provisórias-na-vercel), o alternador é o chip `EN | PT-BR`, em ordem fixa nos dois idiomas. O atual é texto. O outro é link para a mesma página, com `lang`, `hreflang` e nome acessível com o código e o idioma por extenso (`PT-BR: Português (Brasil)`), e é o terceiro foco, depois do salto e da Home. Todas as páginas da vitrine existem nos dois idiomas, por isso ela não tem saída alternativa nem aviso. No Astro, o chip da [Spec 005](../specs/005-site-publico.md#identidade-visual-e-controles) ainda está em andamento e vale o alternador descrito acima.
+
 ## Critérios para a web e o CMS
 
 - Roteamento e tradução são responsabilidades distintas. Manter catálogos de mensagens tipados por locale e IDs estáveis para posts, projetos e experiências. Sem strings de interface hardcoded.
