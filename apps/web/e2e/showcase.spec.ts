@@ -31,6 +31,9 @@ const UI = {
   },
 } as const
 
+/** The 44 px of the design, less what a fractional device pixel ratio can round away. */
+const TARGET = 44 - 0.1
+
 /** The exact local address: a page route comes before the context, which refuses other origins. */
 const isShowcaseSheet = (url: URL, origin: string) => url.href === `${origin}/showcase.css`
 
@@ -565,8 +568,8 @@ test.describe("without JavaScript", () => {
       for (const titles of ["long", "short"]) {
         if (titles === "short") await shortenMenu(page, locale)
         const target = await boxOf(language)
-        expect(target.width, titles).toBeGreaterThanOrEqual(44)
-        expect(target.height, titles).toBeGreaterThanOrEqual(44)
+        expect(target.width, titles).toBeGreaterThanOrEqual(TARGET)
+        expect(target.height, titles).toBeGreaterThanOrEqual(TARGET)
         expectApart([target, ...(await Promise.all((await menu.all()).map(boxOf)))], titles)
       }
     })
@@ -667,7 +670,7 @@ test("keeps the Contact channels readable and large enough in both themes (CA-34
     await expect(channels.first()).toHaveAttribute("href", /\/profile\?/)
     for (const channel of await channels.all()) {
       const box = await channel.boundingBox()
-      expect(box?.height).toBeGreaterThanOrEqual(44)
+      expect(box?.height).toBeGreaterThanOrEqual(TARGET)
       for (const hovered of [false, true]) {
         if (hovered) await channel.hover()
         for (const text of [channel.locator("strong"), channel.locator("small")]) {
@@ -758,7 +761,7 @@ for (const theme of THEMES) {
       expect(placed.offset, `stop ${index + 1}`).toBeGreaterThanOrEqual(0)
       expect(placed.uncovered, `stop ${index + 1} is covered`).toBe(true)
       // The language and the switch follow the 44 px of the design; the others, the WCAG minimum.
-      const minimum = index === 1 || index === 2 ? 44 : 24
+      const minimum = index === 1 || index === 2 ? TARGET : 24
       const box = await stop.boundingBox()
       expect(box?.width, `stop ${index + 1}`).toBeGreaterThanOrEqual(minimum)
       expect(box?.height, `stop ${index + 1}`).toBeGreaterThanOrEqual(minimum)
