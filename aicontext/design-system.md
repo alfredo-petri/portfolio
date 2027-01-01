@@ -2,6 +2,8 @@
 
 ## Identidade aprovada
 
+A marca, a paleta, a direção de arte e as peças externas estão na [identidade visual](identidade-visual.md). Este guia trata de componentes, estados e código.
+
 **Hybrid:** Product Engineering na Home e projetos, Technical Editorial em biografia e artigos. Uma identidade de marca com superfícies pública e administrativa independentes. Tipografia, hierarquia e conteúdo têm prioridade. Evitar múltiplos accents, cores locais hardcoded, sombras pesadas, glassmorphism, neumorphism e animação de rolagem intrusiva.
 
 | Elemento | Orientação inicial |
