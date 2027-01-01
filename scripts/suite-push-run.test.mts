@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { describe, it } from "node:test"
 
 import { inProductCi } from "./suite-push.mts"
@@ -119,6 +119,9 @@ const markers = (root: string) => {
   return {
     code: (name: string): string =>
       `import { writeFileSync } from "node:fs"\nwriteFileSync(${JSON.stringify(path(name))}, "")\n`,
+    // A snapshot runs as the body of a function, where nothing can be imported.
+    script: (name: string): string =>
+      `process.getBuiltinModule("node:fs").writeFileSync(${JSON.stringify(path(name))}, "")\n`,
     loaded: (name: string): boolean => existsSync(path(name)),
   }
 }
@@ -262,6 +265,36 @@ describe("pre-push with the real Vitest", { skip: LOCAL }, () => {
 
       const ordinary = runner(root, bin, ["run", FUNCTIONAL])
       assert.equal(loaded("mock"), true, ordinary.output)
+    })
+  })
+
+  it("leaves to the CI a test with a snapshot, which Vitest runs even when nothing uses it", () => {
+    inCopy((root, bin) => {
+      measure(root)
+      const { script, loaded } = markers(root)
+      const folder = `${dirname(FUNCTIONAL)}/__snapshots__`
+      const snapshot = `${folder}/${basename(FUNCTIONAL)}.snap`
+      const base = commit(root, "base")
+      // Git lists none of them.
+      appendFileSync(join(root, ".git/info/exclude"), "__snapshots__\n")
+      mkdirSync(join(root, folder))
+      appendFileSync(join(root, FUNCTIONAL), "\n// changed\n")
+      writeFileSync(join(root, `${folder}/crypto.test.ts.snap`), script("other-snapshot"))
+      const apart = quick(root, bin)
+      assert.equal(apart.status, 0, apart.output)
+      assert.match(apart.output, /functional local: 1 files/)
+
+      writeFileSync(join(root, snapshot), script("snapshot"))
+      const reason = `${FUNCTIONAL} (has ${snapshot}, which Vitest runs before the test)`
+      for (const { status, output } of quickAndPush(root, bin, base)) {
+        assert.equal(status, 0, output)
+        assert.ok(output.includes(reason), output)
+        assert.match(output, /No test to run here/)
+        for (const name of ["snapshot", "other-snapshot"]) assert.equal(loaded(name), false, name)
+      }
+
+      const ordinary = runner(root, bin, ["run", FUNCTIONAL])
+      assert.equal(loaded("snapshot"), true, ordinary.output)
     })
   })
 

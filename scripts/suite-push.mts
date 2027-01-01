@@ -142,6 +142,10 @@ const ENVIRONMENT = /@(?:vitest|jest)-environment/
 // A file with cases of its own, which Vitest would count for the test that loads it.
 const TEST = /\.(?:test|spec)\.[cm]?[jt]sx?$/
 
+// The snapshot of a test, which Vitest looks for and runs before the test, even when nothing uses it.
+const snapshotOf = (test: string): string =>
+  posix.join(posix.dirname(test), "__snapshots__", `${posix.basename(test)}.snap`)
+
 type Reading = { problem: string } | { next: string[] }
 
 // The files that a name means inside `file`, or why nobody can tell.
@@ -209,6 +213,10 @@ export const refusalOf = (
   }
   const unread = [test, ...SETUP].find((file) => tree.kind(file) !== "file")
   if (unread !== undefined) return `needs ${unread}, which is a link or is missing`
+  const snapshot = snapshotOf(test)
+  if (tree.kind(snapshot) !== "missing") {
+    return `has ${snapshot}, which Vitest runs before the test`
+  }
   const [environment] = ENVIRONMENT.exec(tree.source(test)) ?? []
   if (environment !== undefined) return `uses ${environment} in ${test}`
   const reached = new Set([test, ...SETUP])
@@ -261,6 +269,7 @@ export type VitestProject = {
     exclude?: string[]
     includeSource?: string[]
     environment?: string
+    snapshotEnvironment?: string
     setupFiles?: string | string[]
     globalSetup?: string | string[]
   }
@@ -307,6 +316,8 @@ const approve = (config: VitestProject, value: string): void => {
   test.exclude = []
   test.includeSource = []
   test.environment = "node"
+  // Another one could look for the snapshots in another place.
+  test.snapshotEnvironment = undefined
 }
 
 // The configuration of Vitest, which in the pre-push has only the functional project. The filter

@@ -24,10 +24,11 @@ export const modulesIn = (source: string): string[] =>
   [...source.matchAll(IMPORT)].map(([, first, second]) => first ?? second ?? "")
 
 export type Found = Pick<Stats, "isDirectory" | "isFile" | "isSymbolicLink">
-export type PathKind = "file" | "missing" | "refused"
+export type PathKind = "file" | "folder" | "missing" | "refused"
 
 // What `file` is inside `root`, without following a link: each folder is looked at before what is in
-// it. A link is refused, even one that stays inside, and so is a path that leaves `root`.
+// it. A link is refused, even one that stays inside, and so are a path that leaves `root` and what is
+// neither a file nor a folder.
 export const pathKind = (
   root: string,
   file: string,
@@ -41,7 +42,9 @@ export const pathKind = (
     const found = stat(path)
     if (found === undefined) return "missing"
     if (found.isSymbolicLink()) return "refused"
-    if (index === parts.length - 1) return found.isFile() ? "file" : "missing"
+    if (index === parts.length - 1) {
+      return found.isFile() ? "file" : found.isDirectory() ? "folder" : "refused"
+    }
     if (!found.isDirectory()) return "missing"
   }
   return "missing"

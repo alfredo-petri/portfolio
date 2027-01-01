@@ -35,19 +35,26 @@ const TEST = "a/a.test.ts"
 const [PROCESS_BLOCK = "", EVIDENCE = ""] = SETUP
 const blockOfProcesses = readFileSync(join(ROOT, PROCESS_BLOCK), "utf8")
 // A disk in memory, because Node creates no symbolic link for a process with restricted permissions.
-const diskOf = (files: readonly string[], links: readonly string[] = []) => {
+// Each of `others` is neither a file nor a folder nor a link, as a socket or a pipe.
+const diskOf = (
+  files: readonly string[],
+  links: readonly string[] = [],
+  others: readonly string[] = []
+) => {
   const asked: string[] = []
   const stat = (path: string): Found | undefined => {
     const file = relative(ROOT, path)
     asked.push(file)
     const isLink = links.includes(file)
     const isFile = !isLink && files.includes(file)
-    const isDirectory = [...files, ...links].some((other) => other.startsWith(`${file}/`))
-    if (!isLink && !isFile && !isDirectory) return undefined
+    const isOther = others.includes(file)
+    const all = [...files, ...links, ...others]
+    const isDirectory = !isLink && !isFile && all.some((other) => other.startsWith(`${file}/`))
+    if (!isLink && !isFile && !isOther && !isDirectory) return undefined
     return {
       isSymbolicLink: () => isLink,
       isFile: () => isFile,
-      isDirectory: () => !isLink && !isFile,
+      isDirectory: () => isDirectory,
     }
   }
   return { asked, stat }
@@ -55,9 +62,10 @@ const diskOf = (files: readonly string[], links: readonly string[] = []) => {
 const treeOf = (
   files: Record<string, string>,
   project = "functional",
-  links: readonly string[] = []
+  links: readonly string[] = [],
+  others: readonly string[] = []
 ): Tree => {
-  const { stat } = diskOf([...Object.keys(files), ...SETUP], links)
+  const { stat } = diskOf([...Object.keys(files), ...SETUP], links, others)
   const kind = (file: string) => pathKind(ROOT, file, stat)
   return {
     source: (file) => {
@@ -376,6 +384,16 @@ describe("file that an import without extension means", () => {
     })
   })
 
+  it("sees on the disk a snapshot that Git ignores", () => {
+    const snapshot = "a/__snapshots__/a.test.ts.snap"
+    onDisk({ [TEST]: "", [snapshot]: "" }, (root, tree) => {
+      const reason = `has ${snapshot}, which Vitest runs before the test`
+      assert.equal(refusalOf(TEST, tree, [TEST]), reason)
+      rmSync(join(root, snapshot))
+      assert.equal(refusalOf(TEST, tree, [TEST]), undefined)
+    })
+  })
+
   // Vite takes the first condition that it accepts, and `node` is one of them.
   it("never guesses which file the conditions of a workspace package give", () => {
     const entry = { node: "./net.ts", development: "./index.ts" }
@@ -398,10 +416,13 @@ describe("links and paths that leave the repository", () => {
   it("stops at the first link, and asks nothing about a path outside", () => {
     const files = ["a/b.ts", "a/folder/c.ts"]
     const links = ["a/link.ts", "a/linked"]
+    const others = ["a/pipe.ts"]
     for (const [file, kind, asked] of [
       ["a/b.ts", "file", ["a", "a/b.ts"]],
       ["a/./folder/../b.ts", "file", ["a", "a/b.ts"]],
-      ["a/folder", "missing", ["a", "a/folder"]],
+      ["a/folder", "folder", ["a", "a/folder"]],
+      ["a/pipe.ts", "refused", ["a", "a/pipe.ts"]],
+      ["a/pipe.ts/d.ts", "missing", ["a", "a/pipe.ts"]],
       ["a/none/d.ts", "missing", ["a", "a/none"]],
       ["a/b.ts/d.ts", "missing", ["a", "a/b.ts"]],
       ["a/link.ts", "refused", ["a", "a/link.ts"]],
@@ -411,7 +432,7 @@ describe("links and paths that leave the repository", () => {
       ["..", "refused", []],
       ["/outside.ts", "refused", []],
     ] as const) {
-      const disk = diskOf(files, links)
+      const disk = diskOf(files, links, others)
       assert.equal(pathKind(ROOT, file, disk.stat), kind, file)
       assert.deepEqual(disk.asked, asked, file)
     }
@@ -452,6 +473,42 @@ describe("links and paths that leave the repository", () => {
   it("keeps a test when the link is not among the files that it reaches", () => {
     const files = { [TEST]: 'import "./b.ts"', "a/b.ts": "" }
     assert.equal(reason(files, ["a/other.ts", "elsewhere"]), undefined)
+  })
+})
+
+describe("snapshot that Vitest runs before a test, even one that compares nothing", () => {
+  const SNAPSHOT = "a/__snapshots__/a.test.ts.snap"
+  const pure = { [TEST]: 'import { it } from "vitest"' }
+
+  for (const [what, files, links, others] of [
+    ["a file", { [SNAPSHOT]: "" }, [], []],
+    ["a link", {}, [SNAPSHOT], []],
+    ["in a folder that is a link", {}, ["a/__snapshots__"], []],
+    ["a folder", { [`${SNAPSHOT}/other`]: "" }, [], []],
+    ["neither a file nor a folder", {}, [], [SNAPSHOT]],
+  ] as const) {
+    it(`leaves the test to the CI, without reading it, when it is ${what}`, () => {
+      const tree = treeOf({ ...pure, ...files }, "functional", links, others)
+      const source = (file: string): string => {
+        assert.notEqual(file, SNAPSHOT)
+        return tree.source(file)
+      }
+      const reason = `has ${SNAPSHOT}, which Vitest runs before the test`
+      assert.equal(refusalOf(TEST, { ...tree, source }, [TEST]), reason)
+    })
+  }
+
+  it("keeps a test without one, whatever its neighbours have", () => {
+    for (const file of [
+      "a/__snapshots__/b.test.ts.snap",
+      "a/__snapshots__/a.test.ts.snap.old",
+      "a/a.test.ts.snap",
+      "__snapshots__/a.test.ts.snap",
+      // Nothing can be inside of a file.
+      "a/__snapshots__",
+    ]) {
+      assert.equal(reasonOf({ ...pure, [file]: "" }), undefined, file)
+    }
   })
 })
 
@@ -512,6 +569,7 @@ describe("what Vitest loads in the pre-push", () => {
     css: { postcss: "./styles" },
     test: {
       globalSetup: ["./scripts/global.mts"],
+      resolveSnapshotPath: () => "scripts/other.snap",
       projects: [
         {
           ...{ extends: "./other.config.ts", plugins: [], css: { postcss: "./styles" } },
@@ -586,6 +644,11 @@ describe("what Vitest loads in the pre-push", () => {
 
   it("keeps the environment of Node, whatever the configuration asks for", () => {
     assert.equal(approve([ERASURE], { environment: "happy-dom" }).test.environment, "node")
+  })
+
+  it("keeps the place where Vitest looks for a snapshot", () => {
+    const { test } = approve([ERASURE], { snapshotEnvironment: "./scripts/other.mts" })
+    assert.equal(test.snapshotEnvironment, undefined)
   })
 
   it("refuses a configuration that loads something else before the tests", () => {
