@@ -23,7 +23,7 @@ export const buildVercelConfig = (
   $schema: "https://openapi.vercel.sh/vercel.json",
   framework: "astro",
   installCommand: "pnpm install --frozen-lockfile",
-  buildCommand: "pnpm --filter @portfolio/web build",
+  buildCommand: "pnpm --filter @portfolio/web build && node showcase/build.mjs",
   outputDirectory: "apps/web/dist",
   redirects: toVercelRedirects(rules, legacyPermanent),
 })
