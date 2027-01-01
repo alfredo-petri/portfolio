@@ -32,6 +32,8 @@ docs
 specs
 # Only the image that is never released receives them, by a context of its own.
 apps/web/test/content
+# Temporary pages of the Vercel deployment only; no image has them.
+showcase
 aicontext
 .agents
 .changeset
