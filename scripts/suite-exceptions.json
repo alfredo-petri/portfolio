@@ -715,6 +715,408 @@
         "browser": "chromium",
         "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
       }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": ["focus visibility in the dark theme"],
+      "title": "every theme menu item shows a 3:1 indicator distinct from the selection",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": ["focus visibility in the dark theme"],
+      "title": "every theme menu item shows a 3:1 indicator distinct from the selection",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": ["focus visibility in the dark theme"],
+      "title": "every theme menu item shows a 3:1 indicator distinct from the selection",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": ["focus visibility in the light theme"],
+      "title": "every theme menu item shows a 3:1 indicator distinct from the selection",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": ["focus visibility in the light theme"],
+      "title": "every theme menu item shows a 3:1 indicator distinct from the selection",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": ["focus visibility in the light theme"],
+      "title": "every theme menu item shows a 3:1 indicator distinct from the selection",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": [],
+      "title": "opens the theme menu with one key press when the island arrives late",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": [],
+      "title": "opens the theme menu with one key press when the island arrives late",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": [],
+      "title": "opens the theme menu with one key press when the island arrives late",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/theme.spec.ts",
+      "groups": [],
+      "title": "opens the theme menu without animation when reduced motion is requested",
+      "reason": "CA-34: reduced motion is checked on the switch instead of an opening menu.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/theme.spec.ts",
+      "groups": [],
+      "title": "opens the theme menu without animation when reduced motion is requested",
+      "reason": "CA-34: reduced motion is checked on the switch instead of an opening menu.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/theme.spec.ts",
+      "groups": [],
+      "title": "opens the theme menu without animation when reduced motion is requested",
+      "reason": "CA-34: reduced motion is checked on the switch instead of an opening menu.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/pages/_pages.test.ts",
+      "groups": ["home '/'"],
+      "title": "renders the theme menu button as the only island",
+      "reason": "CA-34: the single ThemeToggle island now contains only the switch. The page test asserts that switch and one island.",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/pages/_pages.test.ts",
+      "groups": ["home '/pt-br'"],
+      "title": "renders the theme menu button as the only island",
+      "reason": "CA-34: the single ThemeToggle island now contains only the switch. The page test asserts that switch and one island.",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle keyboard focus"],
+      "title": "closes with Escape and focuses the first item again on reopening",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle keyboard focus"],
+      "title": "does not move the focus back to the first item when the mouse leaves another",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle keyboard focus"],
+      "title": "does not treat a pointer reopening as keyboard after a keyboard one",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle keyboard focus"],
+      "title": "focuses the first item when \" \" opens the menu while the island hydrates",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle keyboard focus"],
+      "title": "focuses the first item when \"ArrowDown\" opens the menu while the island hydrates",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle keyboard focus"],
+      "title": "focuses the first item when \"Enter\" opens the menu while the island hydrates",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle keyboard focus"],
+      "title": "leaves the focus on the menu when mouse opens it while the island hydrates",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle keyboard focus"],
+      "title": "leaves the focus on the menu when touch opens it while the island hydrates",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle"],
+      "title": "applies and saves the chosen theme",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle"],
+      "title": "has an accessible name and opens with the keyboard",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle"],
+      "title": "restores a saved preference after hydration",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle"],
+      "title": "treats an invalid saved value as system",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/navigation.spec.ts",
+      "groups": [],
+      "title": "hydrates only the theme menu and stays within the JS budget (CA-14)",
+      "reason": "CA-34: the single island now has only the switch. The renamed test keeps the same island, scripts and JS budget.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/navigation.spec.ts",
+      "groups": [],
+      "title": "hydrates only the theme menu and stays within the JS budget (CA-14)",
+      "reason": "CA-34: the single island now has only the switch. The renamed test keeps the same island, scripts and JS budget.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/navigation.spec.ts",
+      "groups": [],
+      "title": "hydrates only the theme menu and stays within the JS budget (CA-14)",
+      "reason": "CA-34: the single island now has only the switch. The renamed test keeps the same island, scripts and JS budget.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/uneven-menus.spec.ts",
+      "groups": [],
+      "title": "keeps the language link third when the menus have different sizes (CA-02)",
+      "reason": "CA-02: without the home link before it, the language link is the second stop. The renamed test walks the same uneven menus.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/uneven-menus.spec.ts",
+      "groups": [],
+      "title": "keeps the language link third when the menus have different sizes (CA-02)",
+      "reason": "CA-02: without the home link before it, the language link is the second stop. The renamed test walks the same uneven menus.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/uneven-menus.spec.ts",
+      "groups": [],
+      "title": "keeps the language link third when the menus have different sizes (CA-02)",
+      "reason": "CA-02: without the home link before it, the language link is the second stop. The renamed test walks the same uneven menus.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
     }
   ],
   "support": []

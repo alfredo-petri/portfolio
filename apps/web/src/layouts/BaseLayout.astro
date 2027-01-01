@@ -16,12 +16,6 @@ interface Props {
 }
 
 const { locale, routeId } = Astro.props
-const themeLabels = {
-  label: t(locale, "theme.label"),
-  light: t(locale, "theme.light"),
-  dark: t(locale, "theme.dark"),
-  system: t(locale, "theme.system"),
-}
 ---
 
 <html lang={locale} class="h-full antialiased">
@@ -32,9 +26,9 @@ const themeLabels = {
   <body class="bg-background text-foreground flex min-h-full flex-col">
     <SkipLink locale={locale} />
     <SiteHeader locale={locale} routeId={routeId} pages={pages}>
-      <!-- Reserves the button size so hydration can never shift the header (CLS 0). -->
-      <div slot="actions" class="flex size-8 shrink-0 items-center justify-center">
-        <ThemeToggle client:load labels={themeLabels} />
+      <!-- Hidden by the global styles without JavaScript, when the switch could not answer. -->
+      <div slot="actions" data-theme-controls class="flex shrink-0">
+        <ThemeToggle client:load label={t(locale, "theme.label")} />
       </div>
     </SiteHeader>
     <main

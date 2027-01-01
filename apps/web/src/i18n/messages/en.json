@@ -5,7 +5,6 @@
   },
   "nav": {
     "label": "Main",
-    "pages": "Site pages",
     "home": "Home",
     "blog": "Blog",
     "projects": "Projects",
@@ -18,16 +17,13 @@
   },
   "language": {
     "label": "Language",
-    "switchTo": "Português",
-    "switchToHome": "Português: página inicial",
-    "switchToBlog": "Português: blog",
+    "switchTo": "Português (Brasil)",
+    "switchToHome": "página inicial",
+    "switchToBlog": "blog",
     "untranslated": "This page is not available in Portuguese."
   },
   "theme": {
-    "label": "Theme",
-    "light": "Light",
-    "dark": "Dark",
-    "system": "System"
+    "label": "Dark mode"
   },
   "home": {
     "heading": "Alfredo - Portfolio"
