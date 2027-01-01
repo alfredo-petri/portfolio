@@ -6,6 +6,7 @@ import { renderToString } from "react-dom/server"
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { mockSystemDark } from "@/test/match-media"
+import { coverStorage, refuseStorage } from "@/test/storage"
 
 import { applyTheme, initTheme, THEME_HYDRATED_EVENT, THEME_STORAGE_KEY } from "./theme"
 import { ThemeToggle } from "./ThemeToggle"
@@ -14,10 +15,12 @@ const LABEL = "Dark mode"
 
 const root = () => document.documentElement
 const themeSwitch = () => screen.getByRole("switch", { name: LABEL })
-const saved = () => window.localStorage.getItem("theme")
+/** The real storage, also while a test covers the one of the window. */
+const storage = window.localStorage
+const saved = () => storage.getItem("theme")
 
 beforeEach(() => {
-  window.localStorage.clear()
+  storage.clear()
   root().className = ""
   root().style.colorScheme = ""
   delete root().dataset.themePreference
@@ -39,37 +42,30 @@ const expectTheme = (theme: "light" | "dark", preference: "light" | "dark" | "sy
   expect(themeSwitch()).toHaveAttribute("aria-checked", String(theme === "dark"))
 }
 
-const refuse = () => {
-  throw new Error("blocked")
-}
-
 const BLOCKED_STORAGE = [
-  {
-    name: "reading",
-    deny: () => vi.spyOn(window.Storage.prototype, "getItem").mockImplementation(refuse),
-  },
-  {
-    name: "writing",
-    deny: () => vi.spyOn(window.Storage.prototype, "setItem").mockImplementation(refuse),
-  },
-  {
-    name: "removing",
-    deny: () => vi.spyOn(window.Storage.prototype, "removeItem").mockImplementation(refuse),
-  },
+  { name: "reading", deny: () => coverStorage({ getItem: refuseStorage }) },
+  { name: "writing", deny: () => coverStorage({ setItem: refuseStorage }) },
+  { name: "removing", deny: () => coverStorage({ removeItem: refuseStorage }) },
   {
     name: "the storage itself",
-    deny: () => vi.spyOn(window, "localStorage", "get").mockImplementation(refuse),
+    deny: () => vi.spyOn(window, "localStorage", "get").mockImplementation(refuseStorage),
   },
 ]
 
-/** Every time that the choice was saved or removed. */
+/** Every time that the choice was saved or removed, in order. */
 const recordWrites = () => {
-  const set = vi.spyOn(window.Storage.prototype, "setItem")
-  const remove = vi.spyOn(window.Storage.prototype, "removeItem")
-  return () => [
-    ...set.mock.calls.map(([key, value]) => `${key}=${value}`),
-    ...remove.mock.calls.map(([key]) => `${key} removed`),
-  ]
+  const writes: string[] = []
+  coverStorage({
+    setItem: (key, value) => {
+      writes.push(`${key}=${value}`)
+      storage.setItem(key, value)
+    },
+    removeItem: (key) => {
+      writes.push(`${key} removed`)
+      storage.removeItem(key)
+    },
+  })
+  return () => [...writes]
 }
 
 /** What the browser sends when a page appears, `persisted` if it comes from the page cache. */
@@ -125,7 +121,7 @@ describe("ThemeToggle", () => {
   )
 
   it("keeps a choice that the system comes to match, until the switch is pressed", async () => {
-    window.localStorage.setItem("theme", "dark")
+    storage.setItem("theme", "dark")
     const system = mockSystemDark(false)
     render(<ThemeToggle label={LABEL} />)
     for (const dark of [true, false, true]) {
@@ -147,7 +143,7 @@ describe("ThemeToggle", () => {
   ] as const)(
     "still understands the saved value $value, without writing it again",
     ({ value, systemDark, theme, preference }) => {
-      window.localStorage.setItem("theme", value)
+      storage.setItem("theme", value)
       mockSystemDark(systemDark)
       const writes = recordWrites()
       render(<ThemeToggle label={LABEL} />)
@@ -175,7 +171,7 @@ describe("ThemeToggle", () => {
   )
 
   it("trusts the storage again after a choice that could be saved", async () => {
-    const denied = vi.spyOn(window.Storage.prototype, "setItem").mockImplementation(refuse)
+    const denied = coverStorage({ setItem: refuseStorage })
     render(<ThemeToggle label={LABEL} />)
     const user = userEvent.setup()
     await user.click(themeSwitch())
@@ -184,7 +180,7 @@ describe("ThemeToggle", () => {
     await user.click(themeSwitch())
     expectTheme("light", "system")
 
-    window.localStorage.setItem("theme", "dark")
+    storage.setItem("theme", "dark")
     act(() => void showPage())
     expectTheme("dark", "dark")
   })
@@ -193,7 +189,7 @@ describe("ThemeToggle", () => {
     const system = mockSystemDark(false)
     const frames = captureFrames()
     render(<ThemeToggle label={LABEL} />)
-    window.localStorage.setItem("theme", "dark")
+    storage.setItem("theme", "dark")
     act(() => void showPage(false))
     expectTheme("light", "system")
     act(() => void showPage())
@@ -201,7 +197,7 @@ describe("ThemeToggle", () => {
     expect(transitionBlockers()).not.toEqual([])
     frames.flush()
 
-    window.localStorage.removeItem("theme")
+    storage.removeItem("theme")
     act(() => void showPage())
     expectTheme("light", "system")
     act(() => system.setSystemDark(true))
@@ -231,7 +227,7 @@ describe("ThemeToggle", () => {
   })
 
   it("ignores system changes when a theme was chosen explicitly", () => {
-    window.localStorage.setItem("theme", "light")
+    storage.setItem("theme", "light")
     const system = mockSystemDark(false)
     render(<ThemeToggle label={LABEL} />)
     for (const dark of [true, false, true]) {
@@ -241,7 +237,7 @@ describe("ThemeToggle", () => {
   })
 
   it("does not lose a system change right after the choice is removed", async () => {
-    window.localStorage.setItem("theme", "dark")
+    storage.setItem("theme", "dark")
     const system = mockSystemDark(false)
     render(<ThemeToggle label={LABEL} />)
 
@@ -387,7 +383,7 @@ describe("ThemeToggle first key during hydration (#44, CA-34)", () => {
     "runs once with $key when the saved value is $was on a $system system",
     async ({ was, system, theme, preference, write, key }) => {
       mockSystemDark(system === "dark")
-      if (was) window.localStorage.setItem("theme", was)
+      if (was) storage.setItem("theme", was)
       const writes = recordWrites()
       const { button, onRecoverableError } = startHydration()
 
@@ -408,7 +404,9 @@ describe("ThemeToggle first key during hydration (#44, CA-34)", () => {
     }
   )
 
-  it.each(BLOCKED_STORAGE.flatMap((entry) => KEYS.map((key) => ({ ...entry, key }))))(
+  // Without a saved choice the first key never removes one: that refusal has the next test.
+  const REFUSED = BLOCKED_STORAGE.filter(({ name }) => name !== "removing")
+  it.each(REFUSED.flatMap((entry) => KEYS.map((key) => ({ ...entry, key }))))(
     "keeps the choice made with $key, also in the page cache, when $name is blocked",
     async ({ deny, key }) => {
       deny()
@@ -424,8 +422,8 @@ describe("ThemeToggle first key during hydration (#44, CA-34)", () => {
   )
 
   it.each(KEYS)("does not bring back a choice that %j could not remove", async (key) => {
-    window.localStorage.setItem("theme", "dark")
-    vi.spyOn(window.Storage.prototype, "removeItem").mockImplementation(refuse)
+    storage.setItem("theme", "dark")
+    coverStorage({ removeItem: refuseStorage })
     startHydration()
 
     pressFocused(key)
@@ -437,7 +435,7 @@ describe("ThemeToggle first key during hydration (#44, CA-34)", () => {
   })
 
   it.each(KEYS)("follows a system change in the same task as %j removes a choice", async (key) => {
-    window.localStorage.setItem("theme", "dark")
+    storage.setItem("theme", "dark")
     const system = mockSystemDark(false)
     startHydration()
 
@@ -579,7 +577,7 @@ describe("ThemeToggle first key during hydration (#44, CA-34)", () => {
   it.each(["light", "dark"] as const)(
     "keeps the fixed %s theme when the system changes before and after the hydration",
     (fixed) => {
-      window.localStorage.setItem("theme", fixed)
+      storage.setItem("theme", fixed)
       const system = mockSystemDark(fixed === "light")
       const { island } = holdIsland()
       const expectFixed = () => {
@@ -598,7 +596,7 @@ describe("ThemeToggle first key during hydration (#44, CA-34)", () => {
   it("reads the choice again from the page cache, with the island held and then mounted", () => {
     const listeners = recordPageListeners()
     const { button, island } = holdIsland()
-    window.localStorage.setItem("theme", "dark")
+    storage.setItem("theme", "dark")
     showPage(false)
     expectTheme("light", "system")
     showPage()
@@ -608,7 +606,7 @@ describe("ThemeToggle first key during hydration (#44, CA-34)", () => {
     act(() => void hydrate(island))
     expectTheme("dark", "dark")
     expect(listeners()).toBe(1)
-    window.localStorage.removeItem("theme")
+    storage.removeItem("theme")
     act(() => void showPage())
     expectTheme("light", "system")
     expect(button).toHaveFocus()
@@ -627,7 +625,7 @@ describe("ThemeToggle first key during hydration (#44, CA-34)", () => {
     "tells the real state before and after the island hydrates ($before, $system system)",
     ({ before, system, theme, preference }) => {
       mockSystemDark(system === "dark")
-      if (before) window.localStorage.setItem("theme", before)
+      if (before) storage.setItem("theme", before)
       const errors = vi.spyOn(console, "error").mockImplementation(() => undefined)
       const { button, island } = holdIsland()
       // React has not run yet: this is what a screen reader finds while the island is held.
@@ -650,13 +648,13 @@ describe("ThemeToggle test isolation", () => {
   // Runs before the shared beforeEach, as a theme left behind by a previous test would.
   beforeAll(() => {
     applyTheme(root(), "dark", "dark")
-    window.localStorage.setItem("theme", "dark")
+    storage.setItem("theme", "dark")
   })
 
   it("starts each test without the theme of the previous one", () => {
     expect(root()).not.toHaveClass("dark")
     expect(root().style.colorScheme).toBe("")
     expect(root().dataset.themePreference).toBeUndefined()
-    expect(window.localStorage.getItem("theme")).toBeNull()
+    expect(saved()).toBeNull()
   })
 })

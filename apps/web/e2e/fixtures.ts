@@ -9,17 +9,20 @@ export type Theme = "light" | "dark"
 export const preferTheme = (page: Page, theme: Theme) =>
   page.addInitScript((value) => window.localStorage.setItem("theme", value), theme)
 
-/** The theme switch once Astro has handed the server markup to React, which handles events. */
+/**
+ * The island once Astro has started it. React may still have to hydrate the switch: to use it, wait
+ * with `waitForThemeToggle`. Its absence proves that the script of the island has not arrived.
+ */
 export const readyThemeToggle = (page: Page) =>
   page.locator('astro-island[component-export="ThemeToggle"]:not([ssr])')
 
 /**
  * The button is in the server HTML, so it takes the focus before it can answer, and the `load`
- * event does not wait for the island. Astro removes `ssr` right after React adds its listeners: the
- * switch may still be hydrating, but it no longer loses a key press or a click.
+ * event does not wait for the island. Astro removes `ssr` before React commits, so this waits for
+ * what the island sends when it is mounted, which the context of `playwright-test.ts` remembers.
  */
 export const waitForThemeToggle = async (page: Page) => {
-  await expect(readyThemeToggle(page)).toBeAttached()
+  await page.waitForFunction(() => Reflect.get(window, "themeHydrated") === true)
 }
 
 export const themeSwitch = (page: Page, name = "Dark mode") =>

@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { mockSystemDark } from "@/test/match-media"
+import { coverStorage, refuseStorage } from "@/test/storage"
 
 import {
   applyTheme,
@@ -99,12 +100,11 @@ describe("initTheme (inline script)", () => {
 
   it("falls back to the system when storage is blocked", () => {
     mockSystemDark(true)
-    vi.spyOn(window.Storage.prototype, "getItem").mockImplementation(() => {
-      throw new Error("blocked")
-    })
+    const denied = coverStorage({ getItem: refuseStorage })
     expect(() => initTheme("theme")).not.toThrow()
     expect(document.documentElement.classList.contains("dark")).toBe(true)
     expect(document.documentElement.dataset.themePreference).toBe("system")
+    expect(denied).toHaveBeenCalled()
   })
 
   describe("switch of the server markup", () => {
@@ -256,10 +256,9 @@ describe("initTheme (inline script)", () => {
       initTheme("theme")
       parse()
       endParsing()
-      vi.spyOn(window.Storage.prototype, "getItem").mockImplementation(() => {
-        throw new Error("blocked")
-      })
+      const denied = coverStorage({ getItem: refuseStorage })
       showPage()
+      expect(denied).toHaveBeenCalled()
       expect(shown()).toEqual([true, "dark", "dark"])
       expect(checked()).toBe("true")
     })

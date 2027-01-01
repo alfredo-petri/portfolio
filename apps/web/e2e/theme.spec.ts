@@ -73,6 +73,81 @@ test("loads without layout shift (CA-09)", async ({ page }) => {
   expect(total, JSON.stringify(shifts)).toBe(0)
 })
 
+/** Records each layout shift with the element that moved, from where and to where. */
+const recordShifts = (page: Page) =>
+  page.addInitScript(() => {
+    const shifts: string[] = []
+    Reflect.set(window, "layoutShifts", shifts)
+    const box = ({ x, y, width, height }: DOMRectReadOnly) => [x, y, width, height].join(" ")
+    new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        const sources = Reflect.get(entry, "sources") as {
+          node?: Node | null
+          previousRect: DOMRectReadOnly
+          currentRect: DOMRectReadOnly
+        }[]
+        for (const { node, previousRect, currentRect } of sources) {
+          const element = node instanceof Element ? node : node?.parentElement
+          const name = element?.cloneNode(false) as Element | undefined
+          shifts.push(
+            `${String(Reflect.get(entry, "value"))}: ${name?.outerHTML ?? "removed node"} ` +
+              `from ${box(previousRect)} to ${box(currentRect)}`
+          )
+        }
+        if (sources.length === 0) shifts.push(`${String(Reflect.get(entry, "value"))}: no node`)
+      }
+    }).observe({ type: "layout-shift", buffered: true })
+  })
+
+for (const path of ["/", "/pt-br"]) {
+  test(`never moves the header of ${path} when the font and the island come late (CA-09)`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 412, height: 823 })
+    await recordShifts(page)
+    const font = Promise.withResolvers<undefined>()
+    const parser = Promise.withResolvers<undefined>()
+    await page.route(/\.woff2$/, async (route) => {
+      await font.promise
+      await route.continue()
+    })
+    // The browser may paint before the scripts that Astro writes next to the island. A script that
+    // does not arrive stops the parser at the same place, now in every run.
+    await page.route(/\/parser-stop\.js$/, async (route) => {
+      await parser.promise
+      await route.fulfill({ contentType: "text/javascript", body: "" })
+    })
+    await page.route(
+      (url) => url.pathname === path,
+      async (route) => {
+        const response = await route.fetch()
+        const [before, after, ...rest] = (await response.text()).split("<astro-island")
+        expect(rest, "one island").toEqual([])
+        const body = `${before}<script src="/parser-stop.js"></script><astro-island${after}`
+        await route.fulfill({ response, body })
+      }
+    )
+    try {
+      await page.goto(path, { waitUntil: "commit" })
+      await page.waitForFunction(() => performance.getEntriesByType("paint").length > 0)
+      await expect(page.locator("header [role=group]")).toBeVisible()
+      await expect(page.locator("header [role=switch]")).toHaveCount(0)
+      parser.resolve(undefined)
+      await waitForThemeToggle(page)
+      await expect(page.locator("header [role=switch]")).toBeVisible()
+    } finally {
+      parser.resolve(undefined)
+      font.resolve(undefined)
+    }
+    await page.evaluate(async () => {
+      await document.fonts.ready
+      // Two frames: the shifts of one are only told after it.
+      for (let frame = 0; frame < 2; frame++) await new Promise(requestAnimationFrame)
+    })
+    expect(await page.evaluate(() => Reflect.get(window, "layoutShifts"))).toEqual([])
+  })
+}
+
 test("keeps the chosen theme after a reload", async ({ page }) => {
   await page.emulateMedia({ colorScheme: "light" })
   await page.goto("/")

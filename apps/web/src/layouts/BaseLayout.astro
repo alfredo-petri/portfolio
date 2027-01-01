@@ -26,8 +26,12 @@ const { locale, routeId } = Astro.props
   <body class="bg-background text-foreground flex min-h-full flex-col">
     <SkipLink locale={locale} />
     <SiteHeader locale={locale} routeId={routeId} pages={pages}>
-      <!-- Hidden by the global styles without JavaScript, when the switch could not answer. -->
-      <div slot="actions" data-theme-controls class="flex shrink-0">
+      <!--
+        Hidden by the global styles without JavaScript, when the switch could not answer. It has the
+        size of the switch: Astro writes the scripts of the island before it, and the browser may
+        paint the header there, which would then move the language to make room (CLS 0).
+      -->
+      <div slot="actions" data-theme-controls class="flex h-11 w-13 shrink-0">
         <ThemeToggle client:load label={t(locale, "theme.label")} />
       </div>
     </SiteHeader>
