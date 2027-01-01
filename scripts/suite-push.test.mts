@@ -694,6 +694,23 @@ describe("what Vitest loads in the pre-push", () => {
     assert.equal(whole.test.update, "all")
   })
 
+  it("keeps root, dir and the exact reviewed paths", () => {
+    const config = approve([VERCEL, ERASURE])
+    assert.equal(config.root, ROOT)
+    assert.equal(config.test.dir, ROOT)
+    assert.deepEqual(config.test.include, [VERCEL, ERASURE])
+    assert.deepEqual(config.test.exclude, [])
+    assert.deepEqual(config.test.includeSource, [])
+    assert.equal(config.test.environment, "node")
+    assert.equal(config.test.snapshotEnvironment, undefined)
+  })
+
+  it("refuses a selected file outside the reviewed tests or repeated", () => {
+    for (const files of [[PAGES], [ERASURE, PAGES], [VERCEL, VERCEL], [ERASURE, ERASURE]]) {
+      assert.throws(() => approve(files), /not reviewed|duplicate/i, JSON.stringify(files))
+    }
+  })
+
   it("changes nothing in any other command", () => {
     assert.equal(forPush(whole, undefined), whole)
     assert.equal(whole.test.update, "all")

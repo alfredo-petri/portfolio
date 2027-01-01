@@ -6,15 +6,12 @@
 import { relative } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { leaveLinksUnread } from "./scripts/suite-files.mts"
 import { classify, readSources, ROOT } from "./scripts/suite-projects.mts"
-import { forPush, PUSH_FILES } from "./scripts/suite-push.mts"
 
 const evidenceSetup = fileURLToPath(
   new URL("./scripts/suite-vitest-evidence-setup.mts", import.meta.url)
 )
 
-if (process.env[PUSH_FILES] !== undefined) leaveLinksUnread()
 const files = classify(readSources())
 const filesOf = (project: string): string[] => files.get(project) ?? []
 
@@ -29,7 +26,7 @@ const nonDomWebFiles = [...files]
   .map((file) => relative("apps/web", file))
 const domFiles = filesOf("dom").map((file) => relative("apps/web", file))
 
-export default forPush({
+export default {
   test: {
     projects: [
       {
@@ -111,4 +108,4 @@ export default forPush({
       reporter: ["text-summary", "json-summary", "html"],
     },
   },
-})
+}

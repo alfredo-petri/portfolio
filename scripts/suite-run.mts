@@ -102,6 +102,7 @@ const OWN_JOBS: ReadonlySet<string> = new Set(["images", "test-image"])
 // Every job of the workflow, besides the one that decides. The list does not come from `needs`: one
 // that was taken out of it would disappear without a failure.
 export const REQUIRED_JOBS = ["plan", "static", "test", "db", "images", "test-image"] as const
+const PUSH_CONFIG = "scripts/suite-push-vitest.config.mts"
 
 const lightProjects = (): Project[] =>
   PROJECTS.filter(({ name, needs }) => !needs.docker && name !== "runbook")
@@ -309,6 +310,11 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
     let exitCode = 0
     const outputs: string[] = []
     if (project.runner === "vitest") {
+      const protectedUnit = unit.env[PUSH_FILES] !== undefined
+      if (protectedUnit && pathKind(ROOT, PUSH_CONFIG) !== "file") {
+        throw new Error(`${PUSH_CONFIG} is missing or is not a regular file without links`)
+      }
+      const config = protectedUnit ? resolve(ROOT, PUSH_CONFIG) : "vitest.config.mts"
       const reporters = [
         "default",
         "json",
@@ -317,7 +323,7 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
       ]
       exitCode = await execute(
         [
-          ...["apps/api/node_modules/vitest/vitest.mjs", "run", "--config", "vitest.config.mts"],
+          ...["apps/api/node_modules/vitest/vitest.mjs", "run", "--config", config],
           ...["--project", project.name, `--outputFile.json=${output}`],
           ...reporters.map((name) => `--reporter=${name}`),
           ...unit.files,

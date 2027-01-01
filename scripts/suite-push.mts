@@ -297,6 +297,14 @@ const exactPaths = (value: string): string[] => {
   if (!Array.isArray(files) || files.length === 0 || !files.every(plain)) {
     throw new Error(`${PUSH_FILES} needs a list of exact paths`)
   }
+  const seen = new Set<string>()
+  for (const file of files) {
+    if (!REVIEWED_TESTS.includes(file)) {
+      throw new Error(`${PUSH_FILES} includes ${file}, which is not reviewed for the pre-push`)
+    }
+    if (seen.has(file)) throw new Error(`${PUSH_FILES} includes duplicate file ${file}`)
+    seen.add(file)
+  }
   return files
 }
 

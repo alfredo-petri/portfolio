@@ -29,6 +29,7 @@ const VERCEL = "apps/web/src/deploy/vercel-config.test.ts"
 const DOM = "apps/web/src/theme/ThemeToggle.test.tsx"
 const PAGES = "apps/web/src/pages/_pages.test.ts"
 const CONFIG = "vitest.config.mts"
+const PUSH_CONFIG = "scripts/suite-push-vitest.config.mts"
 const NEIGHBOUR = `${FUNCTIONAL}.server.test.ts`
 const DURABILITY = "packages/operations/src/durability.ts"
 
@@ -306,18 +307,34 @@ describe("pre-push with the real Vitest", { skip: LOCAL }, () => {
       const configPath = join(root, CONFIG)
       const source = readFileSync(configPath, "utf8")
       const anchor = 'name: "functional",'
+      const setupLine = 'setupFiles: ["./scripts/suite-functional-setup.mts", evidenceSetup],'
       assert.equal(source.split(anchor).length, 2)
+      assert.equal(source.split(setupLine).length, 2)
+      const markerPath = (name: string): string => join(root, ".git", `loaded-${name}`)
       writeFileSync(
         join(root, "scripts/serializer.mjs"),
         `${code("serializer")}export default { test: () => false, serialize: () => "" }\n`
       )
       writeFileSync(
-        configPath,
-        source.replace(
-          anchor,
-          `${anchor}\n          snapshotSerializers: ["./scripts/serializer.mjs"],`
-        )
+        join(root, "scripts/ordinary-other-setup.mts"),
+        `${code("ordinary-setup")}export {}\n`
       )
+      writeFileSync(
+        join(root, "scripts/marker-factory.mjs"),
+        `import { writeFileSync } from "node:fs"\nexport const markFactory = () => { writeFileSync(${JSON.stringify(markerPath("factory"))}, "") }\n`
+      )
+      const changed = source
+        .replace(
+          setupLine,
+          'setupFiles: ["./scripts/suite-functional-setup.mts", evidenceSetup, "./scripts/ordinary-other-setup.mts"],'
+        )
+        .replace(anchor, `${anchor}\n          snapshotSerializers: ["./scripts/serializer.mjs"],`)
+      const prelude =
+        `import { writeFileSync as markConfig } from "node:fs"\n` +
+        `import { markFactory } from "./scripts/marker-factory.mjs"\n` +
+        `markConfig(${JSON.stringify(markerPath("config"))}, "")\n` +
+        `markFactory()\n`
+      writeFileSync(configPath, prelude + changed)
       const base = commit(root, "base")
       const vercelMarker = join(root, ".git", "loaded-vercel")
       const erasureMarker = join(root, ".git", "loaded-erasure")
@@ -332,7 +349,9 @@ describe("pre-push with the real Vitest", { skip: LOCAL }, () => {
       const quickRun = quick(root, bin)
       assert.equal(quickRun.status, 0, quickRun.output)
       assert.match(quickRun.output, /functional local: 2 files/)
-      assert.equal(loaded("serializer"), false, "quick loaded the serializer")
+      for (const name of ["config", "factory", "serializer", "ordinary-setup"]) {
+        assert.equal(loaded(name), false, `quick loaded ${name}`)
+      }
       assert.equal(loaded("vercel"), true, "quick did not run vercel-config")
       assert.equal(loaded("erasure"), true, "quick did not run erasure-destination")
       rmSync(vercelMarker, { force: true })
@@ -340,13 +359,17 @@ describe("pre-push with the real Vitest", { skip: LOCAL }, () => {
       const pushRun = push(root, bin, base, commit(root, "change"))
       assert.equal(pushRun.status, 0, pushRun.output)
       assert.match(pushRun.output, /functional local: 2 files/)
-      assert.equal(loaded("serializer"), false, "pre-push loaded the serializer")
+      for (const name of ["config", "factory", "serializer", "ordinary-setup"]) {
+        assert.equal(loaded(name), false, `pre-push loaded ${name}`)
+      }
       assert.equal(loaded("vercel"), true, "pre-push did not run vercel-config")
       assert.equal(loaded("erasure"), true, "pre-push did not run erasure-destination")
 
       const ordinary = runner(root, bin, ["run", VERCEL])
       assert.equal(ordinary.status, 0, ordinary.output)
-      assert.equal(loaded("serializer"), true, ordinary.output)
+      for (const name of ["config", "factory", "serializer", "ordinary-setup"]) {
+        assert.equal(loaded(name), true, `ordinary command did not load ${name}`)
+      }
     })
   })
 
@@ -376,26 +399,33 @@ describe("pre-push with the real Vitest", { skip: LOCAL }, () => {
     inCopy((root, bin) => {
       measure(root)
       const { code, loaded } = markers(root)
+      const caseMarker = join(root, ".git", "loaded-case")
       writeFileSync(join(root, "scripts/other-setup.mts"), code("setup"))
-      const source = readFileSync(join(root, CONFIG), "utf8")
-      const own = 'setupFiles: ["./scripts/suite-functional-setup.mts", evidenceSetup],'
+      const source = readFileSync(join(root, PUSH_CONFIG), "utf8")
+      const own = "setupFiles: setupFiles,"
       assert.equal(source.split(own).length, 2)
       for (const [name, changed] of [
-        ["one more setup", own.replace("evidenceSetup", '$&, "./scripts/other-setup.mts"')],
-        ["a global setup", `${own} globalSetup: ["./scripts/other-setup.mts"],`],
-        // The same files as the reviewed ones, in the same order.
-        ["a moved setup", own.replace(", evidenceSetup]", "], globalSetup: [evidenceSetup]")],
+        ["one more setup", 'setupFiles: [...setupFiles, "./scripts/other-setup.mts"],'],
+        ["a global setup", 'setupFiles: setupFiles, globalSetup: ["./scripts/other-setup.mts"],'],
+        // The same reviewed files in the same order, with the second moved to globalSetup.
+        ["a moved setup", "setupFiles: setupFiles.slice(0, 1), globalSetup: [setupFiles[1]],"],
+        // The same reviewed files, in the other order.
+        ["a swapped setup", "setupFiles: [setupFiles[1], setupFiles[0]],"],
       ] as const) {
         writeFileSync(
-          join(root, CONFIG),
+          join(root, PUSH_CONFIG),
           source.replace(own, () => changed)
         )
         const base = commit(root, name)
-        appendFileSync(join(root, FUNCTIONAL), "\n// changed\n")
+        appendFileSync(
+          join(root, FUNCTIONAL),
+          `\nit("marks protected test execution", () => { writeFileSync(${JSON.stringify(caseMarker)}, "") })\n`
+        )
         const { status, output } = push(root, bin, base, commit(root, "change"))
         assert.notEqual(status, 0, `${name}\n${output}`)
         assert.match(output, /scripts\/suite-push\.mts only reviewed setupFiles/, name)
         assert.equal(loaded("setup"), false, name)
+        assert.equal(loaded("case"), false, name)
       }
     })
   })
