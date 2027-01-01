@@ -2,21 +2,21 @@
 
 ## Identidade aprovada
 
+A marca, a paleta, a direção de arte e as peças externas estão na [identidade visual](identidade-visual.md). Este guia trata de componentes, estados e código.
+
 **Hybrid:** Product Engineering na Home e projetos, Technical Editorial em biografia e artigos. Uma identidade de marca com superfícies pública e administrativa independentes. Tipografia, hierarquia e conteúdo têm prioridade. Evitar múltiplos accents, cores locais hardcoded, sombras pesadas, glassmorphism, neumorphism e animação de rolagem intrusiva.
 
-| Elemento | Orientação inicial |
+| Elemento | Em código |
 | --- | --- |
-| Tipografia | Geist Sans para corpo e títulos; Geist Mono em código e metadados. Corpo base 16px. |
-| Cor | Zinc neutro, accent cyan-500 no claro e cyan-400 no escuro. Ajustar o token para texto conforme contraste, por exemplo cyan-700 no claro. |
-| Ritmo | Escala de 8px; cards com borda sutil e sem sombra pesada. Bento inicialmente restrito a projetos. |
-| Movimento | Transições de cor e opacidade breves, respeitar `prefers-reduced-motion`. |
+| Ritmo | Escala de 8px; cards com borda e sem sombra. Bento inicialmente restrito a projetos. |
+| Movimento | Transições breves de cor e opacidade; respeitar `prefers-reduced-motion`. |
 | Tema | Preferência do sistema por padrão, seleção pessoal claro/escuro. Diferenciar da configuração da marca. |
 
 A web usa [tokens CSS em OKLCH](../apps/web/src/styles/global.css), a Geist auto-hospedada ([faces e pré-carga](../apps/web/src/styles/fonts.ts), arquivos do Fontsource) e a [configuração shadcn](../apps/web/components.json). São a fonte dos valores implementados. Migrar para [Morpheus](integracoes/morpheus.md) sem duplicar esses valores em componentes. As faces usam `font-display: optional` com pré-carga da Latin: a fonte que não chega antes da primeira pintura não é trocada depois, o que mantém o CLS em 0.
 
-No padrão inicial, usar `border border-border bg-card rounded-lg p-4 md:p-6` nos cards e `bg-primary text-primary-foreground hover:bg-primary/90` nos botões. O foco visível usa `focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground`: o anel `--ring` (ciano) tem cerca de 2,4:1 sobre branco no tema claro, abaixo dos 3:1 exigidos para indicador de foco (WCAG 2.2, 1.4.11); `--foreground` tem mais de 15:1 nos dois temas. O contorno não participa das transições do botão. Reservar `prose` do `@tailwindcss/typography` para o corpo do artigo. O [layout base](../apps/web/src/layouts/BaseLayout.astro) aplica o tema por classe em `<html>`; os componentes consomem tokens sem condicionais por modo.
+No padrão inicial, usar `border border-border bg-card rounded-lg p-4 md:p-6` nos cards e `bg-foreground text-background` na ação principal: o ciano com texto branco tem cerca de 2,4:1. O foco visível usa `focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground`: o anel `--ring` (ciano) tem cerca de 2,4:1 sobre branco no tema claro, abaixo dos 3:1 exigidos para indicador de foco (WCAG 2.2, 1.4.11); `--foreground` tem mais de 15:1 nos dois temas. O contorno não participa das transições do botão. Reservar `prose` do `@tailwindcss/typography` para o corpo do artigo. O [layout base](../apps/web/src/layouts/BaseLayout.astro) aplica o tema por classe em `<html>`; os componentes consomem tokens sem condicionais por modo.
 
-**Texto de link:** o `primary` (cyan-500 no claro) tem cerca de 2,4:1 sobre o fundo branco e não serve como cor de texto. Links de texto usam `text-foreground` com sublinhado `decoration-primary`, como na [página 404](../apps/web/src/pages/404.astro), sem alterar os tokens aprovados. Um token específico para texto (por exemplo cyan-700) depende de decisão de marca.
+**Texto de link:** o `primary` (cyan-500 no claro) tem cerca de 2,4:1 sobre o fundo branco e não serve como cor de texto. Links de texto usam `text-foreground` com sublinhado `decoration-primary`, como na [página 404](../apps/web/src/pages/404.astro), sem alterar os tokens aprovados. A marca não tem segundo acento nem ciano escuro para texto.
 
 **Menu aberto por teclado:** Enter, Espaço ou seta para baixo no botão focam o primeiro item habilitado, inclusive quando a própria tecla faz a ilha hidratar. O Radix reconhece o teclado por um listener no `document`, instalado por efeito, que não vê essa primeira tecla; por isso a [ilha](../apps/web/src/theme/ThemeToggle.tsx) registra a tecla no botão e move o foco uma única vez por abertura, quando o menu o recebe. Abertura por mouse ou toque mantém o foco no menu. Antes de o JavaScript chegar, o botão não responde.
 

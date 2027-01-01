@@ -11,6 +11,7 @@ Abra os guias **Geral** e apenas os assuntos pertinentes. Caminhos relativos a `
 | Entender o produto e iniciar o protótipo | [README](../README.md) | Estado e comandos |
 | Alterar limites, serviços ou modelos | [Arquitetura](arquitetura.md) | Interfaces, processos, dados e eventos |
 | Entender escolhas e substituições | [Decisões](decisoes.md) | Motivação e impacto da transição |
+| Criar qualquer peça visual: site, arte, GitHub ou LinkedIn | [Identidade visual](identidade-visual.md) | Paleta, fontes, direção de arte, formatos e decisões |
 | Desenhar interfaces ou alterar componentes | [Design system](design-system.md) | Identidade, tokens, acessibilidade e registro |
 | Alterar idioma, URL, conteúdo ou SEO | [Internacionalização](internacionalizacao.md) | Inglês, português, revisão e descoberta |
 | Autorizar pessoas, agentes ou MCP | [Segurança](seguranca.md) | Atores, delegação, escopo e auditoria |
