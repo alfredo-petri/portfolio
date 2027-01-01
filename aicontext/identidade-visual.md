@@ -2,7 +2,7 @@
 
 Consulte antes de criar ou alterar qualquer peça visual do portfólio: páginas do site, ilustrações, imagem social, perfil e READMEs do GitHub, capa e publicações do LinkedIn. Este guia define **como a marca se parece**. Componentes, estados e regras de código ficam no [design system](design-system.md); requisitos aprovados, na [Spec 005](../specs/005-site-publico.md#identidade-visual-e-controles).
 
-**Ordem de precedência:** decisão mais recente do proprietário → Spec 005 → este guia → design system. Uma decisão nova atualiza este guia na mesma entrega.
+**Precedência:** valem a [constituição](../constitution.md), as instruções gerais e a ordem do [índice](INDEX.md). Entre os guias, este é a fonte da marca; o design system trata de componentes e código. Requisitos de página seguem a Spec 005. Uma decisão nova do proprietário atualiza a spec e este guia na mesma entrega.
 
 ## Essência
 
@@ -71,12 +71,13 @@ Paradas em 0%, 60% e 100%.
 | Destaque de página (pergunta de Contato) | 34 a 80 px | 600 | −0,045em |
 | Título de página | 34 a 64 px | 600 | −0,045em |
 | Seção | 24 a 32 px | 600 | −0,025em |
-| Card | 19 a 20 px | 600 | −0,015em |
+| Card | 19 a 20 px | 600 | −0,015 a −0,025em |
 | Texto de abertura | 17 a 20 px | 400 | 0 |
 | Corpo | 16 px, entrelinha 1,6 | 400 | 0 |
+| Leitura longa (Sobre, artigos) | 17 px, entrelinha 1,75 | 400 | 0 |
 | Etiqueta em Mono | 12 px | 400 | 0 |
 
-Títulos curtos, alinhados à esquerda, em caixa normal. Sem caixa alta em frases, itálico decorativo, texto com contorno ou gradiente. Linhas de leitura com até cerca de 68 caracteres.
+Títulos curtos, alinhados à esquerda, em caixa normal. Sem caixa alta em frases, itálico decorativo, texto com contorno ou gradiente. Linhas de leitura com até cerca de 72 caracteres.
 
 ## Forma e espaço
 
@@ -88,7 +89,7 @@ Títulos curtos, alinhados à esquerda, em caixa normal. Sem caixa alta em frase
 
 ## Direção de arte das cenas
 
-**Linguagem:** ilustração vetorial em facetas, como papel dobrado. Planos de cor chapada, arestas nítidas, cumes triangulares assimétricos com uma face iluminada e outra em sombra. Profundidade por camadas: cordilheira distante clara, maciço principal contrastado, encosta escura em primeiro plano.
+**Linguagem:** ilustração vetorial em facetas, como papel dobrado. Planos de cor chapada ou em gradiente muito suave, arestas nítidas, cumes triangulares assimétricos com uma face iluminada e outra em sombra. Profundidade por camadas: cordilheira distante clara, maciço principal contrastado, encosta escura em primeiro plano.
 
 **Luz:** vem do ângulo, não do astro. Sugerir sol ou lua só pelo reflexo na neve e na água. A luz quente ocupa uma parte pequena da cena.
 
@@ -119,6 +120,8 @@ Títulos curtos, alinhados à esquerda, em caixa normal. Sem caixa alta em frase
 Usar só como ponto de partida. A peça final é vetor revisado, com as cores deste guia.
 
 ## Interface do site
+
+Publicada nas páginas provisórias; as páginas em Astro a adotam por etapas. O estado de cada uma fica no [design system](design-system.md#o-que-já-existe).
 
 - **Cabeçalho:** menu à esquerda; chip `EN | PT-BR` e `switch` de tema à direita, ambos com 28 px de altura visual e 44 px de área de toque. Sem nome do site como link e sem botão Auto.
 - **Tema:** segue o aparelho até a pessoa escolher. Claro e escuro têm o mesmo nível de acabamento.
@@ -184,7 +187,7 @@ Frases curtas, concretas e na primeira pessoa quando couber. Mostrar o problema,
 
 - **Fonte no site publicado:** as páginas provisórias citam a Geist, mas não a carregam; sem ela instalada, a pessoa vê a fonte do sistema. As páginas em Astro já a hospedam.
 - **Tons neutros:** texto de apoio, card e borda têm valores um pouco diferentes entre as páginas provisórias e as em Astro. Os da tabela são os publicados e devem prevalecer na unificação.
-- **Botão primário:** o padrão do design system ainda é ciano com texto branco (2,4:1). O site publicado usa a cor do texto, que é a regra deste guia.
+- **Botão primário em código:** o componente `Button` das páginas em Astro ainda usa ciano com texto branco (2,4:1). Trocar pela cor do texto, como no site publicado, antes do primeiro uso.
 - **Capas de GitHub e LinkedIn:** os enquadramentos foram aprovados antes da retirada dos pontos. Refazer sem eles, com prévia, antes de aplicar.
 - **Perfil do GitHub:** ainda usa a arte antiga, com trilha e bandeira.
 - **Monograma AP:** existe na imagem social (branco ou azul-marinho, ciano `#44cfe6` e um ponto laranja `#f19452`), mas não no site. Falta decidir se integra a marca; até lá, usar só na imagem social.
