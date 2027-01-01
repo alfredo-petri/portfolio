@@ -12,6 +12,19 @@
 - **Worker reprova na RF2:** o depurador da página não vê o que roda nele, e um worker de arquivo igual nas duas imagens escondia código diferente. Medir cada tipo de worker seria outro coletor, e o site não usa nenhum.
 - **Filtro de Projetos por `?tech=` (decisão do proprietário, para a P4c):** a página é estática e o filtro roda no navegador, então o canonical é o da lista, sem `tech`, e não há `noindex`. O `noindex` de filtros vale só para o blog, que é dinâmico; [RX6](../specs/005-site-publico.md) diz os dois casos.
 
+## 2026-12-31 — Testes que o pre-push pode rodar
+
+- **Decisão do proprietário:** o hook continua normal, com tipos e testes rápidos afetados. Os testes que exigem servidor, sockets ou sinais ficam reservados à CI, por seleção explícita. O envio pode sair de uma VPS produtiva, e o pre-push escolhia só pela duração: entre os aprovados havia servidores, sockets, sinais e processos.
+- **Lista de permitidos, e não de proibidos:** numa lista de proibidos, todo teste novo rodaria até alguém lembrar de excluí-lo.
+- **Dependências conferidas a cada push:** a classificação dos projetos não lê o código testado, e `local-retention.test.ts` é `functional` mas abre um socket pelo `lock.ts`. Fixar o hash das dependências foi rejeitado: qualquer mudança nelas esvaziaria a seleção justamente no push que as altera.
+- **Só o projeto `functional`:** processos trazem servidores e sinais, o `happy-dom` busca na rede a página de um link clicado, e as páginas carregam o Astro e os plugins do Tailwind. Conferir cada um desses caminhos pediria uma análise cada vez maior; tirá-los do push é mais simples e mais seguro. Pela mesma razão saíram JSX, CSS, o atalho `@/` e os pacotes do workspace.
+- **Configuração sem os outros projetos:** `--project functional` não bastava, porque o Vitest carrega a configuração herdada pelo `dom` antes de descartá-lo.
+- **Configuração protegida independente:** mesmo a config comum pode carregar plugins e opções no topo antes do modo protegido. O pre-push e `--quick` usam uma config própria revisada, escolhida só pelo caminho exato interno `unit.env[PUSH_FILES]`, sem importar a comum nem a web; o caminho comum continua como antes para os demais comandos, CI e cobertura.
+- **Caminhos exatos pela configuração do Vitest:** o filtro dele aceita parte do caminho, mesmo com caminho absoluto. Recusar o teste que tivesse um vizinho de nome parecido foi rejeitado: não veria um arquivo ignorado pelo Git nem um criado depois da escolha.
+- **Links nunca seguidos na escolha:** um link pode levar a um arquivo fora do repositório. Recusar o push inteiro por qualquer link foi rejeitado: só perde a vez o teste que o alcança.
+- **Forma desconhecida recusa:** uma lista de usos proibidos deixou passar `import.meta.glob`. Agora a conferência retira do texto as formas que entende e recusa o que sobrar.
+- **Consequência:** o push roda hoje só dois testes, os de `vercel-config` e `erasure-destination`, quando a mudança os afeta. Os das páginas e do menu de tema ficam para a CI. Uma falha nos demais só aparece na CI, que segue completa. A [regra e os limites](testes.md#testes-que-o-pre-push-pode-rodar) ficam no guia.
+
 ## 2026-12-28 — Prova editorial fora da VPS (Spec 005)
 
 - **[Cópia pelo operador](../specs/005-site-publico.md#cópia-pelo-operador):** perder a VPS não pode apagar uma retirada ou correção posterior ao backup. O comando salva e relê no equipamento do operador o pacote cumulativo antes do efeito e na consolidação. A versão vigente vem de registro independente protegido contra regressão. Dois arquivos antigos concordantes não comprovam atualidade.

@@ -2152,22 +2152,32 @@ describe("CLI pre-push checkout protection", () => {
         PATH: `${bin}:${process.env.PATH ?? ""}`,
       }
       Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
-      const runsBoth = (args: string[], input = ""): void => {
+      const run = (args: string[], input = ""): string => {
         const result = spawnSync(process.execPath, ["scripts/suite-run.mts", ...args], {
           cwd: root,
           env,
           encoding: "utf8",
           input,
         })
-        const combined = `${result.stdout}\n${result.stderr}`
-        assert.equal(result.status, 0, combined)
-        assert.match(result.stdout, /tooling local: 2 files/)
-        for (const side of sides) assert.match(result.stdout, new RegExp(`names the ${side}`))
+        assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
+        return result.stdout
+      }
+      const runsBoth = (args: string[]): void => {
+        const stdout = run(args)
+        assert.match(stdout, /tooling local: 2 files/)
+        for (const side of sides) assert.match(stdout, new RegExp(`names the ${side}`))
       }
       runsBoth(["changed", "--base", "main"])
       const renamed = commit(root, "rename")
       runsBoth(["changed", "--base", "main"])
-      runsBoth(["push"], `refs/heads/rename ${renamed} refs/heads/rename ${base}\n`)
+
+      // The pre-push finds both and leaves them to the CI, without a command to run them here.
+      const pushed = run(["push"], `refs/heads/rename ${renamed} refs/heads/rename ${base}\n`)
+      for (const side of sides) {
+        assert.ok(pushed.includes(`${testOf(side)} (not reviewed for the pre-push`), pushed)
+      }
+      assert.match(pushed, /No test to run here/)
+      assert.doesNotMatch(pushed, /pnpm test/)
     } finally {
       rmSync(bin, { recursive: true, force: true })
       rmSync(root, { recursive: true, force: true })
