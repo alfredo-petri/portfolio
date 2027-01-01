@@ -1,8 +1,8 @@
 // The files of the repository and what each one names: imports, scripts that it starts and files that
 // it reads.
 import { spawnSync } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
-import { dirname, join, normalize, resolve } from "node:path"
+import { existsSync, lstatSync, readFileSync, type Stats } from "node:fs"
+import { dirname, isAbsolute, join, normalize, resolve } from "node:path"
 
 export const git = (root: string, args: readonly string[]): string => {
   const { status, stdout, stderr } = spawnSync("git", args, {
@@ -23,6 +23,38 @@ const IMPORT =
 export const modulesIn = (source: string): string[] =>
   [...source.matchAll(IMPORT)].map(([, first, second]) => first ?? second ?? "")
 
+export type Found = Pick<Stats, "isDirectory" | "isFile" | "isSymbolicLink">
+export type PathKind = "file" | "missing" | "refused"
+
+// What `file` is inside `root`, without following a link: each folder is looked at before what is in
+// it. A link is refused, even one that stays inside, and so is a path that leaves `root`.
+export const pathKind = (
+  root: string,
+  file: string,
+  stat = (path: string): Found | undefined => lstatSync(path, { throwIfNoEntry: false })
+): PathKind => {
+  const parts = normalize(file).split("/")
+  if (isAbsolute(file) || parts[0] === "..") return "refused"
+  let path = root
+  for (const [index, part] of parts.entries()) {
+    path = join(path, part)
+    const found = stat(path)
+    if (found === undefined) return "missing"
+    if (found.isSymbolicLink()) return "refused"
+    if (index === parts.length - 1) return found.isFile() ? "file" : "missing"
+    if (!found.isDirectory()) return "missing"
+  }
+  return "missing"
+}
+
+// The pre-push turns this off, for the whole process, before it reads any source: a link may lead out
+// of the repository. Its file is still listed, and counts as empty. The other commands and the CI
+// read through links, as always.
+let readsLinks = true
+export const leaveLinksUnread = (): void => {
+  readsLinks = false
+}
+
 type Manifest = { name?: string; exports?: Record<string, string | Record<string, string>> }
 
 export class Repository {
@@ -31,30 +63,43 @@ export class Repository {
   readonly files: ReadonlySet<string>
   // Paths that may no longer exist in the worktree, such as a dependency removed by this change.
   private readonly known: ReadonlySet<string>
-  private readonly entries = new Map<string, string>()
+  private entries: ReadonlyMap<string, string> | undefined
   private readonly sources = new Map<string, string>()
 
   constructor(root: string, extraFiles: Iterable<string> = []) {
     this.root = root
     const listed = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
-    this.files = new Set(
-      listed.split("\0").filter((file) => file !== "" && existsSync(resolve(root, file)))
-    )
+    const exists = (file: string): boolean =>
+      readsLinks ? existsSync(resolve(root, file)) : pathKind(root, file) !== "missing"
+    this.files = new Set(listed.split("\0").filter((file) => file !== "" && exists(file)))
     this.known = new Set([...this.files, ...extraFiles])
+  }
+
+  // The file behind each name that a package of the workspace exports. Read only when a name is looked
+  // for, so that importing the projects reads no file.
+  private entryPoints(): ReadonlyMap<string, string> {
+    if (this.entries !== undefined) return this.entries
+    const entries = new Map<string, string>()
     for (const file of this.files) {
-      if (!/^(?:apps|packages)\/[^/]+\/package\.json$/.test(file)) continue
+      if (!/^(?:apps|packages)\/[^/]+\/package\.json$/.test(file) || !this.readable(file)) continue
       const { name, exports = {} } = JSON.parse(this.source(file)) as Manifest
       for (const [path, target] of Object.entries(exports)) {
         const source = typeof target === "string" ? target : target.development
-        if (name && source) this.entries.set(join(name, path), join(dirname(file), source))
+        if (name && source) entries.set(join(name, path), join(dirname(file), source))
       }
     }
+    this.entries = entries
+    return entries
+  }
+
+  private readable(file: string): boolean {
+    return readsLinks || pathKind(this.root, file) === "file"
   }
 
   source(file: string): string {
     const known = this.sources.get(file)
     if (known !== undefined) return known
-    const source = readFileSync(resolve(this.root, file), "utf8")
+    const source = this.readable(file) ? readFileSync(resolve(this.root, file), "utf8") : ""
     this.sources.set(file, source)
     return source
   }
@@ -64,7 +109,7 @@ export class Repository {
   }
 
   private locate(file: string, name: string): string | undefined {
-    const entry = this.entries.get(name)
+    const entry = this.entryPoints().get(name)
     if (entry) return entry
     const bases = name.startsWith("@/")
       ? [`apps/web/src/${name.slice(2)}`]

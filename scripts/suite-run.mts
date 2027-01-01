@@ -34,6 +34,7 @@ import {
 } from "./suite-baseline.mts"
 import { type Needs, readProducer, verifyMeasurements } from "./measurement.mts"
 import { affectedTests, changedFiles, verifyPushCheckout } from "./suite-changes.mts"
+import { leaveLinksUnread, pathKind } from "./suite-files.mts"
 import {
   classify,
   divide,
@@ -54,6 +55,14 @@ import {
   slug,
   type Unit,
 } from "./suite-projects.mts"
+import {
+  inProductCi,
+  PUSH_FILES,
+  pushFailureText,
+  pushSelection,
+  pushTree,
+  reportUnits,
+} from "./suite-push.mts"
 import {
   compileInventory,
   exactInventoryProblems,
@@ -93,8 +102,6 @@ const OWN_JOBS: ReadonlySet<string> = new Set(["images", "test-image"])
 // Every job of the workflow, besides the one that decides. The list does not come from `needs`: one
 // that was taken out of it would disappear without a failure.
 export const REQUIRED_JOBS = ["plan", "static", "test", "db", "images", "test-image"] as const
-// Before a push: only what is fast, by the durations measured in the CI.
-const QUICK_LIMIT_SECONDS = 10
 
 const lightProjects = (): Project[] =>
   PROJECTS.filter(({ name, needs }) => !needs.docker && name !== "runbook")
@@ -252,6 +259,7 @@ export const childEnv = (
   PORTFOLIO_RUNBOOK_MUTANTS: unit.env.PORTFOLIO_RUNBOOK_MUTANTS,
   PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: unit.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX,
   PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: unit.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL,
+  [PUSH_FILES]: unit.env[PUSH_FILES],
   ...(project.needs.docker
     ? {}
     : {
@@ -426,7 +434,7 @@ export const assertRunbookSweepAllowed = (
   units: readonly Unit[],
   env: NodeJS.ProcessEnv = process.env
 ): void => {
-  if (env.GITHUB_ACTIONS === "true" && env.GITHUB_WORKFLOW === "Product CI") return
+  if (inProductCi(env)) return
   if (units.some(({ project }) => project === "runbook")) {
     throw new Error(
       "the runbook mutation sweep runs only in GitHub Actions Product CI; locally use pnpm test runbook or pnpm test <file> for one directed sample process"
@@ -434,18 +442,26 @@ export const assertRunbookSweepAllowed = (
   }
 }
 
+const runReport = async (name: string, units: readonly Unit[]): Promise<boolean> => {
+  assertRunbookSweepAllowed(units)
+  const own = reportUnits(units)
+  const ran = new Set(own.flatMap(({ files }) => files))
+  for (const file of units.flatMap(({ files }) => files)) {
+    if (!ran.has(file)) console.log(`${file} is not in this report: only the Product CI runs it`)
+  }
+  return report(name, own, await runUnits(own))
+}
+
 const runProjects = async (jobs: readonly Job[], names: readonly string[]): Promise<boolean> => {
   const units = jobs.flatMap((job) => job.units).filter(({ project }) => names.includes(project))
   if (units.length === 0) throw new Error(`unknown projects: ${names.join(", ")}`)
-  assertRunbookSweepAllowed(units)
-  return report(names.join(" "), units, await runUnits(units))
+  return runReport(names.join(" "), units)
 }
 
 const runJob = async (jobs: readonly Job[], name: string): Promise<boolean> => {
   const job = jobs.find((item) => item.name === name)
   if (!job) throw new Error(`unknown job ${name}: ${jobs.map((item) => item.name).join(", ")}`)
-  assertRunbookSweepAllowed(job.units)
-  return report(name, job.units, await runUnits(job.units))
+  return runReport(name, job.units)
 }
 
 const report = (name: string, planned: readonly Unit[], units: UnitReport[]): boolean => {
@@ -464,22 +480,30 @@ const report = (name: string, planned: readonly Unit[], units: UnitReport[]): bo
   return problems.length === 0
 }
 
-const runLocal = async (units: readonly Unit[]): Promise<boolean> => {
+const runLocal = async (units: readonly Unit[], quick = false): Promise<boolean> => {
   const reports = await runUnits(units)
   const failed = reports.flatMap((unit) =>
     unit.files
       .filter((file) => file.failures.length > 0)
-      .map((file) => `${file.file}: ${localCommand(unit, file.file)}`)
+      .map(({ file }) => ({ file, command: localCommand(unit, file) }))
   )
   const empty = units.flatMap((unit, index) => {
     const own = reports[index]
     if (!own) return []
-    return filesWithoutCases(unit, own).map(
-      (file) => `${file} ran no test: ${localCommand(own, file)}`
-    )
+    return filesWithoutCases(unit, own).map((file) => ({ file, command: localCommand(own, file) }))
   })
-  const repeat = [...failed, ...empty]
-  if (repeat.length > 0) console.error(`\nRepeat only what failed:\n${repeat.join("\n")}`)
+  if (failed.length + empty.length > 0) {
+    const names = (items: typeof failed): string[] => items.map(({ file }) => file)
+    const repeat = [
+      ...failed.map(({ file, command }) => `${file}: ${command}`),
+      ...empty.map(({ file, command }) => `${file} ran no test: ${command}`),
+    ]
+    console.error(
+      quick
+        ? pushFailureText(names(failed), names(empty))
+        : `\nRepeat only what failed:\n${repeat.join("\n")}`
+    )
+  }
   return empty.length === 0 && reports.every(({ exitCode }) => exitCode === 0)
 }
 
@@ -607,54 +631,13 @@ export const selectUnits = (
 
 const readStdin = (): string => readFileSync(0, "utf8")
 
-export type QuickSelection = {
-  chosen: string[]
-  left: { file: string; reason: string }[]
-}
-
-// Conservative quick/pre-push choice: only a positive measured duration is a budgetable test. A
-// missing measurement or a rounded zero is left to the CI with an explicit reason and command.
-export const quickSelection = (
-  candidates: readonly string[],
-  durations: Durations,
-  limit = QUICK_LIMIT_SECONDS
-): QuickSelection => {
-  const measured = (file: string): number | undefined => {
-    const value = durations[file]
-    return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined
-  }
-  const ordered = [...candidates].sort((a, b) => {
-    const left = measured(a) ?? Number.POSITIVE_INFINITY
-    const right = measured(b) ?? Number.POSITIVE_INFINITY
-    return left === right ? a.localeCompare(b) : left - right
-  })
-  let budget = limit
-  const chosen: string[] = []
-  const left: { file: string; reason: string }[] = []
-  for (const file of ordered) {
-    const seconds = measured(file)
-    if (seconds === undefined) {
-      const value = durations[file]
-      left.push({
-        file,
-        reason:
-          value === undefined
-            ? "no measured duration"
-            : "rounded zero duration is not a measurement",
-      })
-      continue
-    }
-    if (budget - seconds < 0) {
-      left.push({ file, reason: "over the quick budget" })
-      continue
-    }
-    budget -= seconds
-    chosen.push(file)
-  }
-  return { chosen, left }
-}
-
 const runChangedFiles = async (changed: readonly string[], quick: boolean): Promise<boolean> => {
+  if (quick) {
+    leaveLinksUnread()
+    for (const file of [DURATIONS_FILE, EXCEPTIONS_FILE]) {
+      if (pathKind(ROOT, file) !== "file") throw new Error(`${file} is a link or is missing`)
+    }
+  }
   const files = classify(readSources())
   const durations = readDurations()
   const affected = affectedTests(changed, [...files.values()].flat())
@@ -662,8 +645,9 @@ const runChangedFiles = async (changed: readonly string[], quick: boolean): Prom
   const ofProject = (name: string) =>
     (files.get(name) ?? []).filter((file) => affected.includes(file))
   const ordered = candidates.flatMap(({ name }) => ofProject(name))
+  const projectOf = (file: string) => [...files].find(([, own]) => own.includes(file))?.[0]
   const quickChoice = quick
-    ? quickSelection(ordered, durations)
+    ? pushSelection(ordered, durations, pushTree(ROOT, projectOf))
     : { chosen: ordered, left: [] as { file: string; reason: string }[] }
   const chosen = new Set(quickChoice.chosen)
   const quickReasons = new Map(quickChoice.left.map(({ file, reason }) => [file, reason]))
@@ -682,7 +666,9 @@ const runChangedFiles = async (changed: readonly string[], quick: boolean): Prom
                 ? "rounded zero duration is not a measurement"
                 : "over the quick budget"))
         : "not selected"
-      console.log(`  ${file} (${reason}) — run directly: pnpm test ${file}`)
+      // What a push leaves out may need a server, a socket, a process or a signal: the CI runs it.
+      const direct = quick ? "" : ` — run directly: pnpm test ${file}`
+      console.log(`  ${file} (${reason})${direct}`)
     }
   }
   if (chosen.size === 0) {
@@ -692,8 +678,10 @@ const runChangedFiles = async (changed: readonly string[], quick: boolean): Prom
   return runLocal(
     candidates.flatMap(({ name }) => {
       const own = ofProject(name).filter((file) => chosen.has(file))
-      return own.length > 0 ? [{ project: name, part: "local", files: own, env: {} }] : []
-    })
+      const env: Unit["env"] = quick ? { [PUSH_FILES]: JSON.stringify(own) } : {}
+      return own.length > 0 ? [{ project: name, part: "local", files: own, env }] : []
+    }),
+    quick
   )
 }
 
