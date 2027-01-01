@@ -1,10 +1,14 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useLayoutEffect, useState } from "react"
 
 import {
   applyTheme,
   DARK_QUERY,
+  followsSystem,
   parsePreference,
+  type ResolvedTheme,
   resolveTheme,
+  shownTheme,
+  THEME_HYDRATED_EVENT,
   THEME_STORAGE_KEY,
   type ThemePreference,
 } from "./theme"
@@ -38,34 +42,76 @@ const withoutTransitions = (change: () => void): void => {
   window.requestAnimationFrame(() => style.remove())
 }
 
-const systemPrefersDark = (): boolean => window.matchMedia(DARK_QUERY).matches
+interface ThemeState {
+  readonly preference: ThemePreference
+  readonly theme: ResolvedTheme
+}
+
+/** What the server renders, as it knows neither the saved value nor the system. */
+const SERVER_STATE: ThemeState = { preference: "system", theme: "light" }
+
+/**
+ * What the head script left on the page, ARIA states included, so that the first render of the
+ * browser matches the markup that it hydrates.
+ */
+const initialState = (): ThemeState => {
+  if (typeof document === "undefined") return SERVER_STATE
+  const root = document.documentElement
+  return {
+    preference: parsePreference(root.dataset.themePreference ?? null),
+    theme: shownTheme(root),
+  }
+}
+
+const stateOf = (preference: ThemePreference): ThemeState => ({
+  preference,
+  theme: resolveTheme(preference, window.matchMedia(DARK_QUERY).matches),
+})
+
+const show = ({ preference, theme }: ThemeState): void => {
+  const root = document.documentElement
+  const apply = () => applyTheme(root, theme, preference)
+  if (shownTheme(root) === theme) apply()
+  else withoutTransitions(apply)
+}
 
 export const useTheme = () => {
-  // Starts as "system" to match the server render; the saved value is read after hydration.
-  const [preference, setPreferenceState] = useState<ThemePreference>("system")
+  const [state, setState] = useState(initialState)
 
-  useEffect(() => {
-    setPreferenceState(readPreference())
+  const update = useCallback((preference: ThemePreference) => {
+    const next = stateOf(preference)
+    setState(next)
+    show(next)
   }, [])
 
-  useEffect(() => {
-    if (preference !== "system") return
+  // A layout effect, as the key press that makes React hydrate runs its handler right after the
+  // commit: a later effect would read the saved value over the choice that was just made.
+  // The listener comes first and stays in every preference, so that no system change is lost
+  // between choosing Auto and the next render. The head script leaves last, with the page right.
+  useLayoutEffect(() => {
     const media = window.matchMedia(DARK_QUERY)
-    const follow = () =>
-      withoutTransitions(() =>
-        applyTheme(document.documentElement, resolveTheme("system", media.matches))
-      )
+    const follow = () => {
+      if (followsSystem(document.documentElement)) update("system")
+    }
     media.addEventListener("change", follow)
+    update(readPreference())
+    document.dispatchEvent(new Event(THEME_HYDRATED_EVENT))
     return () => media.removeEventListener("change", follow)
-  }, [preference])
+  }, [update])
 
-  const setPreference = useCallback((next: ThemePreference) => {
-    setPreferenceState(next)
-    writePreference(next)
-    withoutTransitions(() =>
-      applyTheme(document.documentElement, resolveTheme(next, systemPrefersDark()))
-    )
-  }, [])
+  const setPreference = useCallback(
+    (next: ThemePreference) => {
+      writePreference(next)
+      update(next)
+    },
+    [update]
+  )
 
-  return { preference, setPreference }
+  /** Fixes the opposite of the theme on the page, which is what the person sees. */
+  const invertTheme = useCallback(
+    () => setPreference(shownTheme(document.documentElement) === "dark" ? "light" : "dark"),
+    [setPreference]
+  )
+
+  return { ...state, setPreference, invertTheme }
 }

@@ -1,62 +1,22 @@
 import type { Page } from "@playwright/test"
 import { expect, test } from "./playwright-test"
 
-import { focusIndicatorContrasts, type IndicatorContrast } from "./contrast"
 import { holdRequest } from "./held-request"
-import { preferTheme, readyThemeToggle, type Theme, waitForThemeToggle } from "./fixtures"
+import {
+  autoButton,
+  expectVisibleIndicator,
+  preferTheme,
+  readyThemeToggle,
+  recordThemeWrites,
+  takeThemeWrites,
+  type Theme,
+  themeSwitch,
+  waitForThemeToggle,
+} from "./fixtures"
 
 const THEMES: Theme[] = ["light", "dark"]
 
-const expectVisibleIndicator = async (page: Page, name: string, container?: string) => {
-  const focused = page.locator(":focus")
-  await expect(focused, `${name} is focused`).toHaveCount(1)
-  const indicators = await focusIndicatorContrasts(focused)
-  const passing = indicators.filter(
-    (indicator) =>
-      indicator.width >= 2 && indicator.againstElement >= 3 && indicator.againstAncestor >= 3
-  )
-  expect(passing, `${name}: ${JSON.stringify(indicators)}`).not.toEqual([])
-
-  if (container) {
-    const bounds = await focused.evaluate((element, selector) => {
-      const indicator = getComputedStyle(element)
-      const width = parseFloat(indicator.outlineWidth) || 0
-      const offset = parseFloat(indicator.outlineOffset) || 0
-      const rect = element.getBoundingClientRect()
-      const parent = element.closest(selector)?.getBoundingClientRect()
-      return parent
-        ? {
-            left: rect.left - width - Math.max(0, offset),
-            right: rect.right + width + Math.max(0, offset),
-            top: rect.top - width - Math.max(0, offset),
-            bottom: rect.bottom + width + Math.max(0, offset),
-            parent: {
-              left: parent.left,
-              right: parent.right,
-              top: parent.top,
-              bottom: parent.bottom,
-            },
-          }
-        : null
-    }, container)
-    if (bounds) {
-      expect(bounds.left, `${name} indicator clipped on the left`).toBeGreaterThanOrEqual(
-        bounds.parent.left - 0.5
-      )
-      expect(bounds.right, `${name} indicator clipped on the right`).toBeLessThanOrEqual(
-        bounds.parent.right + 0.5
-      )
-      expect(bounds.top, `${name} indicator clipped on top`).toBeGreaterThanOrEqual(
-        bounds.parent.top - 0.5
-      )
-      expect(bounds.bottom, `${name} indicator clipped at the bottom`).toBeLessThanOrEqual(
-        bounds.parent.bottom + 0.5
-      )
-    }
-  }
-}
-
-/** Holds the script of the theme menu, whose real address only the server HTML has. */
+/** Holds the script of the theme controls, whose real address only the server HTML has. */
 const holdThemeToggle = async (page: Page, matches?: (url: URL) => boolean) => {
   const html = await (await page.request.get("/")).text()
   const island = /<astro-island[^>]*component-export="ThemeToggle"[^>]*>/.exec(html)?.[0]
@@ -68,26 +28,193 @@ const holdThemeToggle = async (page: Page, matches?: (url: URL) => boolean) => {
 const serverThemeToggle = (page: Page) =>
   page.locator('astro-island[component-export="ThemeToggle"][ssr]')
 
-test("opens the theme menu with one key press when the island arrives late", async ({ page }) => {
-  const island = await holdThemeToggle(page)
-  const button = page.getByRole("button", { name: "Theme" })
-  try {
-    await page.goto("/", { waitUntil: "commit" })
-    expect(await island.arrival()).toBe("held")
-    await expect(serverThemeToggle(page)).toBeAttached()
-    for (let stop = 0; stop < 4; stop++) await page.keyboard.press("Tab")
-    await expect(button).toBeFocused()
-    await expect(readyThemeToggle(page)).toHaveCount(0)
-  } finally {
-    island.release()
-  }
+const SWITCH = { control: "switch", stops: 4, locate: themeSwitch } as const
+const AUTO = { control: "Auto", stops: 5, locate: autoButton } as const
+const AUTO_LIGHT = { state: "Auto on a light system", system: "light", saved: undefined } as const
+const AUTO_DARK = { state: "Auto on a dark system", system: "dark", saved: undefined } as const
+const FIXED_DARK = { state: "a fixed dark theme", system: "light", saved: "dark" } as const
 
-  // A key sent before the island is ready is always lost, so there is only one, sent after it.
-  await waitForThemeToggle(page)
-  await expect(button).toBeFocused()
-  await page.keyboard.press("Enter")
-  await expect(page.getByRole("menuitemradio", { name: "Light" })).toBeFocused()
-})
+/** Each case tells the real state while the island is held and then makes exactly one write. */
+const LATE_CONTROLS = [
+  { ...SWITCH, ...AUTO_LIGHT, written: "dark" },
+  { ...SWITCH, ...AUTO_DARK, written: "light" },
+  { ...SWITCH, ...FIXED_DARK, written: "light" },
+  { ...AUTO, ...AUTO_DARK, written: "system" },
+  { ...AUTO, ...FIXED_DARK, written: "system" },
+] as const
+
+const expectThemeState = async (page: Page, preference: Theme | "system", system: Theme) => {
+  const dark = (preference === "system" ? system : preference) === "dark"
+  await expect(themeSwitch(page)).toHaveAttribute("aria-checked", String(dark))
+  await expect(autoButton(page)).toHaveAttribute("aria-pressed", String(preference === "system"))
+  await expect(page.locator("html")).toHaveClass(dark ? /\bdark\b/ : /^(?!.*\bdark\b)/)
+  await expect(page.locator("html")).toHaveCSS("color-scheme", dark ? "dark" : "light")
+}
+
+for (const { control, stops, locate, state, system, saved, written } of LATE_CONTROLS) {
+  for (const key of ["Space", "Enter"]) {
+    test(`acts on the ${control} with one ${key} press when the island arrives late in ${state}`, async ({
+      page,
+    }) => {
+      await page.emulateMedia({ colorScheme: system })
+      if (saved) await preferTheme(page, saved)
+      await recordThemeWrites(page)
+      const island = await holdThemeToggle(page)
+      const target = locate(page)
+      try {
+        await page.goto("/", { waitUntil: "commit" })
+        expect(await island.arrival()).toBe("held")
+        await expect(serverThemeToggle(page)).toBeAttached()
+        for (let stop = 0; stop < stops; stop++) await page.keyboard.press("Tab")
+        await expect(target).toBeFocused()
+        await expectThemeState(page, saved ?? "system", system)
+        await expect(readyThemeToggle(page)).toHaveCount(0)
+      } finally {
+        island.release()
+      }
+
+      // A key sent before the island is ready is always lost, so there is only one, sent after it.
+      await waitForThemeToggle(page)
+      await expect(target).toBeFocused()
+      await expectThemeState(page, saved ?? "system", system)
+      await takeThemeWrites(page)
+      await page.keyboard.press(key)
+
+      await expectThemeState(page, written, system)
+      expect(await takeThemeWrites(page)).toEqual([written])
+      await expect(page.getByRole("menu")).toHaveCount(0)
+      await expect(target).toBeFocused()
+    })
+  }
+}
+
+const SYSTEM_CHANGES = [
+  { ...SWITCH, key: "Space", saved: undefined, written: "light" },
+  { ...AUTO, key: "Enter", saved: undefined, written: "system" },
+  { ...SWITCH, key: "Enter", saved: "light", written: "dark" },
+  { ...AUTO, key: "Space", saved: "light", written: "system" },
+] as const
+
+for (const { control, stops, locate, key, saved, written } of SYSTEM_CHANGES) {
+  const preference = saved ?? "system"
+  test(`tells a system change on the ${control} while the island is held with ${preference} saved`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme: "light" })
+    if (saved) await preferTheme(page, saved)
+    await recordThemeWrites(page)
+    const island = await holdThemeToggle(page)
+    const target = locate(page)
+    try {
+      await page.goto("/", { waitUntil: "commit" })
+      expect(await island.arrival()).toBe("held")
+      await expect(serverThemeToggle(page)).toBeAttached()
+      for (let stop = 0; stop < stops; stop++) await page.keyboard.press("Tab")
+      await expect(target).toBeFocused()
+      for (const system of ["light", "dark", "light", "dark"] as const) {
+        await page.emulateMedia({ colorScheme: system })
+        await expectThemeState(page, preference, system)
+      }
+      await expect(target).toBeFocused()
+      await expect(readyThemeToggle(page)).toHaveCount(0)
+    } finally {
+      island.release()
+    }
+
+    await waitForThemeToggle(page)
+    await expect(target).toBeFocused()
+    await expectThemeState(page, preference, "dark")
+    await takeThemeWrites(page)
+    await page.keyboard.press(key)
+    await expectThemeState(page, written, "dark")
+    expect(await takeThemeWrites(page)).toEqual([written])
+    await expect(target).toBeFocused()
+
+    for (const system of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme: system })
+      await expectThemeState(page, written, system)
+    }
+  })
+}
+
+/**
+ * Gives the page a system theme that it changes by itself, as the browser cannot be told from
+ * outside to do it between two steps of the hydration: three times as soon as Astro removes `ssr`.
+ */
+const changeSystemDuringHydration = (page: Page) =>
+  page.addInitScript(() => {
+    const system = new EventTarget()
+    let dark = false
+    Object.defineProperty(system, "matches", { get: () => dark })
+    const change = (next: boolean) => {
+      dark = next
+      system.dispatchEvent(new Event("change"))
+    }
+    const matchMedia = window.matchMedia.bind(window)
+    Reflect.set(window, "matchMedia", (query: string) =>
+      query === "(prefers-color-scheme: dark)" ? system : matchMedia(query)
+    )
+    const steps: string[] = []
+    Reflect.set(window, "changeSystem", change)
+    Reflect.set(window, "hydrationSteps", steps)
+    document.addEventListener("theme:hydrated", () => steps.push("island took over"))
+    new MutationObserver((_records, observer) => {
+      const island = document.querySelector('astro-island[component-export="ThemeToggle"]')
+      if (!island || island.hasAttribute("ssr")) return
+      observer.disconnect()
+      for (const next of [true, false, true]) change(next)
+      steps.push("system changed")
+    }).observe(document, { attributes: true, attributeFilter: ["ssr"], subtree: true })
+  })
+
+const changeSystem = (page: Page, dark: boolean) =>
+  page.evaluate((next) => {
+    const change = Reflect.get(window, "changeSystem") as (dark: boolean) => void
+    change(next)
+  }, dark)
+
+for (const { control, stops, locate, key, written } of [
+  { ...SWITCH, key: "Space", written: "light" },
+  { ...SWITCH, key: "Enter", written: "light" },
+  { ...AUTO, key: "Space", written: "system" },
+  { ...AUTO, key: "Enter", written: "system" },
+] as const) {
+  test(`tells a system change between Astro and React and acts on the ${control} with one ${key} press`, async ({
+    page,
+  }) => {
+    await changeSystemDuringHydration(page)
+    await recordThemeWrites(page)
+    const island = await holdThemeToggle(page)
+    const target = locate(page)
+    try {
+      await page.goto("/", { waitUntil: "commit" })
+      expect(await island.arrival()).toBe("held")
+      await expect(serverThemeToggle(page)).toBeAttached()
+      for (let stop = 0; stop < stops; stop++) await page.keyboard.press("Tab")
+      await expect(target).toBeFocused()
+      await expectThemeState(page, "system", "light")
+    } finally {
+      island.release()
+    }
+
+    // The order is the proof: in any other one, this would not be the gap between the two.
+    await expect
+      .poll(() => page.evaluate(() => Reflect.get(window, "hydrationSteps")))
+      .toEqual(["system changed", "island took over"])
+    await expectThemeState(page, "system", "dark")
+    await expect(target).toBeFocused()
+    for (const dark of [false, true]) {
+      await changeSystem(page, dark)
+      await expectThemeState(page, "system", dark ? "dark" : "light")
+    }
+
+    expect(await takeThemeWrites(page)).toEqual([])
+    await page.keyboard.press(key)
+    await expectThemeState(page, written, "dark")
+    expect(await takeThemeWrites(page)).toEqual([written])
+    await expect(target).toBeFocused()
+  })
+}
 
 test("says that the island was not intercepted, although it still looks late", async ({ page }) => {
   const island = await holdThemeToggle(page, ({ pathname }) => pathname === "/another-script.js")
@@ -107,6 +234,7 @@ for (const theme of THEMES) {
     test("skip link, home, language and theme button show a 3:1 indicator", async ({ page }) => {
       await preferTheme(page, theme)
       await page.goto("/")
+      await waitForThemeToggle(page)
       await page.evaluate(async () => {
         await document.fonts.ready
       })
@@ -117,15 +245,19 @@ for (const theme of THEMES) {
 
       await page.keyboard.press("Tab")
       await expect(page.getByRole("link", { name: "Home" })).toBeFocused()
-      await expectVisibleIndicator(page, "home link")
+      await expectVisibleIndicator(page, "home link", "header")
 
       await page.keyboard.press("Tab")
-      await expect(page.getByRole("link", { name: "Português" })).toBeFocused()
-      await expectVisibleIndicator(page, "language link")
+      await expect(page.getByRole("link", { name: "PT-BR, Português" })).toBeFocused()
+      await expectVisibleIndicator(page, "language link", "header")
 
       await page.keyboard.press("Tab")
-      await expect(page.getByRole("button", { name: "Theme" })).toBeFocused()
-      await expectVisibleIndicator(page, "theme button")
+      await expect(themeSwitch(page)).toBeFocused()
+      await expectVisibleIndicator(page, "theme switch", "header")
+
+      await page.keyboard.press("Tab")
+      await expect(autoButton(page)).toBeFocused()
+      await expectVisibleIndicator(page, "Auto button", "header")
     })
 
     test("both not-found links show a 3:1 indicator", async ({ page }) => {
@@ -138,74 +270,41 @@ for (const theme of THEMES) {
       }
     })
 
-    test("every theme menu item shows a 3:1 indicator distinct from the selection", async ({
+    test("every theme control shows a 3:1 indicator distinct from the selection", async ({
       page,
     }) => {
+      await page.emulateMedia({ colorScheme: theme })
       await preferTheme(page, theme)
       await page.goto("/")
-      await page.keyboard.press("Tab")
-      await page.keyboard.press("Tab")
-      await page.keyboard.press("Tab")
-      await page.keyboard.press("Tab")
-      const button = page.getByRole("button", { name: "Theme" })
-      await expect(button).toBeFocused()
       await waitForThemeToggle(page)
-      await expect(button).toBeFocused()
+      const toggle = themeSwitch(page)
+      const auto = autoButton(page)
+      await expect(auto).toHaveAttribute("aria-pressed", "false")
+      await expect(auto.locator("svg")).toBeHidden()
+      const fixed = await auto.screenshot({ animations: "disabled" })
+
+      for (let stop = 0; stop < 5; stop++) await page.keyboard.press("Tab")
+      await expect(auto).toBeFocused()
+      await expectVisibleIndicator(page, "Auto off", "header")
       await page.keyboard.press("Enter")
+      await expect(auto).toHaveAttribute("aria-pressed", "true")
+      await expectVisibleIndicator(page, "Auto on", "header")
+      await expect(auto.locator("svg")).toBeVisible()
 
-      const menu = page.getByRole("menu")
-      await expect(menu).toBeVisible()
-      const items = page.getByRole("menuitemradio")
-      await expect(items).toHaveCount(3)
-      const focusedMenuItem = page.locator(':focus[role="menuitemradio"]')
-      await expect(focusedMenuItem).toHaveCount(1)
+      // Same effective theme and no focus: only the selection can make the button look different.
+      await auto.blur()
+      const followed = await auto.screenshot({ animations: "disabled" })
+      expect(followed.equals(fixed)).toBe(false)
 
-      const checked = new Map<string, boolean>()
-      for (let step = 0; step < 3; step++) {
-        const focused = page.locator(":focus")
-        await expect(focused).toHaveAttribute("role", "menuitemradio")
-        const label = (await focused.textContent())?.trim() ?? ""
-        checked.set(label, (await focused.getAttribute("aria-checked")) === "true")
-        const indicators: IndicatorContrast[] = await focusIndicatorContrasts(focused)
-        expect(
-          indicators.filter(
-            (indicator) =>
-              indicator.width >= 2 &&
-              indicator.againstElement >= 3 &&
-              indicator.againstAncestor >= 3
-          ),
-          `theme item ${label}: ${JSON.stringify(indicators)}`
-        ).not.toEqual([])
-        await expectVisibleIndicator(page, `theme item ${label}`, '[role="menu"]')
-        if (step < 2) {
-          await page.keyboard.press("ArrowDown")
-          await page.waitForFunction((previous) => {
-            const active = document.activeElement
-            return (
-              active?.getAttribute("role") === "menuitemradio" &&
-              active.textContent?.trim() !== previous
-            )
-          }, label)
-        }
+      await auto.focus()
+      await page.keyboard.press("Shift+Tab")
+      await expect(toggle).toBeFocused()
+      for (const checked of [theme === "dark", theme !== "dark"]) {
+        await expect(toggle).toHaveAttribute("aria-checked", String(checked))
+        await expectVisibleIndicator(page, `switch checked=${String(checked)}`, "header")
+        if (checked === (theme === "dark")) await page.keyboard.press("Space")
       }
-      expect([...checked.keys()].sort()).toEqual(["Dark", "Light", "System"])
-      expect([...checked.values()].filter(Boolean)).toHaveLength(1)
-
-      // Selection stays visible on the saved item while another item carries the focus indicator.
-      const selected = page.locator('[role="menuitemradio"][aria-checked="true"]')
-      await expect(selected).toHaveCount(1)
-      if ((await page.locator(":focus").getAttribute("aria-checked")) === "true") {
-        const previous = (await page.locator(":focus").textContent())?.trim()
-        await page.keyboard.press("ArrowDown")
-        await page.waitForFunction(
-          (label) => document.activeElement?.textContent?.trim() !== label,
-          previous
-        )
-      }
-      await expect(page.locator(":focus")).toHaveAttribute("aria-checked", "false")
-      await expect(
-        selected.locator("[data-slot='dropdown-menu-radio-item-indicator'] svg")
-      ).toBeVisible()
+      await expect(auto).toHaveAttribute("aria-pressed", "false")
     })
   })
 }
