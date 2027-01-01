@@ -564,23 +564,62 @@ describe("setup that Vitest loads before a reviewed test", () => {
 
 describe("what Vitest loads in the pre-push", () => {
   type Config = VitestProject & { test: NonNullable<VitestProject["test"]> }
+  const redirectedPackage = join(ROOT, "scripts/other.mts")
+  const alias = {
+    "@": join(ROOT, "apps/web/src"),
+    ajv: redirectedPackage,
+    "@vercel/routing-utils": redirectedPackage,
+  }
   const own = SETUP.map((file) => join(ROOT, file))
+  const projectFor = (test: Record<string, unknown> = {}) => ({
+    extends: "./other.config.ts",
+    plugins: [{ name: "other" }],
+    css: { postcss: "./styles" },
+    resolve: { alias, conditions: ["node"] },
+    test: {
+      name: "functional",
+      root: ROOT,
+      environment: "node",
+      include: ["{src,packages,apps}/**/*.test.{ts,tsx}"],
+      setupFiles: own,
+      snapshotSerializers: ["./scripts/serializer.mjs"],
+      runner: "./scripts/runner.mjs",
+      diff: "./scripts/diff.mjs",
+      resolveSnapshotPath: () => "scripts/other.snap",
+      snapshotEnvironment: "./scripts/other.mts",
+      execArgv: ["--inspect"],
+      ...test,
+    },
+  })
   const whole = {
     css: { postcss: "./styles" },
+    resolve: { alias },
     test: {
       globalSetup: ["./scripts/global.mts"],
       resolveSnapshotPath: () => "scripts/other.snap",
+      snapshotSerializers: ["./scripts/serializer.mjs"],
+      runner: "./scripts/runner.mjs",
+      diff: "./scripts/diff.mjs",
+      snapshotEnvironment: "./scripts/other.mts",
+      update: "all",
       projects: [
-        {
-          ...{ extends: "./other.config.ts", plugins: [], css: { postcss: "./styles" } },
-          test: { name: "functional" },
-        },
-        { extends: "./apps/web/vitest.config.ts", test: { name: "dom" } },
-        { test: { name: "db", globalSetup: ["./scripts/global.mts"] } },
+        projectFor(),
+        projectFor({ name: "dom", extends: "./apps/web/vitest.config.ts" }),
+        projectFor({ name: "db", globalSetup: ["./scripts/global.mts"] }),
       ],
     },
   }
-  const pushed = (files: unknown) => forPush(whole, JSON.stringify(files)) as PushConfig
+  const pushed = (files: unknown, projectTest: Record<string, unknown> = {}) =>
+    forPush(
+      {
+        ...whole,
+        test: {
+          ...whole.test,
+          projects: [projectFor(projectTest), ...whole.test.projects.slice(1)],
+        },
+      },
+      JSON.stringify(files)
+    ) as PushConfig
   const approve = (files: unknown, test: Config["test"] = {}): Config => {
     const config = {
       root: ROOT,
@@ -609,16 +648,38 @@ describe("what Vitest loads in the pre-push", () => {
       )
     })
 
-  it("gives it only the functional project, without what the configuration inherits", () => {
-    const { test, ...rest } = pushed([ERASURE])
-    assert.deepEqual(Object.keys(rest), ["css"])
-    assert.deepEqual(Object.keys(test), ["projects"])
-    assert.equal(test.projects.length, 1)
-    const [project] = test.projects
+  it("projects only the reviewed options of the functional project", () => {
+    const config = pushed([ERASURE], { globalSetup: ["./scripts/global.mts"] })
+    const [project] = config.test.projects
+    assert.equal(Object.hasOwn(project.test, "snapshotSerializers"), false)
+    assert.deepEqual(Object.keys(config).sort(), ["css", "test"])
+    assert.deepEqual(Object.keys(config.test).sort(), ["projects", "update"])
+    assert.equal(config.test.update, "none")
+    assert.equal(config.test.projects.length, 1)
     assert.equal(project.test.name, "functional")
-    assert.equal(project.extends, undefined)
+    assert.equal(Object.hasOwn(project, "extends"), false)
+    assert.deepEqual(Object.keys(project).sort(), ["css", "plugins", "test"])
+    assert.equal(Object.hasOwn(project, "resolve"), false)
+    assert.deepEqual(project.test, {
+      name: "functional",
+      root: ROOT,
+      include: ["{src,packages,apps}/**/*.test.{ts,tsx}"],
+      setupFiles: own,
+      globalSetup: ["./scripts/global.mts"],
+    })
     const names = project.plugins.map(({ name }) => name)
     assert.deepEqual(names, ["portfolio:push-files"])
+  })
+
+  it("does not inherit an alias that redirects a package", () => {
+    const config = pushed([ERASURE])
+    const [project] = config.test.projects
+    assert.equal(Object.hasOwn(project, "resolve"), false)
+    assert.equal(Object.hasOwn(project, "alias"), false)
+    assert.equal(project.test.name, "functional")
+    assert.equal(forPush(whole, undefined), whole)
+    assert.equal(whole.test.projects[0].resolve.alias.ajv, redirectedPackage)
+    assert.equal(whole.test.projects[0].resolve.alias["@vercel/routing-utils"], redirectedPackage)
   })
 
   it("gives Vite a PostCSS without plugins, so that it looks for no configuration of it", () => {
@@ -628,8 +689,16 @@ describe("what Vitest loads in the pre-push", () => {
     }
   })
 
+  it("keeps snapshot updates disabled in the protected root", () => {
+    assert.equal(pushed([ERASURE]).test.update, "none")
+    assert.equal(whole.test.update, "all")
+  })
+
   it("changes nothing in any other command", () => {
     assert.equal(forPush(whole, undefined), whole)
+    assert.equal(whole.test.update, "all")
+    assert.deepEqual(whole.test.projects[0].resolve, { alias, conditions: ["node"] })
+    assert.deepEqual(whole.test.projects[0].test.snapshotSerializers, ["./scripts/serializer.mjs"])
   })
 
   it("loads only the exact path, not a neighbour whose name contains it", () => {
@@ -649,6 +718,26 @@ describe("what Vitest loads in the pre-push", () => {
   it("keeps the place where Vitest looks for a snapshot", () => {
     const { test } = approve([ERASURE], { snapshotEnvironment: "./scripts/other.mts" })
     assert.equal(test.snapshotEnvironment, undefined)
+  })
+
+  it("keeps the setup checks after projecting the functional project", () => {
+    const runProject = (projectTest: Record<string, unknown> = {}): Config => {
+      const [project] = pushed([ERASURE], projectTest).test.projects
+      const resolved: Config = { root: ROOT, test: { ...project.test } }
+      for (const plugin of project.plugins) plugin.configResolved(resolved)
+      return resolved
+    }
+    const accepted = runProject()
+    assert.deepEqual(accepted.test.include, [ERASURE])
+    assert.equal(accepted.test.environment, "node")
+    for (const projectTest of [
+      { setupFiles: [...own, join(ROOT, "scripts/other.mts")] },
+      { globalSetup: ["./scripts/global.mts"] },
+      { setupFiles: own.slice(1), globalSetup: own.slice(0, 1) },
+      { setupFiles: [] },
+    ]) {
+      assert.throws(() => runProject(projectTest), /scripts\/suite-push\.mts only reviewed/)
+    }
   })
 
   it("refuses a configuration that loads something else before the tests", () => {

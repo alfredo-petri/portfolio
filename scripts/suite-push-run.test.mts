@@ -25,6 +25,7 @@ import { inProductCi } from "./suite-push.mts"
 const LOCAL = inProductCi() ? false : "starts processes: only the Product CI runs it"
 const ROOT = resolve(import.meta.dirname, "..")
 const FUNCTIONAL = "packages/operations/src/erasure-destination.test.ts"
+const VERCEL = "apps/web/src/deploy/vercel-config.test.ts"
 const DOM = "apps/web/src/theme/ThemeToggle.test.tsx"
 const PAGES = "apps/web/src/pages/_pages.test.ts"
 const CONFIG = "vitest.config.mts"
@@ -97,7 +98,7 @@ const runner = (root: string, bin: string, args: string[], input = "") => {
 const measure = (root: string): void => {
   const file = join(root, "scripts/suite-durations.json")
   const durations = JSON.parse(readFileSync(file, "utf8")) as Record<string, number>
-  const fast = Object.fromEntries([FUNCTIONAL, DOM, PAGES].map((name) => [name, 0.1]))
+  const fast = Object.fromEntries([FUNCTIONAL, VERCEL, DOM, PAGES].map((name) => [name, 0.1]))
   writeFileSync(file, JSON.stringify({ ...durations, ...fast }))
 }
 
@@ -295,6 +296,57 @@ describe("pre-push with the real Vitest", { skip: LOCAL }, () => {
 
       const ordinary = runner(root, bin, ["run", FUNCTIONAL])
       assert.equal(loaded("snapshot"), true, ordinary.output)
+    })
+  })
+
+  it("does not load a project serializer in the hook, and runs both approved tests", () => {
+    inCopy((root, bin) => {
+      measure(root)
+      const { code, loaded } = markers(root)
+      const configPath = join(root, CONFIG)
+      const source = readFileSync(configPath, "utf8")
+      const anchor = 'name: "functional",'
+      assert.equal(source.split(anchor).length, 2)
+      writeFileSync(
+        join(root, "scripts/serializer.mjs"),
+        `${code("serializer")}export default { test: () => false, serialize: () => "" }\n`
+      )
+      writeFileSync(
+        configPath,
+        source.replace(
+          anchor,
+          `${anchor}\n          snapshotSerializers: ["./scripts/serializer.mjs"],`
+        )
+      )
+      const base = commit(root, "base")
+      const vercelMarker = join(root, ".git", "loaded-vercel")
+      const erasureMarker = join(root, ".git", "loaded-erasure")
+      appendFileSync(
+        join(root, VERCEL),
+        `\nimport { writeFileSync as markVercel } from "node:fs"\nit("marks vercel-config execution", () => { markVercel(${JSON.stringify(vercelMarker)}, "") })\n`
+      )
+      appendFileSync(
+        join(root, FUNCTIONAL),
+        `\nit("marks erasure-destination execution", () => { writeFileSync(${JSON.stringify(erasureMarker)}, "") })\n`
+      )
+      const quickRun = quick(root, bin)
+      assert.equal(quickRun.status, 0, quickRun.output)
+      assert.match(quickRun.output, /functional local: 2 files/)
+      assert.equal(loaded("serializer"), false, "quick loaded the serializer")
+      assert.equal(loaded("vercel"), true, "quick did not run vercel-config")
+      assert.equal(loaded("erasure"), true, "quick did not run erasure-destination")
+      rmSync(vercelMarker, { force: true })
+      rmSync(erasureMarker, { force: true })
+      const pushRun = push(root, bin, base, commit(root, "change"))
+      assert.equal(pushRun.status, 0, pushRun.output)
+      assert.match(pushRun.output, /functional local: 2 files/)
+      assert.equal(loaded("serializer"), false, "pre-push loaded the serializer")
+      assert.equal(loaded("vercel"), true, "pre-push did not run vercel-config")
+      assert.equal(loaded("erasure"), true, "pre-push did not run erasure-destination")
+
+      const ordinary = runner(root, bin, ["run", VERCEL])
+      assert.equal(ordinary.status, 0, ordinary.output)
+      assert.equal(loaded("serializer"), true, ordinary.output)
     })
   })
 

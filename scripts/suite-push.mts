@@ -275,12 +275,19 @@ export type VitestProject = {
   }
 }
 type PushPlugin = { name: string; configResolved: (config: VitestProject) => void }
-type ProjectOptions = { test: { name: string } }
-type PushOptions = { css: { postcss: { plugins: never[] } } }
-export type PushConfig = PushOptions & {
+type ProjectOptions = {
   test: {
-    projects: (ProjectOptions & PushOptions & { extends: undefined; plugins: PushPlugin[] })[]
+    name: string
+    root?: string
+    include?: string[]
+    setupFiles?: string | string[]
+    globalSetup?: string | string[]
   }
+}
+type PushOptions = { css: { postcss: { plugins: never[] } } }
+type PushProject = PushOptions & { plugins: PushPlugin[]; test: ProjectOptions["test"] }
+export type PushConfig = PushOptions & {
+  test: { update: "none"; projects: PushProject[] }
 }
 
 const exactPaths = (value: string): string[] => {
@@ -334,8 +341,18 @@ export const forPush = <Config extends { test: { projects: readonly ProjectOptio
   const css = (): PushOptions["css"] => ({ postcss: { plugins: [] } })
   const projects = config.test.projects
     .filter(({ test }) => test.name === PROJECT)
-    .map((project) => ({ ...project, extends: undefined, css: css(), plugins }))
-  return { css: css(), test: { projects } }
+    .map(({ test }) => ({
+      css: css(),
+      plugins,
+      test: {
+        name: test.name,
+        root: test.root,
+        include: test.include,
+        setupFiles: test.setupFiles,
+        globalSetup: test.globalSetup,
+      },
+    }))
+  return { css: css(), test: { update: "none", projects } }
 }
 
 // Where the tests that are never for the machine that pushes may run.
