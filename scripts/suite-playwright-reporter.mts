@@ -88,6 +88,12 @@ const entryFile = (test: TestCase): string => {
 
 export default class PlaywrightEvidenceReporter {
   private readonly occurrences: Occurrence[] = []
+  private readonly outputFile: string | undefined
+
+  // Only the configuration says where: a variable could be of another start.
+  constructor({ outputFile }: { outputFile?: string } = {}) {
+    this.outputFile = outputFile
+  }
 
   onTestEnd(test: TestCase): void {
     this.occurrences.push({
@@ -100,12 +106,8 @@ export default class PlaywrightEvidenceReporter {
   }
 
   onEnd(): void {
-    const directory = process.env.PORTFOLIO_E2E_REPORT_DIR
-    if (!directory) return
+    if (this.outputFile === undefined) return
     const mode = process.env.PORTFOLIO_E2E_MODE ?? "local"
-    writeFileSync(
-      `${directory}/${mode}.evidence`,
-      `${JSON.stringify({ mode, occurrences: this.occurrences })}\n`
-    )
+    writeFileSync(this.outputFile, `${JSON.stringify({ mode, occurrences: this.occurrences })}\n`)
   }
 }

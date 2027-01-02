@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -42,6 +43,34 @@ if (role === "worker") {
   setInterval(() => {}, 1000)
 } else if (mode === "plain") {
   process.exit(0)
+} else if (mode === "leak") {
+  // A child that tells the text of a page wherever it can.
+  const text = "SENTINEL-4b8e2c"
+  process.stderr.write(text + "\\n::add-mask::" + text + "\\n")
+  const forged = {
+    kind: "test",
+    project: "desktop",
+    browser: "chromium",
+    status: "failed",
+    durationMs: 1,
+    test: { file: "apps/web/e2e/theme.spec.ts", line: 1, column: 1 },
+    title: text,
+  }
+  process.stdout.write(text + "\\n::error::" + text + "\\n" + JSON.stringify(forged) + "\\n")
+  const own = fs.mkdtempSync(process.env.PORTFOLIO_E2E_RUN_DIRECTORY + "/portfolio-playwright-")
+  fs.mkdirSync(own + "/output")
+  fs.writeFileSync(own + "/output/error-context.md", text)
+  fs.writeFileSync(own + "/report.json", text)
+  fs.writeFileSync(own + "/report.evidence", text)
+  fs.writeFileSync(
+    process.env.FAKE_CHILD_ENV_FILE,
+    JSON.stringify([
+      process.env.DEBUG ?? null,
+      process.env.PW_TEST_REPORTER ?? null,
+      process.env.PORTFOLIO_E2E_RUN_REPORTS ?? null,
+    ])
+  )
+  process.exit(1)
 } else {
   const worker = spawn(process.execPath, [__filename], {
     env: { ...process.env, FAKE_PLAYWRIGHT_ROLE: "worker" },
@@ -144,6 +173,7 @@ await runReleaseE2E({
     return stack
   },
   playwrightKillGraceMs: Number(process.env.TEST_KILL_GRACE_MS ?? "5000"),
+  diagnosticsDirectory: join(base, "diagnostics"),
 })
 `
 
@@ -194,7 +224,7 @@ type FakeCase = {
 }
 
 const setupCase = (
-  mode: "plain" | "slow" | "ignore" | "success" | "fail",
+  mode: "plain" | "slow" | "ignore" | "success" | "fail" | "leak",
   extra: Record<string, string> = {}
 ): FakeCase => {
   const base = mkdtempSync(join(tmpdir(), "p3z-e2e-"))
@@ -241,13 +271,16 @@ const spawnHarness = (env: NodeJS.ProcessEnv) => {
   child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
     stderr += chunk
   })
-  child.stdout?.resume()
+  let stdout = ""
+  child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+    stdout += chunk
+  })
   const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
     (resolveExit) => {
       child.once("close", (code, signal) => resolveExit({ code, signal }))
     }
   )
-  return { child, closed, stderr: () => stderr }
+  return { child, closed, stderr: () => stderr, stdout: () => stdout }
 }
 
 const awaitClosed = async (
@@ -406,6 +439,68 @@ describe("release E2E Playwright child lifecycle", () => {
       cleanupCase(fake, child, finished)
     }
   })
+
+  it(
+    "prints and keeps only rebuilt lines of a failed run, and stays failed",
+    { timeout: PROCESS_TEST_TIMEOUT_MS },
+    async () => {
+      const fake = setupCase("leak", { DEBUG: "pw:api", PW_TEST_REPORTER: "list" })
+      const temporaryRoot = join(fake.base, "tmp")
+      const childEnvironment = join(fake.base, "child-environment")
+      // Of another start: this one, by hand, was asked for no report.
+      const inherited = join(fake.base, "inherited")
+      mkdirSync(temporaryRoot)
+      mkdirSync(inherited)
+      for (const name of ["production.json", "production.evidence"]) {
+        writeFileSync(join(inherited, name), "kept")
+      }
+      const { child, closed, stderr, stdout } = spawnHarness({
+        ...fake.env,
+        TMPDIR: temporaryRoot,
+        GITHUB_ACTIONS: "true",
+        PORTFOLIO_E2E_REPORT_DIR: inherited,
+        PORTFOLIO_E2E_RUN_REPORTS: "1",
+        FAKE_CHILD_ENV_FILE: childEnvironment,
+      })
+      let finished = false
+      try {
+        const exit = await awaitClosed(child, closed)
+        finished = true
+        assert.equal(exit.code, 1, stderr())
+        assert.match(stderr(), /Playwright failed for production \(exit 1\)/)
+        const stored = readFileSync(
+          join(fake.base, "diagnostics", "release-production.log"),
+          "utf8"
+        )
+        assert.doesNotMatch(`${stdout()}${stderr()}${stored}`, /SENTINEL|add-mask/)
+        for (const text of [stdout(), stored]) {
+          assert.match(
+            text,
+            /^playwright production desktop chromium failed 1ms apps\/web\/e2e\/theme\.spec\.ts:1$/m
+          )
+          assert.match(text, /^::error file=apps\/web\/e2e\/theme\.spec\.ts,line=1::/m)
+        }
+        assert.deepEqual(
+          readdirSync(temporaryRoot).filter((name) => name.startsWith("portfolio-playwright-")),
+          [],
+          "what the child left goes with the directory of the run"
+        )
+        assert.deepEqual(
+          readdirSync(inherited)
+            .sort()
+            .map((name) => [name, readFileSync(join(inherited, name), "utf8")]),
+          [
+            ["production.evidence", "kept"],
+            ["production.json", "kept"],
+          ]
+        )
+        assert.equal(readFileSync(childEnvironment, "utf8"), "[null,null,null]")
+        assertZeroResidue(fake)
+      } finally {
+        cleanupCase(fake, child, finished)
+      }
+    }
+  )
 })
 
 describe("release E2E process group scan", () => {

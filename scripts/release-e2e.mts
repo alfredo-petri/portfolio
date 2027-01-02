@@ -16,6 +16,7 @@ import {
 } from "./release-e2e-stack.mts"
 import { parseFlags } from "./release-descriptor.mts"
 import { runReleaseLifecycle } from "./release-e2e-lifecycle.mts"
+import { openDiagnosticRun, safeEnvironment } from "./suite-playwright-privacy.mts"
 
 const PLAYWRIGHT_KILL_GRACE_MS = 5_000
 const PLAYWRIGHT_GROUP_TOKEN_ENV = "PORTFOLIO_E2E_PROCESS_GROUP_TOKEN"
@@ -178,16 +179,22 @@ export const runPlaywright = (
   referencePath: string,
   args: string[] = [],
   signal: AbortSignal,
-  killGraceMs = PLAYWRIGHT_KILL_GRACE_MS
+  killGraceMs = PLAYWRIGHT_KILL_GRACE_MS,
+  diagnosticsDirectory?: string
 ): Promise<void> => {
   if (signal.aborted) {
     return Promise.reject(new Error(`Playwright interrupted for ${mode}`))
   }
   const token = randomBytes(16).toString("hex")
-  const env: NodeJS.ProcessEnv = { ...process.env }
+  const env = safeEnvironment(process.env)
   delete env.VERCEL_ENV
   delete env.WEB_RUM
   delete env.WEB_ADAPTER
+  const diagnostic = openDiagnosticRun({
+    mode,
+    suite: args.includes("playwright.content.config.ts") ? "test-image" : "release",
+    ...(diagnosticsDirectory === undefined ? {} : { diagnosticsDirectory }),
+  })
   return new Promise<void>((resolveRun, rejectRun) => {
     const child = spawn(
       "pnpm",
@@ -196,6 +203,7 @@ export const runPlaywright = (
         cwd: ROOT,
         env: {
           ...env,
+          ...diagnostic.env,
           [PLAYWRIGHT_GROUP_TOKEN_ENV]: token,
           ASTRO_TELEMETRY_DISABLED: env.ASTRO_TELEMETRY_DISABLED ?? "1",
           PORTFOLIO_E2E_BASE_URL: `https://127.0.0.1:${stack.httpsPort}`,
@@ -209,7 +217,8 @@ export const runPlaywright = (
           PORTFOLIO_E2E_COLLECTOR_DIR: stack.captureDir,
           PORTFOLIO_E2E_REFERENCE_HTML: referencePath,
         },
-        stdio: "inherit",
+        // Nothing that the child prints is shown: the diagnosis is rebuilt from its reporter.
+        stdio: ["ignore", diagnostic.stdout, "ignore"],
         detached: true,
       }
     )
@@ -289,15 +298,17 @@ export const runPlaywright = (
       exitStatus = { code, signal: exitSignal }
       finalize()
     })
-  })
+  }).finally(diagnostic.close)
 }
 
 export const runReleaseE2E = async ({
   createStack = createReleaseStack,
   playwrightKillGraceMs = PLAYWRIGHT_KILL_GRACE_MS,
+  diagnosticsDirectory,
 }: {
   createStack?: (onCreate: (stack: ReleaseStack) => void) => Promise<ReleaseStack>
   playwrightKillGraceMs?: number
+  diagnosticsDirectory?: string
 } = {}): Promise<void> => {
   await runReleaseLifecycle({
     createStack,
@@ -310,7 +321,17 @@ export const runReleaseE2E = async ({
       await runStage(signal, () => stack.verifyContactFlow())
 
       stack.clearCollector()
-      await runPlaywright(stack, "production", referencePath, [], signal, playwrightKillGraceMs)
+      const run = (mode: ReleaseMode, args: string[]) =>
+        runPlaywright(
+          stack,
+          mode,
+          referencePath,
+          args,
+          signal,
+          playwrightKillGraceMs,
+          diagnosticsDirectory
+        )
+      await run("production", [])
       await runStage(signal, () => stack.stopGatewayAndAssertMetric("production"))
 
       for (const mode of ["preview", "isolated", "development"] as const) {
@@ -320,7 +341,7 @@ export const runReleaseE2E = async ({
           mode === "development"
             ? ["e2e/release-t33.spec.ts", "--project=desktop"]
             : ["e2e/release-rum.spec.ts", "e2e/release-t33.spec.ts", "--project=desktop"]
-        await runPlaywright(stack, mode, referencePath, args, signal, playwrightKillGraceMs)
+        await run(mode, args)
         if (mode !== "development") {
           await runStage(signal, () => stack.stopGatewayAndAssertMetric(mode))
         }

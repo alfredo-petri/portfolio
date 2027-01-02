@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -34,6 +35,7 @@ import {
   contextKey,
   contextMatches,
   displayIdentity,
+  exactInventoryProblems,
   exclusiveSkip,
   type Inventory,
   inventoryProblems,
@@ -57,6 +59,14 @@ import {
   type VitestEvidence,
 } from "./suite-report.mts"
 import suiteReporter from "./suite-reporter.mts"
+import * as suiteRun from "./suite-run.mts"
+import {
+  openDiagnosticRun,
+  OUTPUT_ENV,
+  REPORTS_ENV,
+  RUN_ENV,
+  safeEnvironment,
+} from "./suite-playwright-privacy.mts"
 
 for (const key of Object.keys(process.env)) {
   if (key.startsWith("GIT_")) Reflect.deleteProperty(process.env, key)
@@ -1968,7 +1978,7 @@ describe("real runner evidence and stable context dimensions", () => {
 
   it("requires per-occurrence Playwright browser evidence for every mode and catches duplicates, swaps and missing modes", () => {
     const marker = "portfolio.e2e.effective-browser"
-    const specFile = "apps/web/e2e/browser.spec.ts"
+    const specFile = "apps/web/e2e/theme.spec.ts"
     const project: Project = {
       name: "e2e",
       runner: "playwright",
@@ -1986,7 +1996,7 @@ describe("real runner evidence and stable context dimensions", () => {
         suites: [
           {
             title: "browser spec",
-            file: "browser.spec.ts",
+            file: "theme.spec.ts",
             specs: [
               {
                 title: "changes browser",
@@ -2208,13 +2218,13 @@ describe("real runner evidence and stable context dimensions", () => {
 
   it("rejects Playwright expected failures, missing results, unexpected/interrupted statuses, retries and bad proof", () => {
     const marker = "portfolio.e2e.effective-browser"
-    const specFile = "apps/web/e2e/browser.spec.ts"
+    const specFile = "apps/web/e2e/theme.spec.ts"
     const make = (test: Record<string, unknown>) => {
       const json = JSON.stringify({
         suites: [
           {
             title: "browser spec",
-            file: "browser.spec.ts",
+            file: "theme.spec.ts",
             specs: [{ title: "case", tests: [test] }],
           },
         ],
@@ -2309,10 +2319,6 @@ describe("real runner evidence and stable context dimensions", () => {
     mkdirSync(join(ROOT, ".tmp"), { recursive: true })
     const directory = mkdtempSync(join(ROOT, ".tmp", "suite-pw-real-"))
     const relDirectory = directory.slice(ROOT.length + 1)
-    const saved = {
-      report: process.env.PORTFOLIO_E2E_REPORT_DIR,
-      mode: process.env.PORTFOLIO_E2E_MODE,
-    }
     const playwrightBin = join(ROOT, "apps/web/node_modules/.bin/playwright")
     const reporterPath = join(ROOT, "scripts/suite-playwright-reporter.mts")
     const marker = "portfolio.e2e.effective-browser"
@@ -2324,13 +2330,15 @@ describe("real runner evidence and stable context dimensions", () => {
         `export default ${JSON.stringify({
           testDir: ".",
           retries: 0,
-          reporter: [["json", { outputFile: output }], [reporterPath]],
+          reporter: [
+            ["json", { outputFile: output }],
+            [reporterPath, { outputFile: join(directory, "production.evidence") }],
+          ],
           projects: [{ name: "desktop", use: { browserName: "chromium" } }],
         })}\n`
       )
       const env: NodeJS.ProcessEnv = {
         ...process.env,
-        PORTFOLIO_E2E_REPORT_DIR: directory,
         PORTFOLIO_E2E_MODE: "production",
         ASTRO_TELEMETRY_DISABLED: "1",
         ...extra,
@@ -2379,8 +2387,6 @@ describe("real runner evidence and stable context dimensions", () => {
       return tests
     }
     try {
-      process.env.PORTFOLIO_E2E_REPORT_DIR = directory
-      process.env.PORTFOLIO_E2E_MODE = "production"
       writeFileSync(join(directory, "package.json"), '{"type":"module"}\n')
       const passes = join(directory, "passes.spec.ts")
       writeFileSync(
@@ -2562,11 +2568,601 @@ describe("real runner evidence and stable context dimensions", () => {
         parsePlaywright(bad.documents, relDirectory, makeContext("playwright"), bad.evidence)
       }, /expected failure is not a raw pass/)
     } finally {
-      if (saved.report === undefined) delete process.env.PORTFOLIO_E2E_REPORT_DIR
-      else process.env.PORTFOLIO_E2E_REPORT_DIR = saved.report
-      if (saved.mode === undefined) delete process.env.PORTFOLIO_E2E_MODE
-      else process.env.PORTFOLIO_E2E_MODE = saved.mode
       rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("refuses a Playwright report that is not JSON without repeating it", () => {
+    const file = "apps/web/e2e/theme.spec.ts"
+    const occurrence = { file, groups: [], title: "a", project: "desktop", browser: "chromium" }
+    let thrown: unknown
+    try {
+      parsePlaywright(
+        PLAYWRIGHT_MODES.map((mode) => ({ mode, json: `{"suites": [SENTINEL-2a9c4f` })),
+        "apps/web/e2e",
+        makeContext("playwright"),
+        PLAYWRIGHT_MODES.map((mode) => ({
+          mode,
+          evidence: { mode, occurrences: [occurrence] },
+        })) as PlaywrightEvidenceDocument[]
+      )
+    } catch (error) {
+      thrown = error
+    }
+    assert.ok(thrown instanceof Error)
+    assert.equal(thrown.message, "Playwright production: invalid JSON report")
+    assert.equal(thrown.cause, undefined)
+  })
+
+  it("refuses a Playwright report by fixed reasons, whatever its values are", () => {
+    const sentinel = "SENTINEL-51c7ee"
+    const marker = "portfolio.e2e.effective-browser"
+    const directory = "apps/web/e2e"
+    const base = {
+      projectName: "desktop",
+      status: "expected",
+      expectedStatus: "passed",
+      annotations: [{ type: marker, description: "chromium" }],
+      results: [{ status: "passed", retry: 0, duration: 1 }],
+    }
+    const occurrence = {
+      file: `${directory}/theme.spec.ts`,
+      groups: [] as string[],
+      title: sentinel,
+      project: "desktop",
+      browser: "chromium",
+    }
+    const suiteOf = (test: object, file = "theme.spec.ts", more: object = {}) => ({
+      suites: [{ title: sentinel, file, specs: [{ title: sentinel, tests: [test] }], ...more }],
+    })
+    const parse = (
+      report: unknown,
+      evidence: unknown = { mode: "production", occurrences: [occurrence] },
+      modes: { json?: string; evidence?: string } = {}
+    ): UnitReport["files"] =>
+      parsePlaywright(
+        [{ mode: modes.json ?? "production", json: JSON.stringify(report) }],
+        directory,
+        makeContext("playwright"),
+        [{ mode: modes.evidence ?? "production", evidence }],
+        ["production"]
+      )
+    assert.equal(parse(suiteOf(base))[0]?.outcomes[0]?.title, sentinel, "the inventory keeps it")
+
+    const invalid: Record<string, () => unknown> = {
+      "no suites": () => parse({ [sentinel]: sentinel }),
+      "a suite without a file": () => parse({ suites: [{ title: sentinel, specs: [] }] }),
+      "a malformed spec": () =>
+        parse({ suites: [{ file: "theme.spec.ts", specs: [{ title: sentinel }] }] }),
+      "a malformed test": () => parse(suiteOf({ projectName: 1, title: sentinel })),
+      "a malformed child": () => parse(suiteOf(base, undefined, { suites: [{ [sentinel]: 1 }] })),
+      "a file that does not exist": () => parse(suiteOf(base, `${sentinel}.spec.ts`)),
+      "a file whose name is too long": () => parse(suiteOf(base, `${sentinel.repeat(40)}.spec.ts`)),
+      "a path that is too long": () =>
+        parse(suiteOf(base, `${`${sentinel}/`.repeat(400)}a.spec.ts`)),
+      "a file of another folder": () => parse(suiteOf(base, "../e2e-content/rf2.spec.ts")),
+      "another project": () => parse(suiteOf({ ...base, projectName: sentinel })),
+      "no project": () => parse(suiteOf({ ...base, projectName: "" })),
+      "a failure": () =>
+        parse(
+          suiteOf({
+            ...base,
+            status: "unexpected",
+            results: [{ status: "failed", retry: 0, error: { message: sentinel } }],
+          })
+        ),
+      "an unknown status": () => parse(suiteOf({ ...base, status: sentinel })),
+      "another browser": () =>
+        parse(suiteOf({ ...base, annotations: [{ type: marker, description: sentinel }] })),
+      "no proof": () => parse(suiteOf({ ...base, annotations: [{ type: sentinel }] })),
+      "a mode of the report": () => parse(suiteOf(base), undefined, { json: sentinel }),
+      "a mode of the evidence": () => parse(suiteOf(base), undefined, { evidence: sentinel }),
+      "a malformed evidence": () => parse(suiteOf(base), { mode: sentinel }),
+      "an evidence that is not JSON": () => parse(suiteOf(base), sentinel),
+      "a missing occurrence": () =>
+        parse(suiteOf(base), {
+          mode: "production",
+          occurrences: [{ ...occurrence, title: "another", groups: [sentinel] }],
+        }),
+      "an occurrence of another file": () =>
+        parse(suiteOf(base), {
+          mode: "production",
+          occurrences: [{ ...occurrence, file: sentinel, project: sentinel }],
+        }),
+    }
+    for (const [name, run] of Object.entries(invalid)) {
+      assert.throws(
+        run,
+        (error) =>
+          error instanceof Error &&
+          error.message.startsWith("Playwright ") &&
+          error.cause === undefined &&
+          !`${error.message}${error.stack ?? ""}`.includes(sentinel),
+        name
+      )
+    }
+
+    // A report that is accepted may still fail its part: the titles stay in the inventory only.
+    const project: Project = {
+      name: "e2e",
+      runner: "playwright",
+      summary: "",
+      include: [],
+      playwright: { entry: "scripts/other.mts", directory, modes: ["production"] },
+      division: { kind: "shards", total: 1 },
+      needs: { install: true },
+      timeout: 20,
+    }
+    const unit: Unit = { project: "e2e", part: "1/1", files: [`${directory}/seo.spec.ts`], env: {} }
+    const context = unitContext(project, unit, {})
+    const skipped = suiteOf({
+      ...base,
+      status: "skipped",
+      expectedStatus: "skipped",
+      results: [{ status: "skipped", retry: 0 }],
+    })
+    const files = parse(skipped)
+    const report = (documents: PlaywrightEvidenceDocument[]): UnitReport => ({
+      project: "e2e",
+      part: "1/1",
+      exitCode: 1,
+      durationMs: 1,
+      context,
+      files,
+      evidence: { playwright: { documents } },
+    })
+    for (const evidence of [
+      { mode: "production", occurrences: [occurrence] },
+      { mode: "production", occurrences: [] },
+      { mode: sentinel, occurrences: [{ ...occurrence, title: "another", file: sentinel }] },
+    ]) {
+      const own = report([{ mode: "production", evidence }])
+      const problems = unitProblems(
+        { ...unit, files: [occurrence.file] },
+        own,
+        [],
+        project,
+        context
+      )
+      assert.ok(problems.length > 0)
+      const text = renderReport([{ job: "images", units: [own] }], problems)
+      assert.doesNotMatch(`${problems.join("\n")}${text}`, new RegExp(sentinel))
+    }
+  })
+
+  it("says nothing of the texts of a failed run with real Playwright and its own configurations, without launching browsers", () => {
+    const holder = mkdtempSync(join(tmpdir(), "suite-pw-privacy-"))
+    const root = join(holder, "checkout")
+    const web = join(root, "apps/web")
+    const sentinel = "SENTINEL-9e0b17"
+    const write = (file: string, text: string): void => writeFileSync(join(web, file), text)
+    const filesOf = (directory: string): string[] =>
+      readdirSync(directory, { recursive: true, encoding: "utf8" }).sort()
+    const run = (spec: string, reports: string) => {
+      mkdirSync(reports)
+      let printed = ""
+      const diagnostic = openDiagnosticRun({
+        mode: "production",
+        suite: "release",
+        reports,
+        diagnosticsDirectory: join(holder, "diagnostics"),
+        temporaryRoot: holder,
+        githubActions: true,
+        write: (text) => {
+          printed += text
+        },
+      })
+      const env: NodeJS.ProcessEnv = {
+        ...safeEnvironment(process.env),
+        ...diagnostic.env,
+        PORTFOLIO_E2E_MODE: "production",
+        ASTRO_TELEMETRY_DISABLED: "1",
+      }
+      Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
+      const result = spawnSync(
+        process.execPath,
+        ["node_modules/@playwright/test/cli.js", "test", "--project=desktop", spec],
+        { cwd: web, env, stdio: ["ignore", diagnostic.stdout, "ignore"] }
+      )
+      const left = readdirSync(diagnostic.env[RUN_ENV], { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile() && /\/output(?:\/|$)/.test(entry.parentPath))
+        .map((entry) => join(entry.parentPath, entry.name))
+      for (const file of left) {
+        assert.doesNotMatch(file, /trace|error-context|attachments/)
+        assert.doesNotMatch(readFileSync(file, "utf8"), new RegExp(sentinel), file)
+      }
+      diagnostic.close()
+      assert.equal(result.status, 1)
+      assert.doesNotMatch(printed, new RegExp(sentinel))
+      return printed
+    }
+    try {
+      copyCheckout(root)
+      write(
+        "e2e/privacy-fails.spec.ts",
+        `import { writeFileSync } from "node:fs"
+        import { expect, test } from "./playwright-test"
+        console.log("${sentinel}")
+        console.error("${sentinel}")
+        test("fails with the text of a page", async ({}, testInfo) => {
+          console.log("${sentinel}")
+          console.error("${sentinel}")
+          console.log("home JS (gzip): 10 bytes in 1 files")
+          writeFileSync(testInfo.outputPath("left.txt"), "${sentinel}")
+          await testInfo.attach("${sentinel}", { body: "${sentinel}" })
+          expect("${sentinel}").toBe("another text")
+        })
+        test("has no reference", () => {
+          expect("${sentinel}").toMatchSnapshot("reference.txt")
+        })`
+      )
+      write("e2e/privacy-broken.spec.ts", `throw new Error("${sentinel}")`)
+      // It opens a socket where the real specs do, with the longest of their prefixes.
+      const passes = (helpers: string): string =>
+        `import { createServer } from "node:net"
+        import { test } from "${helpers}/playwright-test"
+        import { tempSocket } from "${helpers}/rum-harness"
+        console.log("${sentinel}")
+        test("passes", async () => {
+          const { socket, cleanup } = tempSocket("web-rum-production-")
+          const server = createServer()
+          await new Promise<void>((done, fail) => {
+            server.once("error", fail)
+            server.listen(socket, done)
+          })
+          await new Promise((done) => server.close(done))
+          cleanup()
+        })`
+      write("e2e/privacy-passes.spec.ts", passes("."))
+      write("e2e-content/privacy-passes.spec.ts", passes("../e2e"))
+      write("other.config.ts", `console.log("${sentinel}")\nexport default { testDir: "e2e" }`)
+      const before = filesOf(join(web, "e2e"))
+
+      const reports = join(holder, "reports")
+      const failed = run("privacy-fails", reports)
+      assert.match(failed, /^playwright production desktop chromium failed \d+ms /m)
+      assert.match(failed, / home JS \(gzip\): 10 bytes in 1 files$/m)
+      assert.match(failed, / total=2 passed=0 failed=2 .* end=failed /m)
+      assert.deepEqual(filesOf(join(web, "e2e")), before, "no reference was written")
+      // What the suite checks is still written.
+      assert.deepEqual(filesOf(reports), ["production.evidence", "production.json"])
+      const broken = run("privacy-broken", join(holder, "reports-of-broken"))
+      assert.match(broken, /^playwright production global-error/m)
+
+      // By hand it says the same, also of what is printed while a spec is loaded, takes nothing
+      // of the environment and leaves nothing behind. The root is as long as one of a runner.
+      const inherited = join(holder, "inherited")
+      const short = mkdtempSync(join(tmpdir(), "pw-"))
+      const temporaryRoot = join(short, "r".repeat(Math.max(1, 69 - short.length)))
+      mkdirSync(inherited)
+      mkdirSync(temporaryRoot)
+      const kept = ["production.json", "production.evidence"].map((name) => join(inherited, name))
+      for (const file of kept) writeFileSync(file, "kept")
+      const byHand = (options: string[], status: number): string => {
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          TMPDIR: temporaryRoot,
+          DEBUG: "pw:test*",
+          PW_TEST_REPORTER: "list",
+          PORTFOLIO_E2E_REPORT_DIR: inherited,
+          PORTFOLIO_E2E_MODE: "production",
+          [REPORTS_ENV]: "1",
+          [RUN_ENV]: inherited,
+          [OUTPUT_ENV]: inherited,
+        }
+        Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
+        const result = spawnSync(
+          process.execPath,
+          ["../../scripts/suite-playwright-direct.mts", ...options],
+          { cwd: web, env, encoding: "utf8" }
+        )
+        const text = `${result.stdout}${result.stderr}`
+        assert.equal(result.status, status, text)
+        assert.doesNotMatch(text, new RegExp(sentinel))
+        for (const file of kept) assert.equal(readFileSync(file, "utf8"), "kept")
+        assert.equal(readdirSync(inherited).length, kept.length)
+        assert.deepEqual(
+          readdirSync(temporaryRoot).filter((name) => name.startsWith("portfolio-playwright-")),
+          []
+        )
+        return text
+      }
+      try {
+        const passed = / total=1 passed=1 .* end=passed /
+        const own = ["--project=desktop", "privacy-passes"]
+        assert.match(byHand(own, 0), passed)
+        // The next mode finds the compiled files of the previous one.
+        assert.ok(
+          readdirSync(temporaryRoot).some((name) => name.startsWith("playwright-transform-cache-"))
+        )
+        assert.match(byHand(["-c", "playwright.config.ts", ...own], 0), passed)
+        assert.match(byHand(["--config=playwright.content.config.ts", ...own], 0), passed)
+        assert.match(
+          byHand(["--project=desktop", "privacy-fails"], 1),
+          /^playwright production desktop chromium failed \d+ms /m
+        )
+        assert.match(
+          byHand(["--project=desktop", "privacy-broken"], 1),
+          /^playwright production global-error/m
+        )
+        for (const refused of [["--reporter=list"], ["-c", "other.config.ts"]]) {
+          assert.match(byHand([...refused, ...own], 1), /Playwright was not started: /)
+        }
+      } finally {
+        rmSync(short, { recursive: true, force: true })
+      }
+    } finally {
+      rmSync(holder, { recursive: true, force: true })
+    }
+  })
+
+  it("names a Playwright test by its place in every problem of the inventory", () => {
+    const sentinel = "SENTINEL-77ab10"
+    const file = "apps/web/e2e/theme.spec.ts"
+    const context = makeContext("playwright", [], {
+      mode: "production",
+      project: "desktop",
+      browser: "chromium",
+    })
+    const one = (status: OutcomeStatus, own: ExecutionContext = context, name = file) =>
+      outcome(name, sentinel, status, [sentinel], own)
+    const place = `${file} (mode production, project desktop, browser chromium)`
+    const other = outcome(file, "another", "passed", [], context)
+    const texts = (before: Outcome[], after: Outcome[], removals: RemovalDeclaration[] = []) => {
+      const problems = inventoryProblems(inv(before), inv(after), noExceptions({ removals }))
+      return [
+        ...suiteRun.inventoryProblemText(problems),
+        suiteRun.removedEntriesText(problems),
+      ].join("\n")
+    }
+    const declared = removal(file, sentinel, [sentinel], {
+      runner: "playwright",
+      mode: "production",
+      project: "desktop",
+      browser: "chromium",
+    })
+    const said = {
+      "new-skip": texts([one("passed"), other], [one("skipped"), other]),
+      removed: texts([one("passed"), other], [other]),
+      "unused-removal": texts([other], [other], [declared]),
+      "ambiguous-removal": texts(
+        [one("passed"), one("passed"), other],
+        [one("passed"), other],
+        [declared]
+      ),
+      reversion: [
+        ...exactInventoryProblems(inv([one("passed"), other]), inv([other])),
+        ...exactInventoryProblems(inv([other]), inv([one("passed"), other])),
+        ...exactInventoryProblems(inv([one("passed")]), inv([one("passed"), one("passed")])),
+      ].join("\n"),
+    }
+    for (const [kind, text] of Object.entries(said)) {
+      assert.doesNotMatch(text, new RegExp(sentinel), kind)
+      if (kind === "unused-removal") assert.ok(text.includes(file), text)
+      else assert.ok(text.includes(place), `${kind}: ${text}`)
+    }
+    // What is not of the lists of the repository is not repeated either.
+    const strange = makeContext("playwright", [], { mode: sentinel, project: sentinel })
+    const unknown = texts([one("passed", strange, sentinel), other], [other])
+    assert.doesNotMatch(unknown, new RegExp(sentinel))
+    assert.match(unknown, /unknown file \(mode unknown, project unknown, browser unknown\)/)
+    // The other runners still say the identity, ready to be declared.
+    const node = outcome("scripts/a.test.mts", "a title", "passed", ["a group"], ctx("node"))
+    const named = texts([node, other], [other])
+    assert.match(named, /scripts\/a\.test\.mts no longer runs "a group > a title"/)
+    assert.match(named, /"groups":\["a group"\],"title":"a title"/)
+    assert.equal(compileInventory(reportsOf([one("skipped")]), META).outcomes[0]?.title, sentinel)
+  })
+
+  it("tells nothing that is not validated of the reports that the final job reads", () => {
+    const sentinel = "SENTINEL-08d3f2"
+    const project = PROJECTS.find(({ name }) => name === "e2e")
+    assert.ok(project)
+    const file = "apps/web/e2e/theme.spec.ts"
+    const unit: Unit = { project: "e2e", part: "1/1", files: [file], env: {} }
+    const context = unitContext(project, unit, {})
+    const own = makeContext("playwright", context.environment, {
+      mode: "production",
+      project: "desktop",
+      browser: "chromium",
+    })
+    const job: Job = {
+      name: "images",
+      units: [unit],
+      install: true,
+      docker: true,
+      postgres: false,
+      postgresImage: true,
+      timeout: 20,
+    }
+    const report = (change: object, files: object[]): JobReport =>
+      ({
+        job: "images",
+        units: [
+          { project: "e2e", part: "1/1", exitCode: 0, durationMs: 1, context, files, ...change },
+        ],
+      }) as unknown as JobReport
+    const skipped = outcome(file, sentinel, "skipped", [sentinel], own)
+    const reports: Record<string, JobReport> = {
+      "a skip": report({}, [{ file, durationMs: 1, outcomes: [skipped], failures: [] }]),
+      "a failure": report({}, [
+        {
+          file,
+          durationMs: 1,
+          outcomes: [{ ...skipped, status: "failed" }],
+          failures: [{ name: sentinel, message: sentinel }],
+        },
+      ]),
+      "a file": report({}, [
+        { file: sentinel, durationMs: 1, outcomes: [{ ...skipped, file: sentinel }], failures: [] },
+      ]),
+      "a context": report({ context: { ...context, mode: sentinel } }, []),
+      "an exit code": report({ exitCode: sentinel }, []),
+      "a part": report({ part: sentinel }, []),
+      "a project": report({ project: sentinel }, []),
+      "a job": { ...report({}, []), job: sentinel },
+    }
+    for (const [name, document] of Object.entries(reports)) {
+      const problems = planProblems([job], [document], noExceptions(), [project])
+      assert.ok(problems.length > 0, name)
+      const text = `${problems.join("\n")}\n${renderReport([document], problems)}`
+      assert.doesNotMatch(text, new RegExp(sentinel), name)
+      if (name === "a skip") {
+        assert.match(text, /theme\.spec\.ts \(mode production, project desktop, browser chromium\)/)
+      }
+    }
+    const stale = [{ file, groups: [sentinel], title: sentinel, reason: "a reason" }]
+    assert.doesNotMatch(
+      planProblems([job], [report({}, [])], stale, [project]).join("\n"),
+      new RegExp(sentinel)
+    )
+    // The parser quotes what it reads, and the keys of a context come from the report.
+    const directory = mkdtempSync(join(tmpdir(), "suite-reports-"))
+    try {
+      writeFileSync(join(directory, "images.json"), sentinel)
+      for (const run of [
+        () => suiteRun.readReports(directory),
+        () =>
+          compileInventory(
+            reportsOf([{ ...skipped, context: Object.assign({ [sentinel]: "1" }, own) }]),
+            META
+          ),
+        () =>
+          compileInventory(
+            reportsOf([{ ...skipped, context: { ...own, environment: [[sentinel, "1"]] } }]),
+            META
+          ),
+      ]) {
+        assert.throws(run, (error) => {
+          assert.ok(error instanceof Error)
+          assert.doesNotMatch(error.message, /SENTINEL/)
+          return true
+        })
+      }
+      assert.throws(
+        () => JSON.parse(sentinel) as unknown,
+        (error) => !suiteRun.errorText(error).includes("SENTINEL")
+      )
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("tells nothing of a Playwright report that the suite runner refuses", () => {
+    const holder = mkdtempSync(join(tmpdir(), "suite-refused-report-"))
+    const root = join(holder, "checkout")
+    const inherited = join(holder, "inherited")
+    const temporaryRoot = join(holder, "tmp")
+    const summary = join(holder, "summary")
+    const sentinel = "SENTINEL-c40d8a"
+    try {
+      copyCheckout(root)
+      mkdirSync(inherited)
+      mkdirSync(temporaryRoot)
+      writeFileSync(join(inherited, "production.json"), "kept")
+      // The entry of the release suite, with what Playwright would leave and without starting it.
+      writeFileSync(
+        join(root, "scripts/release-e2e.mts"),
+        `import { mkdtempSync, readdirSync, writeFileSync } from "node:fs"
+        import { join } from "node:path"
+        import { pathToFileURL } from "node:url"
+        import { openDiagnosticRun, REPORTS_ENV, RUN_ENV } from "./suite-playwright-privacy.mts"
+        if (import.meta.url !== pathToFileURL(process.argv[1] ?? "").href) throw new Error("not the program")
+        if (process.argv.length !== 2) throw new Error("unexpected argument")
+        const probe = JSON.parse(process.env.PROBE ?? "{}")
+        const files = readdirSync(join(import.meta.dirname, "../apps/web/e2e")).filter((name) => name.endsWith(".spec.ts"))
+        for (const mode of ["production", "preview", "isolated", "development"]) {
+          // Only one mode is changed: the order in which they are read decides nothing.
+          const change = mode === "production" ? probe : {}
+          const run = openDiagnosticRun({ mode, suite: "release" })
+          if (run.env[REPORTS_ENV] !== "1") throw new Error("no report was asked for")
+          const own = mkdtempSync(join(run.env[RUN_ENV], "portfolio-playwright-"))
+          const test = {
+            projectName: "desktop", status: "expected", expectedStatus: "passed",
+            annotations: [{ type: "portfolio.e2e.effective-browser", description: "chromium" }],
+            results: [{ status: "passed", retry: 0, duration: 1 }],
+            ...change.test,
+          }
+          const suites = files.map((file) => ({ title: file, file, specs: [{ title: change.title ?? "a title", line: 1, tests: [test] }] }))
+          if (change.file) suites[0].file = change.file
+          writeFileSync(join(own, "report.json"), JSON.stringify({ suites, ...change.report }))
+          const occurrences = files.map((file) => ({ file: "apps/web/e2e/" + file, groups: [], title: change.title ?? "a title", project: "desktop", browser: "chromium" }))
+          writeFileSync(join(own, "report.evidence"), JSON.stringify({ mode, occurrences }))
+          run.close()
+        }`
+      )
+      const run = (probe: object) => {
+        rmSync(join(root, "test-reports"), { recursive: true, force: true })
+        writeFileSync(summary, "")
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          GITHUB_ACTIONS: "true",
+          GITHUB_STEP_SUMMARY: summary,
+          PORTFOLIO_DOCKER_CONTEXT: "none",
+          PORTFOLIO_E2E_REPORT_DIR: inherited,
+          PROBE: JSON.stringify(probe),
+          TMPDIR: temporaryRoot,
+        }
+        Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
+        const result = spawnSync(
+          process.execPath,
+          ["scripts/suite-run.mts", "run", "--report", "e2e"],
+          { cwd: root, env, encoding: "utf8" }
+        )
+        assert.deepEqual(readdirSync(inherited), ["production.json"])
+        assert.equal(readFileSync(join(inherited, "production.json"), "utf8"), "kept")
+        return { status: result.status, text: `${result.stdout}${result.stderr}` }
+      }
+      const accepted = run({})
+      assert.equal(accepted.status, 0, accepted.text)
+      const document = JSON.parse(
+        readFileSync(join(root, "test-reports/e2e.json"), "utf8")
+      ) as JobReport
+      const outcomes = document.units.flatMap(({ files }) => files.flatMap((file) => file.outcomes))
+      assert.ok(outcomes.length > 0)
+      assert.ok(outcomes.every(({ title }) => title === "a title"))
+
+      for (const probe of [
+        { report: { suites: [{ title: sentinel, [sentinel]: sentinel }] } },
+        { test: { projectName: sentinel } },
+        { file: `${sentinel}.spec.ts` },
+        { file: `${sentinel.repeat(40)}.spec.ts` },
+        {
+          title: sentinel,
+          test: {
+            status: "unexpected",
+            results: [{ status: "failed", retry: 0, error: { message: sentinel } }],
+          },
+        },
+        { title: sentinel, test: { annotations: [{ type: sentinel, description: sentinel }] } },
+      ]) {
+        const refused = run(probe)
+        assert.notEqual(refused.status, 0)
+        assert.match(refused.text, /^Playwright production/m)
+        assert.doesNotMatch(refused.text, new RegExp(sentinel))
+        assert.equal(readFileSync(summary, "utf8"), "")
+        assert.equal(existsSync(join(root, "test-reports")), false)
+      }
+
+      // A report that is accepted, with a skip that nobody declared: the title is only in it.
+      const skipped = run({
+        title: sentinel,
+        test: {
+          status: "skipped",
+          expectedStatus: "skipped",
+          results: [{ status: "skipped", retry: 0 }],
+        },
+      })
+      assert.equal(skipped.status, 1, skipped.text)
+      const said = `${skipped.text}${readFileSync(summary, "utf8")}`
+      assert.doesNotMatch(said, new RegExp(sentinel))
+      assert.match(
+        said,
+        /^::error::e2e 1\/1: apps\/web\/e2e\/theme\.spec\.ts \(mode production, project desktop, browser chromium\) skipped$/m
+      )
+      assert.ok(readFileSync(join(root, "test-reports/e2e.json"), "utf8").includes(sentinel))
+    } finally {
+      rmSync(holder, { recursive: true, force: true })
     }
   })
 
@@ -3089,12 +3685,15 @@ describe("real runner evidence and stable context dimensions", () => {
       ASTRO_TELEMETRY_DISABLED: "1",
       NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --conditions=development`.trim(),
       PORTFOLIO_SUITE_VITEST_SETUP_EVIDENCE: join(holder, "setup.jsonl"),
-      PORTFOLIO_E2E_REPORT_DIR: holder,
       PORTFOLIO_E2E_MODE: "production",
     }
     Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
-    const run = (cwd: string, args: string[]): string => {
-      const result = spawnSync(process.execPath, args, { cwd, env, encoding: "utf8" })
+    const run = (cwd: string, args: string[], own: NodeJS.ProcessEnv = {}): string => {
+      const result = spawnSync(process.execPath, args, {
+        cwd,
+        env: { ...env, ...own },
+        encoding: "utf8",
+      })
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
       return result.stdout
     }
@@ -3131,10 +3730,23 @@ describe("real runner evidence and stable context dimensions", () => {
         `import { expect, test } from "./playwright-test"
         test("needs no page", () => { expect(1).toBe(1) })`
       )
-      run(join(root, "apps/web"), [
-        "node_modules/@playwright/test/cli.js",
-        ...["test", "--project=desktop", "suite-path-probe"],
-      ])
+      const diagnostic = openDiagnosticRun({
+        mode: "production",
+        suite: "release",
+        reports: holder,
+        diagnosticsDirectory: join(holder, "diagnostics"),
+        temporaryRoot: holder,
+        write: () => {},
+      })
+      run(
+        join(root, "apps/web"),
+        [
+          "node_modules/@playwright/test/cli.js",
+          ...["test", "--project=desktop", "suite-path-probe"],
+        ],
+        diagnostic.env
+      )
+      diagnostic.close()
       assert.deepEqual(JSON.parse(readFileSync(join(holder, "production.evidence"), "utf8")), {
         mode: "production",
         occurrences: [

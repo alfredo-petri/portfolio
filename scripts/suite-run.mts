@@ -34,6 +34,7 @@ import {
 } from "./suite-baseline.mts"
 import { type Needs, readProducer, verifyMeasurements } from "./measurement.mts"
 import { affectedTests, changedFiles, verifyPushCheckout } from "./suite-changes.mts"
+import { playwrightStart } from "./suite-playwright-privacy.mts"
 import {
   classify,
   divide,
@@ -67,6 +68,7 @@ import {
   parsePlaywright,
   parseVitest,
   planProblems,
+  playwrightPlace,
   renderReport,
   unitContext,
   unitProblems,
@@ -337,10 +339,7 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
       outputs.push(existsSync(destination) ? readFileSync(destination, "utf8") : "")
     } else {
       if (!project.playwright) throw new Error(`${project.name} does not say what starts it`)
-      exitCode = await execute([project.playwright.entry], {
-        ...env,
-        PORTFOLIO_E2E_REPORT_DIR: directory,
-      })
+      exitCode = await execute(playwrightStart(project.playwright.entry, directory), env)
     }
     throwIfInterrupted()
     const read = () => (existsSync(output) ? readFileSync(output, "utf8") : undefined)
@@ -415,8 +414,12 @@ const annotate = (problems: readonly string[]): void => {
   }
 }
 
-const errorText = (error: unknown): string => {
-  const text = error instanceof Error ? error.message : String(error)
+export const errorText = (error: unknown): string => {
+  const text = (error instanceof Error ? error.message : String(error)).replaceAll(
+    // The parser quotes what it reads, as an inventory with the titles of Playwright.
+    /(?:Unexpected token|")[^]* is not valid JSON/g,
+    "invalid JSON"
+  )
   return text.trim().length > 0 ? text : "unknown error"
 }
 
@@ -725,12 +728,19 @@ const runPush = async (): Promise<boolean> => {
   return runChangedFiles(changed, true)
 }
 
-const readReports = (directory: string): JobReport[] =>
+export const readReports = (directory: string): JobReport[] =>
   existsSync(directory)
     ? readdirSync(directory, { recursive: true, encoding: "utf8" })
         .filter((name) => name.endsWith(".json"))
         .sort()
-        .map((name) => JSON.parse(readFileSync(join(directory, name), "utf8")) as JobReport)
+        .map((name) => {
+          try {
+            return JSON.parse(readFileSync(join(directory, name), "utf8")) as JobReport
+          } catch {
+            // The parser quotes the text, which may have the one of a page.
+            throw new Error("a report of this run cannot be read as JSON")
+          }
+        })
     : []
 
 // `needs` of the final job: exactly the required ones, and anything but success, a skipped job
@@ -790,11 +800,13 @@ export const contextRuleFor = (context: {
 }
 
 const identityLabel = (problem: InventoryProblem): string =>
+  playwrightPlace(problem) ??
   `${problem.file} ${[...problem.groups, problem.title].join(" > ")}${problem.context.variant ? ` (variant ${problem.context.variant})` : ""}${problem.context.mode ? ` (mode ${problem.context.mode}, project ${problem.context.project ?? "?"})` : ""}${problem.context.slice ? ` (slice ${problem.context.slice})` : ""}`
 
 export const inventoryProblemText = (problems: readonly InventoryProblem[]): string[] =>
   problems.map((problem) => {
     const label = identityLabel(problem)
+    const place = playwrightPlace(problem)
     if (problem.kind === "expired-removal") {
       return `removal declaration for ${label} is already in the base; an old authorization cannot be reused for a new removal`
     }
@@ -805,14 +817,19 @@ export const inventoryProblemText = (problems: readonly InventoryProblem[]): str
       return `removal declaration for ${label} cannot target homonyms while ${problem.count} occurrence(s) still remain; remove all declared occurrences or keep the test`
     }
     if (problem.kind === "new-skip") {
+      if (place !== undefined) {
+        return `${place} has ${problem.count} test(s) skipped/todo without being skipped at the base; a new skip or todo does not count as executed`
+      }
       return `${problem.file} skipped/todo "${[...problem.groups, problem.title].join(" > ")}" without being skipped at the base; a new skip or todo does not count as executed`
     }
+    if (place !== undefined) return `${place} no longer runs ${problem.count} test(s)`
     return `${problem.file} no longer runs "${[...problem.groups, problem.title].join(" > ")}" (${problem.count} occurrence(s), ${problem.context.runner})`
   })
 
-const removedEntriesText = (problems: readonly InventoryProblem[]): string => {
-  const entries = problems
-    .filter(({ kind }) => kind === "removed" || kind === "ambiguous-removal")
+export const removedEntriesText = (problems: readonly InventoryProblem[]): string => {
+  const removed = problems.filter(({ kind }) => kind === "removed" || kind === "ambiguous-removal")
+  const entries = removed
+    .filter((problem) => playwrightPlace(problem) === undefined)
     .map((problem) => {
       const context = contextRuleFor(problem.context)
       return JSON.stringify({
@@ -823,9 +840,14 @@ const removedEntriesText = (problems: readonly InventoryProblem[]): string => {
         reason: "",
       })
     })
-  return entries.length === 0
-    ? ""
-    : ` If they were removed on purpose, declare them with a reason in "removals" of ${EXCEPTIONS_FILE}: ${entries.join(", ")}`
+  if (removed.length === 0) return ""
+  const declare = ` If they were removed on purpose, declare them with a reason in "removals" of ${EXCEPTIONS_FILE}`
+  // The identities of Playwright are read where they are kept, and never printed.
+  const kept =
+    entries.length < removed.length
+      ? "; copy the identities of the Playwright tests from the inventory of the base"
+      : ""
+  return `${declare}${kept}${entries.length > 0 ? `: ${entries.join(", ")}` : ""}`
 }
 
 const printPlan = (jobs: readonly Job[]): void => {
@@ -1019,7 +1041,7 @@ const main = async (args: string[]): Promise<boolean> => {
         mkdirSync(join(ROOT, INVENTORY), { recursive: true })
         writeFileSync(join(ROOT, INVENTORY, "inventory.json"), `${JSON.stringify(inventory)}\n`)
       }
-      const text = [renderReport(reports, problems), measured].filter(Boolean).join("\n\n")
+      const text = [renderReport(reports, problems, plan()), measured].filter(Boolean).join("\n\n")
       console.log(text)
       summarize(text)
       annotate(problems)
@@ -1060,7 +1082,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
       console.error(error.message)
       process.exitCode = 128 + (osConstants.signals[error.signal] ?? 0)
     } else {
-      console.error(error instanceof Error ? error.message : error)
+      console.error(errorText(error))
       process.exitCode = 2
     }
   }

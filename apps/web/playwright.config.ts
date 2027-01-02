@@ -1,24 +1,12 @@
-import { fileURLToPath } from "node:url"
-
 import { defineConfig, devices } from "@playwright/test"
+
+import { privacyOptions } from "../../scripts/suite-playwright-privacy.mts"
 
 /** Runs against the release images behind the test Nginx, supplied by scripts/release-e2e.mts. */
 const baseURL = process.env.PORTFOLIO_E2E_BASE_URL ?? "https://127.0.0.1:8443"
 
-const ciReporters = process.env.CI ? [["github"] as const] : []
-// One file per run of the release suite, which starts Playwright once per mode.
-const reportDirectory = process.env.PORTFOLIO_E2E_REPORT_DIR
-const jsonReporters = reportDirectory
-  ? [
-      [
-        "json",
-        { outputFile: `${reportDirectory}/${process.env.PORTFOLIO_E2E_MODE ?? "local"}.json` },
-      ] as const,
-    ]
-  : []
-const evidenceReporter = fileURLToPath(
-  new URL("../../scripts/suite-playwright-reporter.mts", import.meta.url)
-)
+// Reporters and artifacts that never carry the texts of the pages, also of a failure.
+const { use, ...privacy } = privacyOptions()
 
 export default defineConfig({
   testDir: "e2e",
@@ -26,8 +14,8 @@ export default defineConfig({
   forbidOnly: Boolean(process.env.CI),
   // Fail without retries so a real browser or harness failure is never hidden.
   retries: 0,
-  reporter: [...ciReporters, ["list"], ...jsonReporters, [evidenceReporter]],
-  use: { baseURL, ignoreHTTPSErrors: true, trace: "retain-on-failure" },
+  ...privacy,
+  use: { baseURL, ignoreHTTPSErrors: true, ...use },
   projects: [
     {
       name: "desktop",
