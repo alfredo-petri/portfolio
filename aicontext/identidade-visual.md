@@ -64,7 +64,7 @@ Paradas em 0%, 60% e 100%.
 
 ## Tipografia
 
-**Geist Sans** para tudo; **Geist Mono** para código, etiquetas técnicas e caminhos como `alfredo-petri / portfolio`. Ambas são livres (licença OFL). Sem Geist disponível, usar a fonte do sistema, nunca outra família decorativa.
+**Geist Sans** para tudo; **Geist Mono** para código, etiquetas técnicas e caminhos como `alfredo-petri / portfolio`. Ambas são livres (licença OFL) e servidas pelo próprio site, nas páginas provisórias e nas em Astro. Fora dele, distribuir a fonte sempre com a licença. Sem Geist disponível, usar a fonte do sistema, nunca outra família decorativa.
 
 | Nível | Tamanho | Peso | Espaço entre letras |
 | --- | --- | --- | --- |
@@ -77,7 +77,7 @@ Paradas em 0%, 60% e 100%.
 | Leitura longa (Sobre, artigos) | 17 px, entrelinha 1,75 | 400 | 0 |
 | Etiqueta em Mono | 12 px | 400 | 0 |
 
-Títulos curtos, alinhados à esquerda, em caixa normal. Sem caixa alta em frases, itálico decorativo, texto com contorno ou gradiente. Linhas de leitura com até cerca de 72 caracteres.
+Títulos curtos, alinhados à esquerda, em caixa normal. Sem caixa alta em frases, itálico decorativo, texto com contorno ou gradiente. Linhas de leitura com cerca de 75 a 85 caracteres, a medida da coluna de 648 px de Sobre. No código, a largura das colunas de texto é em `rem`, não em `ch`: `ch` é a largura do zero da fonte em uso, e o da Geist é mais largo. Em `ch`, a mesma coluna passaria de 648 para 792 px só por trocar a fonte.
 
 ## Forma e espaço
 
@@ -185,7 +185,6 @@ Frases curtas, concretas e na primeira pessoa quando couber. Mostrar o problema,
 
 ## Pendências conhecidas
 
-- **Fonte no site publicado:** as páginas provisórias citam a Geist, mas não a carregam; sem ela instalada, a pessoa vê a fonte do sistema. As páginas em Astro já a hospedam.
 - **Tons neutros:** texto de apoio, card e borda têm valores um pouco diferentes entre as páginas provisórias e as em Astro. Os da tabela são os publicados e devem prevalecer na unificação.
 - **Botão primário em código:** o componente `Button` das páginas em Astro ainda usa ciano com texto branco (2,4:1). Trocar pela cor do texto, como no site publicado, antes do primeiro uso.
 - **Capas de GitHub e LinkedIn:** os enquadramentos foram aprovados antes da retirada dos pontos. Refazer sem eles, com prévia, antes de aplicar.

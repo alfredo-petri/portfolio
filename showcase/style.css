@@ -299,7 +299,7 @@ main:focus {
   display: flex;
   flex: 1 1 auto;
   flex-wrap: wrap;
-  column-gap: 1.25rem;
+  column-gap: min(1.25rem, 4vw);
 }
 
 .site-header nav a {
@@ -329,14 +329,14 @@ main:focus {
 }
 
 h1 {
-  max-width: 20ch;
+  max-width: min(45rem, 16.875rem + 36vw);
   font-size: clamp(2.125rem, 1.5rem + 3.2vw, 4rem);
   line-height: 1.06;
   letter-spacing: -0.045em;
 }
 
 .lead {
-  max-width: 62ch;
+  max-width: 42.625rem;
   margin-top: 1.25rem;
   color: var(--muted-foreground);
   font-size: clamp(1.0625rem, 1rem + 0.35vw, 1.25rem);
@@ -368,12 +368,12 @@ h1 {
 
 .section-head p {
   flex-basis: 100%;
-  max-width: 62ch;
+  max-width: 34.875rem;
   color: var(--muted-foreground);
 }
 
 .section > p {
-  max-width: 68ch;
+  max-width: 38.25rem;
 }
 
 .section > p + p,
@@ -512,7 +512,7 @@ h1 {
 /* Reading column */
 
 .prose {
-  max-width: 72ch;
+  max-width: 40.5rem;
   font-size: 1.0625rem;
   line-height: 1.75;
 }
@@ -604,7 +604,7 @@ main[data-page="contact"] + footer {
 }
 
 .talk > p {
-  max-width: 62ch;
+  max-width: 42.625rem;
   color: var(--muted-foreground);
   font-size: clamp(1.0625rem, 1rem + 0.35vw, 1.25rem);
 }
@@ -819,7 +819,8 @@ footer a:hover {
 
 /*
  * Small screens crop the sides: the box ratio sets the visible width, in viewBox units, and the
- * offset sets where it starts. Every summit and reflection stays inside.
+ * offset sets where it starts. The main summits and the reflections stay inside; in Projects, a
+ * smaller summit is left out.
  */
 
 .alpine-scene {

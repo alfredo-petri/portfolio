@@ -83,7 +83,7 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 
 | ID | Requisito | Teste |
 | --- | --- | --- |
-| RS1 | Sobre exige perfil com `biography` não vazia. Foto com descrição localizada, especialidades, credenciais e links profissionais autorizados para a página são opcionais. Texto em `prose`, coluna de leitura de até 72 caracteres. | DOM, navegador |
+| RS1 | Sobre exige perfil com `biography` não vazia. Foto com descrição localizada, especialidades, credenciais e links profissionais autorizados para a página são opcionais. Texto em `prose`, coluna de leitura de 648 px (`40.5rem`), cerca de 75 a 85 caracteres por linha com a Geist. | DOM, navegador |
 | RE1 | Experiência lista os itens do mais recente ao mais antigo. Ordem: fim, com atual antes de qualquer data; depois início; desempate pelo ID crescente. Só ano vale como janeiro para comparar com ano e mês. Mostra organização, cargo, período, resumo, resultados e tecnologias. Âncora igual ao ID nos dois idiomas. | DOM, navegador |
 | RE2 | O período usa `AAAA` ou `AAAA-MM`; sem fim (`null`), mostra "atual". O fim não pode ser anterior ao início, comparado na precisão comum aos dois, e nenhum pode estar depois do mês do build. `<time datetime>` leva o valor exato do arquivo; "atual" não usa `<time>`. | Node, DOM, navegador |
 
@@ -228,7 +228,7 @@ A [validação editorial](#insumos-para-publicação) precede a inclusão no rep
 
 O proprietário autorizou publicar já, só na Vercel, uma versão estática provisória de Home, Sobre, Experiência, Projetos e Contato, com o conteúdo aprovado nos dois idiomas. Ela sai antes do aceite e das medições das páginas definitivas, que continuam obrigatórios para as páginas em Astro.
 
-- **Como sai:** o comando de build da Vercel roda `showcase/build.mjs` depois do Astro e substitui apenas os dez HTML e `sitemap-0.xml`, acrescentando a folha de estilo. Mantém 404, demais arquivos, `robots.txt`, redirecionamentos e os [caminhos registrados](#rotas-e-urls), sem blog. Prévia não é indexada.
+- **Como sai:** o comando de build da Vercel roda `showcase/build.mjs` depois do Astro e substitui apenas os dez HTML e `sitemap-0.xml`, acrescentando a folha de estilo e as fontes da marca. Mantém 404, demais arquivos, `robots.txt`, redirecionamentos e os [caminhos registrados](#rotas-e-urls), sem blog. Prévia não é indexada.
 - **O que não muda:** build do Astro, `apps/web/content/`, imagens Docker, CI e suas medições. Nenhuma evidência destas páginas vale como aceite das definitivas.
 - **Interface:** textos próprios nos dois idiomas, fora dos catálogos do Astro. O tema segue o sistema, inclusive sem JavaScript; até a [entrega visual](#entregas-visuais-e-transição), um `<select>` nativo opcional guarda outra escolha no navegador, na chave `theme`. Projetos não tem filtro nesta versão, e nenhuma das dez páginas tem RUM.
 - **Alcance:** enquanto durar, RG4, RG6, RG7, RP2, RP3, RN5, RN6 e a composição das páginas não se aplicam a esses dez HTML. As demais regras continuam valendo, inclusive privacidade e [autorização editorial por item e idioma](#insumos-para-publicação).
@@ -540,6 +540,8 @@ Decisões do proprietário sobre a emenda visual da mesma data, já incorporadas
 | Contato com `h1` grande, cena no meio e lista de links | Opção A · Horizonte: pergunta em destaque, canais em blocos e cena no fim |
 | Sobre sem cena | Sobre com cena própria |
 | Marcos nas cenas, destacados uma vez na Home | Cenas sem marcos e sem animação |
+
+**Ajuste técnico, na mesma data:** a coluna de leitura de Sobre (RS1) passa de até 72 caracteres para 648 px (`40.5rem`), a largura já publicada, para a entrada da Geist não mudar o visual. São cerca de 75 a 85 caracteres por linha.
 
 ### Conteúdo versionado
 
@@ -864,7 +866,7 @@ Separar as naturezas por arquivo e distribuir a prova pelas fatias que entregam 
 | CA-06 | Build Node: Home e Contato sob demanda, inclusive Contato sem canais nem formulário respondendo `404`; no padrão, Home estática e Contato apenas com canais. Com formulário desligado, comparar todas as estáticas comuns: HTML igual, salvo metadados de versão e indexação. Ligá-lo sem canais só pode acrescentar o link de Contato ao menu dessas páginas no idioma habilitado. Provar o [isolamento das variantes](#variantes-de-ca-06-ca-19-e-ca-40) | RN1, RC1, RH3, RG2 | P4i, P4l | Node, Docker, navegador |
 | CA-07 | Página sob demanda expõe versão, SHA e canonical do descritor, sem `noindex`, com o ambiente de execução limpo | RN2, RX1 | P4i | Docker |
 | CA-08 | P4d: título sem perfil, apresentação com a cena alpina sem exigir biografia ou especialidades, ordem e limites de RH1 apenas com itens do idioma, contato ao final quando disponível. P4k: 0, 1 e 4 artigos exibem respectivamente 0, 1 e 3; canal ausente, lento e com erro: `200` sem a seção em até 2 s | RG7, RH1, RH2, RA7 | P4d, P4k | Node, navegador |
-| CA-09 | Sobre sem biografia: `404`; com biografia, funciona sem opcionais. Conferir foto com alt local, medida de leitura e links profissionais só no idioma autorizado, independentes dos canais. Experiência: só itens do idioma, `404` sem nenhum, ordem, período aberto, só ano, `datetime` exato, âncoras iguais para o mesmo ID. Marcos não substituem datas ou resultados | RS1, RE1, RE2, RG5 | P4b | DOM, navegador |
+| CA-09 | Sobre sem biografia: `404`; com biografia, funciona sem opcionais. Conferir foto com alt local, a medida de leitura de RS1 e links profissionais só no idioma autorizado, independentes dos canais. Experiência: só itens do idioma, `404` sem nenhum, ordem, período aberto, só ano, `datetime` exato, âncoras iguais para o mesmo ID. Marcos não substituem datas ou resultados | RS1, RE1, RE2, RG5 | P4b | DOM, navegador |
 | CA-10 | Projetos: `links: {}` sem botões vazios, destaque conforme `featured`, filtro com e sem resultado, tecnologia inválida, sem JavaScript, itens só no outro idioma com e sem página neste. Arte não oculta filtros nem altera a grade | RP1, RP2, RP3, RP4 | P4c | DOM, navegador |
 | CA-11 | **Rascunho nunca aparece.** Usar sentinelas fictícias distintas em rascunho, revisão, aprovado, nova revisão ainda não publicada, tradução pendente e artigo retirado, inclusive em SEO e alt. Nenhuma aparece em artigo, lista, busca, filtro, Home, feed, sitemap, alternates, dados estruturados, erro, log ou resposta do canal. Conferir também a versão publicada esperada | RB1, RB2, RB9, RD8, RX1, RX3, RX4, RX5 | P4g, P4j, P4k, P4m | banco, navegador |
 | CA-12 | Intercalar outro artigo. Atualizar só em `pt-BR` preserva posição e início e muda `updatedAt`. Retirar remove a publicação; republicar o mesmo artigo, idioma e slug com nova revisão aprovada, mesmo de conteúdo idêntico, gera novas datas e o traz à frente sem trocar o GUID. Inglês intacto. Cruzar porta, artigo, lista, Home, JSON-LD, RSS e sitemap (`lastmod`); testar empate e precisão do cursor. Medir [prazos inclusive para termos](#visibilidade-de-ca-12) | RB1, RB3, RB5, RB8, RX3, RX4, RX5 | P4g, P4q, P4j, P4k, P4n, P4p | Node, banco, navegador |
