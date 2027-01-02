@@ -35,7 +35,8 @@ describe.each([
     description: "Personal technical portfolio",
     ogLocale: "en_US",
     ogAlternate: "pt_BR",
-    switchTo: ["/pt-br", "Português", "pt-BR"],
+    switchTo: ["/pt-br", "PT-BR: Português (Brasil)", "pt-BR"],
+    themeSwitch: "Dark mode",
     skip: "Skip to content",
   },
   {
@@ -46,12 +47,24 @@ describe.each([
     description: "Portfolio técnico pessoal",
     ogLocale: "pt_BR",
     ogAlternate: "en_US",
-    switchTo: ["/", "English", "en"],
+    switchTo: ["/", "EN: English", "en"],
+    themeSwitch: "Modo escuro",
     skip: "Pular para o conteúdo",
   },
 ])(
   "home $path",
-  ({ page, path, lang, canonical, description, ogLocale, ogAlternate, switchTo, skip }) => {
+  ({
+    page,
+    path,
+    lang,
+    canonical,
+    description,
+    ogLocale,
+    ogAlternate,
+    switchTo,
+    themeSwitch,
+    skip,
+  }) => {
     it("declares language, title, description and canonical of its locale", async () => {
       const document = await renderPage(page, path)
       expect(document.documentElement.lang).toBe(lang)
@@ -80,7 +93,7 @@ describe.each([
       const document = await renderPage(page, path)
       const [href, name, hreflang] = switchTo
       const link = [...document.querySelectorAll("header a[hreflang]")].find(
-        (anchor) => anchor.textContent?.trim() === name
+        (anchor) => anchor.getAttribute("aria-label") === name
       )
       expect(link?.getAttribute("href")).toBe(href)
       expect(link?.getAttribute("hreflang")).toBe(hreflang)
@@ -104,12 +117,30 @@ describe.each([
       }
     })
 
-    it("renders the theme menu button as the only island", async () => {
+    it("renders the theme switch as the only island", async () => {
       const document = await renderPage(page, path)
       expect(document.querySelectorAll("astro-island")).toHaveLength(1)
       expect(document.querySelector("astro-island")?.getAttribute("component-export")).toBe(
         "ThemeToggle"
       )
+    })
+
+    it("serves the switch as the only button, inside what is hidden without JavaScript", async () => {
+      const document = await renderPage(page, path)
+      // The head script finds it with the same attributes.
+      const controls = [...document.querySelectorAll("[data-theme-controls] button")]
+      expect(controls).toHaveLength(document.querySelectorAll("button").length)
+      expect(
+        controls.map((control) =>
+          ["role", "aria-label", "aria-checked"].map((name) => control.getAttribute(name))
+        )
+      ).toEqual([["switch", themeSwitch, "false"]])
+    })
+
+    it("names the site in the footer and not in the header", async () => {
+      const document = await renderPage(page, path)
+      expect(document.querySelector("footer")?.textContent).toContain("Alfredo Petri")
+      expect(document.querySelector("header")?.textContent).not.toContain("Alfredo")
     })
 
     it("exposes the deployed version", async () => {

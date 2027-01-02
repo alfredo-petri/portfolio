@@ -1,7 +1,7 @@
 ---
 import type { LanguageTarget } from "@/i18n/language-target"
 import { t } from "@/i18n/messages"
-import type { Locale } from "@/i18n/routes"
+import { type Locale, LOCALES } from "@/i18n/routes"
 
 interface Props {
   locale: Locale
@@ -11,16 +11,38 @@ interface Props {
 }
 
 const { locale, target, describedBy } = Astro.props
-const LABELS = { home: "language.switchToHome", blog: "language.switchToBlog" } as const
-const label = target.exit ? LABELS[target.exit] : "language.switchTo"
+const EXITS = { home: "language.switchToHome", blog: "language.switchToBlog" } as const
+const code = target.locale.toUpperCase()
+const language = t(locale, "language.switchTo")
+const text = target.exit ? `${code}: ${t(locale, EXITS[target.exit])}` : code
+const name = target.exit ? `${text}, ${language}` : `${code}: ${language}`
+// The link is taller than the rail and has no background: only its touch area goes past it.
 ---
 
-<a
-  href={target.href}
-  hreflang={target.locale}
-  lang={target.locale}
-  aria-describedby={describedBy}
-  class="text-muted-foreground hover:text-foreground rounded-md px-2 py-1 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
+<div
+  role="group"
+  aria-label={t(locale, "language.label")}
+  class="bg-muted text-foreground border-muted-foreground my-2 flex min-h-7 min-w-0 items-center rounded-[0.875rem] border text-[0.8125rem] leading-tight"
 >
-  {t(locale, label)}
-</a>
+  {LOCALES.map((option) =>
+    option === target.locale ? (
+      <a
+        href={target.href}
+        hreflang={target.locale}
+        lang={target.locale}
+        aria-label={name}
+        aria-describedby={describedBy}
+        class="-my-2.25 flex min-h-11 min-w-11 items-center justify-center rounded-[1.375rem] px-2.5 py-2.25 text-center wrap-anywhere underline underline-offset-4 hover:decoration-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-foreground"
+      >
+        {text}
+      </a>
+    ) : (
+      <span
+        aria-current="true"
+        class="bg-foreground text-background flex min-w-11 shrink-0 items-center justify-center self-stretch rounded-[0.8125rem] px-2.5 font-semibold whitespace-nowrap outline outline-transparent"
+      >
+        {option.toUpperCase()}
+      </span>
+    )
+  )}
+</div>
