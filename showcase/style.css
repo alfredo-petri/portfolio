@@ -728,7 +728,7 @@ footer a:hover {
 
 /*
  * Small screens crop the sides: the box ratio sets the visible width, in viewBox units, and the
- * offset sets where it starts. Every waypoint and reflection stays inside.
+ * offset sets where it starts. Every summit and reflection stays inside.
  */
 
 .alpine-scene {
@@ -751,19 +751,24 @@ footer a:hover {
   --alpine-crop-width: 1206;
 }
 
+.alpine-scene[data-scene="about"] {
+  --alpine-crop-start: 226;
+  --alpine-crop-width: 1130;
+}
+
 .alpine-scene[data-scene="experience"] {
   --alpine-crop-start: 31;
-  --alpine-crop-width: 1048;
+  --alpine-crop-width: 1095;
 }
 
 .alpine-scene[data-scene="projects"] {
-  --alpine-crop-start: 336;
-  --alpine-crop-width: 774;
+  --alpine-crop-start: 130;
+  --alpine-crop-width: 1130;
 }
 
 .alpine-scene[data-scene="contact"] {
   --alpine-crop-start: 74;
-  --alpine-crop-width: 1188;
+  --alpine-crop-width: 1250;
 }
 
 /* Wider screens show the whole drawing: large on Home, discreet on the inner pages. */
@@ -812,8 +817,6 @@ footer a:hover {
   --alpine-shared-3: var(--alpine-day, #1d5074) var(--alpine-night, #123856);
   --alpine-shared-4: var(--alpine-day, #092641) var(--alpine-night, #07182d);
   --alpine-shared-5: var(--alpine-day, #143858) var(--alpine-night, #0b203b);
-  --alpine-shared-6: var(--alpine-day, #ffffff) var(--alpine-night, #082f4e);
-  --alpine-shared-7: var(--alpine-day, #0083a9) var(--alpine-night, #47ebff);
 }
 
 .alpine-scene[data-scene="home"] {
@@ -840,6 +843,43 @@ footer a:hover {
   --alpine-home-21: var(--alpine-day, #98dce7) var(--alpine-night, #4c94b3);
   --alpine-home-22: var(--alpine-day, #cef6fa) var(--alpine-night, #99d7ef);
   --alpine-home-23: var(--alpine-day, #fff0cb) var(--alpine-night, #bbeaff);
+}
+
+.alpine-scene[data-scene="about"] {
+  --alpine-about-1: var(--alpine-day, #ffe0b2) var(--alpine-night, #f5fdff);
+  --alpine-about-2: var(--alpine-day, #fff1da) var(--alpine-night, #cdedff);
+  --alpine-about-3: var(--alpine-day, #ffffff) var(--alpine-night, #86b8df);
+  --alpine-about-4: var(--alpine-day, #ffecd3) var(--alpine-night, #b4d6f4);
+  --alpine-about-5: var(--alpine-day, #e2eff8) var(--alpine-night, #6fa3d3);
+  --alpine-about-6: var(--alpine-day, #bcdaed) var(--alpine-night, #3d6a98);
+  --alpine-about-7: var(--alpine-day, #4f83ac) var(--alpine-night, #315d88);
+  --alpine-about-8: var(--alpine-day, #2c648f) var(--alpine-night, #1a3d66);
+  --alpine-about-9: var(--alpine-day, #1a4b73) var(--alpine-night, #0e264a);
+  --alpine-about-10: var(--alpine-day, #103754) var(--alpine-night, #0c1c38);
+  --alpine-about-11: var(--alpine-day, #fff6e8) var(--alpine-night, #e0f4ff);
+  --alpine-about-12: var(--alpine-day, #edf6fc) var(--alpine-night, #a9d6f6);
+  --alpine-about-13: var(--alpine-day, #c6dff0) var(--alpine-night, #659bcc);
+  --alpine-about-14: var(--alpine-day, #8cb8d5) var(--alpine-night, #41709f);
+  --alpine-about-15: var(--alpine-day, #c9e1f0) var(--alpine-night, #9ccbee);
+  --alpine-about-16: var(--alpine-day, #92bad8) var(--alpine-night, #5f93c8);
+  --alpine-about-17: var(--alpine-day, #5f95bd) var(--alpine-night, #37699d);
+  --alpine-about-18: var(--alpine-day, #3a6f97) var(--alpine-night, #1f4570);
+  --alpine-about-19: var(--alpine-day, #fff4e0) var(--alpine-night, #8fbfe0);
+  --alpine-about-20: var(--alpine-day, #ffedca) var(--alpine-night, #cdeaff);
+  --alpine-about-21: var(--alpine-day, #fffdf8) var(--alpine-night, #78abd3);
+  --alpine-about-22: var(--alpine-day, #3a86ae) var(--alpine-night, #14375a);
+  --alpine-about-23: var(--alpine-day, #62b4cf) var(--alpine-night, #28658c);
+  --alpine-about-24: var(--alpine-day, #a3e0ea) var(--alpine-night, #559dbb);
+  --alpine-about-25: var(--alpine-day, #d3f7fa) var(--alpine-night, #9cd9f0);
+  --alpine-about-26: var(--alpine-day, #dbe9f3) var(--alpine-night, #1b3157);
+  --alpine-about-27: var(--alpine-day, #abcde2) var(--alpine-night, #244a72);
+  --alpine-about-28: var(--alpine-day, #93bfd9) var(--alpine-night, #305e86);
+  --alpine-about-29: var(--alpine-day, #c5e0f0) var(--alpine-night, #467fb0);
+  --alpine-about-30: var(--alpine-day, #76aaca) var(--alpine-night, #37739a);
+  --alpine-about-31: var(--alpine-day, #a3c8df) var(--alpine-night, #3c6c9a);
+  --alpine-about-32: var(--alpine-day, #578eb5) var(--alpine-night, #2b5586);
+  --alpine-about-33: var(--alpine-day, #38739c) var(--alpine-night, #204677);
+  --alpine-about-34: var(--alpine-day, #fff3d6) var(--alpine-night, #c4ecff);
 }
 
 .alpine-scene[data-scene="experience"] {
@@ -959,32 +999,6 @@ footer a:hover {
   --alpine-contact-40: var(--alpine-day, #bfe7f2) var(--alpine-night, #87bcde);
   --alpine-contact-41: var(--alpine-day, #ffbd94) var(--alpine-night, #99bdff);
   --alpine-contact-42: var(--alpine-day, #13395e) var(--alpine-night, #102948);
-}
-
-/* The Home waypoints light up once, from the valley to the summit, in 1.4s. */
-
-@media (prefers-reduced-motion: no-preference) {
-  [data-scene="home"] .alpine-marker {
-    animation: alpine-marker 500ms ease-out backwards;
-  }
-
-  [data-scene="home"] .alpine-marker + .alpine-marker {
-    animation-delay: 300ms;
-  }
-
-  [data-scene="home"] .alpine-marker + .alpine-marker + .alpine-marker {
-    animation-delay: 600ms;
-  }
-
-  [data-scene="home"] .alpine-marker + .alpine-marker + .alpine-marker + .alpine-marker {
-    animation-delay: 900ms;
-  }
-}
-
-@keyframes alpine-marker {
-  from {
-    opacity: 0.2;
-  }
 }
 
 @media print {
