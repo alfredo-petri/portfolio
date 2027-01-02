@@ -1,7 +1,14 @@
+## 2027-01-02 — Páginas em Astro nas versões de PR e P4d em dois PRs (Spec 005)
+
+- **Lista explícita de rotas (decisão do proprietário):** a vitrine cobria as dez rotas também nas versões de PR, e uma página nova só seria vista na troca. Agora cada fatia acrescenta as suas a uma [lista](modulos/portfolio.md#páginas-provisórias-na-vercel), que só vale em `VERCEL_ENV=preview`. Exigir também o número do PR foi rejeitado: o primeiro envio costuma vir antes da abertura, e a versão sairia sem a página.
+- **Ausência vale como produção:** um ambiente que não se identifica recebe a vitrine completa. O erro possível é não ver a página, e não publicá-la antes da hora.
+- **P4d em dois PRs (decisão do proprietário):** [as páginas primeiro, a troca depois](../specs/005-site-publico.md#dois-prs-da-p4d). Reverter a troca não desfaz as páginas.
+- **Coluna de Sobre em 648 px (confirmado pelo proprietário):** a emenda da P4b dizia até 72ch, medida anterior à Geist. Vale RS1.
+
 ## 2026-12-31 — Diagnóstico do Playwright sem texto das páginas (Spec 005, CA-48, P4b)
 
-- **Só linhas refeitas são publicadas:** a mensagem de erro, o trace, a captura e o JSON do Playwright citam a página. A CI passa a publicar apenas arquivo, linha, modo, projeto, navegador, resultado e duração, com valores de listas fechadas. Filtrar a saída foi rejeitado: um filtro só tira o que alguém previu.
-- **Consequência:** uma falha na CI diz onde, e não o que foi lido. Para ver o valor, é preciso repetir o caso localmente. Trace e captura deixam de existir, também à mão.
+- **Só linhas refeitas são publicadas:** a mensagem de erro, o trace, a captura e o JSON do Playwright citam a página. A CI passa a publicar apenas arquivo, linha, modo, projeto, navegador, resultado e duração e, na falha, rota, idioma, tema e motivo, com valores de listas fechadas. Filtrar a saída foi rejeitado: um filtro só tira o que alguém previu.
+- **Consequência:** uma falha na CI diz onde e de que tipo, e não o que foi lido. Para ver o valor, é preciso repetir o caso localmente. Trace e captura deixam de existir, também à mão.
 - **Títulos dos testes preservados:** eles identificam cada caso no inventário, e trocá-los por hash quebraria a comparação com a base. Em vez disso, um teste proíbe texto da página no nome.
 - **Relatório recusado inteiro:** o executor confere os nomes antes de gravar. Trocar só o título recusado foi rejeitado: a identidade mudaria no inventário e o job poderia passar. O custo é ficar sem o relatório daquele job até o nome ser corrigido.
 - **Log de Vitest e Node filtrado por linha:** aqui se perderia diagnóstico demais refazendo tudo, como no Playwright, e guardar o log até o fim o perderia num job cancelado. Só a linha com texto de página sai, e o reconhecimento pende para tirar a mais. É uma segunda barreira: os testes que leem os arquivos já não escrevem o valor.
@@ -11,8 +18,8 @@
 
 ## 2026-12-31 — Analisador de HTML no build da web (Spec 005, P4b)
 
-- **`parse5` 8.0.1 como dependência de desenvolvimento da web:** o build confere os textos de SEO no HTML gerado e insere nele o script do RUM. Com expressão regular, um `<h1>` ou `</head>` escrito numa descrição reprovava página certa ou punha o script dentro de um atributo. O `parse5` lê como o navegador e dá a posição de cada tag. É exato, só em `devDependencies`, e não vai para o navegador nem para o runtime.
-- **Custo:** cerca de 860 KB em disco com `entities`, sua única dependência. Os dois já estavam no lockfile como opcionais e deixam de ser. O pnpm também uniu `tldts-core` 7.4.2 à 7.6.10, que já estava lá e atende ao `^7.4.2` de `tldts`. Nenhum pacote novo entrou.
+- **`parse5` 8.0.1 como dependência de desenvolvimento da web (aprovado pelo proprietário):** o build confere os textos de SEO no HTML gerado e insere nele o script do RUM. Com expressão regular, um `<h1>` ou `</head>` escrito numa descrição reprovava página certa ou punha o script dentro de um atributo. O `parse5` lê como o navegador e dá a posição de cada tag. É exato, só em `devDependencies`, e não vai para o navegador nem para o runtime.
+- **Custo:** cerca de 860 KB em disco com `entities`, sua única dependência. Os dois já estavam no lockfile como opcionais e deixam de ser. O pnpm também uniu `tldts-core` 7.4.2 à 7.6.10, que já estava lá e atende ao `^7.4.2` de `tldts`. Nenhum pacote novo entrou (aceito pelo proprietário).
 - **Alternativas rejeitadas:** `happy-dom`, que não dá posições e pediria analisar a página de novo a cada `</head>`; e um analisador próprio, que seria nosso para manter.
 
 ## 2026-12-31 — Propriedade repetida no conteúdo versionado (Spec 005, RG4, P4b)
