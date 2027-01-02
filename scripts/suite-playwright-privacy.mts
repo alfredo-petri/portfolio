@@ -40,6 +40,33 @@ const FAILURES: readonly string[] = ["failed", "timedOut", "interrupted"]
 const END_STATUSES = ["passed", "failed", "timedout", "interrupted"]
 // Same value as in apps/web/e2e/playwright-proof.ts.
 const BROWSER_ANNOTATION = "portfolio.e2e.effective-browser"
+const PAGE_ANNOTATION = "portfolio.e2e.page"
+// Where a test failed, by the words that `describePage` of that file gives. The routes are the ones of
+// apps/web/src/i18n/routes.ts, and any other page, as the one that is not found, is "other".
+const ROUTES = [
+  ...["/", "/about", "/experience", "/projects", "/blog", "/contact"],
+  ...["/pt-br", "/pt-br/sobre", "/pt-br/experiencia", "/pt-br/projetos", "/pt-br/blog"],
+  ...["/pt-br/contato", "other"],
+]
+const LANGUAGES = ["en", "pt-BR"]
+const THEMES = ["light", "dark"]
+// Why it failed: the assertion, by its name, or the kind of the error. The message has what was read of the page, so
+// it is only matched with these, and never repeated.
+const ASSERTIONS = [
+  ...["toBe", "toBeCloseTo", "toBeDefined", "toBeFalsy", "toBeGreaterThan"],
+  ...["toBeGreaterThanOrEqual", "toBeInstanceOf", "toBeLessThan", "toBeLessThanOrEqual"],
+  ...["toBeNaN", "toBeNull", "toBeTruthy", "toBeUndefined", "toContain", "toContainEqual"],
+  ...["toEqual", "toHaveLength", "toHaveProperty", "toMatch", "toMatchObject", "toPass"],
+  ...["toStrictEqual", "toThrow", "toBeAttached", "toBeChecked", "toBeDisabled", "toBeEditable"],
+  ...["toBeEmpty", "toBeEnabled", "toBeFocused", "toBeHidden", "toBeInViewport", "toBeOK"],
+  ...["toBeVisible", "toContainText", "toHaveAccessibleDescription", "toHaveAccessibleName"],
+  ...["toHaveAttribute", "toHaveClass", "toHaveCount", "toHaveCSS", "toHaveId"],
+  ...["toHaveJSProperty", "toHaveRole", "toHaveText", "toHaveTitle", "toHaveURL", "toHaveValue"],
+]
+const REASONS = [
+  ...ASSERTIONS.flatMap((name) => [name, `not.${name}`]),
+  ...["timeout", "network", "strict-mode", "closed", "other"],
+]
 // The lines that the specs print about the JavaScript budgets, told again by their numbers only.
 const BUDGETS = [
   {
@@ -204,6 +231,25 @@ const sourceFiles = (): string[] =>
 export const knownProject = (name: unknown): string => oneOf(PROJECTS, name) ?? "unknown project"
 export const knownSource = (file: unknown): string => oneOf(sourceFiles(), file) ?? "unknown file"
 
+const COLORS = new RegExp(`${String.fromCharCode(27)}\\[[\\d;]*m`, "g")
+const ASSERTION = /\bexpect(?:\.\w+)?\([^()\n]*\)((?:\.(?:not|resolves|rejects))*)\.(\w+)\(/
+const KINDS = [
+  ["closed", /\bTarget (?:page, context or browser has been|closed)/],
+  ["network", /\b(?:net::ERR_|NS_ERROR_)/],
+  ["strict-mode", /\bstrict mode violation\b/],
+  ["timeout", /\bTest timeout of \d+ms exceeded\b|\bTimeout \d+ms exceeded\b/],
+] as const
+
+// Returns a constant of the lists, never a part of the message.
+const reasonOf = (status: unknown, message: unknown): string => {
+  if (status === "timedOut") return "timeout"
+  const text = typeof message === "string" ? message.replaceAll(COLORS, "") : ""
+  const [, modifiers = "", name] = ASSERTION.exec(text) ?? []
+  const assertion = oneOf(ASSERTIONS, name)
+  if (assertion) return modifiers.includes(".not") ? `not.${assertion}` : assertion
+  return KINDS.find(([, pattern]) => pattern.test(text))?.[0] ?? "other"
+}
+
 const renderer = (mode: unknown, annotate: boolean) => {
   const name = oneOf(MODES, mode) ?? "local"
   const files = sourceFiles()
@@ -235,9 +281,17 @@ const renderer = (mode: unknown, annotate: boolean) => {
       const line =
         `playwright ${name} ${project} ${browser} ${status} ${duration}ms ` +
         `${test?.short ?? "unknown-location"}${at ? ` at ${at.full}` : ""}`
-      if (!annotate || !FAILURES.includes(status)) return [line]
+      if (!FAILURES.includes(status)) return [line]
+      const words = typeof record.page === "string" ? record.page.split(" ") : []
+      const why = [
+        `route=${oneOf(ROUTES, words[0]) ?? "unknown"}`,
+        `language=${oneOf(LANGUAGES, words[1]) ?? "unknown"}`,
+        `theme=${oneOf(THEMES, words[2]) ?? "unknown"}`,
+        `reason=${oneOf(REASONS, record.reason) ?? "unknown"}`,
+      ].join(" ")
+      if (!annotate) return [`${line} ${why}`]
       const where = test ? ` file=${test.file},line=${test.line}` : ""
-      return [line, `::error${where}::Playwright ${status} (${name} ${project})`]
+      return [`${line} ${why}`, `::error${where}::Playwright ${status} (${name} ${project}) ${why}`]
     }
     if (record.kind === "error") {
       errors += 1
@@ -397,7 +451,7 @@ type ReportedTest = {
   annotations?: readonly { type?: string; description?: string }[]
   parent?: { project?: () => { name?: string } | undefined }
 }
-// The message is there, and is never read.
+// The message is there, and only `reasonOf` reads it.
 type ReportedError = { message?: string; location?: Location }
 type ReportedResult = {
   status?: string
@@ -445,6 +499,8 @@ export default class SafeReporter {
       status: result.status,
       durationMs: Math.round(result.duration ?? 0),
       at: located(failed?.location),
+      page: test.annotations?.find(({ type }) => type === PAGE_ANNOTATION)?.description,
+      reason: reasonOf(result.status, (failed ?? result.errors?.[0])?.message),
     })
   }
 

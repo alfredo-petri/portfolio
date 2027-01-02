@@ -17,7 +17,12 @@ import { after, describe, it } from "node:test"
 import { pathToFileURL } from "node:url"
 import { inspect } from "node:util"
 
-import { PLAYWRIGHT_EFFECTIVE_BROWSER_ANNOTATION } from "../apps/web/e2e/playwright-proof.ts"
+import {
+  describePage,
+  PLAYWRIGHT_EFFECTIVE_BROWSER_ANNOTATION,
+  PLAYWRIGHT_PAGE_ANNOTATION,
+} from "../apps/web/e2e/playwright-proof.ts"
+import { LOCALES, localizePath, ROUTE_IDS } from "../apps/web/src/i18n/routes.ts"
 import { runDirect } from "./suite-playwright-direct.mts"
 import SafeReporter, {
   openDiagnosticRun,
@@ -38,6 +43,8 @@ const SENTINEL = "SENTINEL-7d1f3a"
 const SPEC = "apps/web/e2e/theme.spec.ts"
 const HELPER = "apps/web/e2e/fixtures.ts"
 
+const UNKNOWN = "route=unknown language=unknown theme=unknown"
+
 const created: string[] = []
 const temporary = (): string => {
   const directory = mkdtempSync(join(tmpdir(), "privacy-test-"))
@@ -48,11 +55,12 @@ after(() => {
   for (const directory of created) rmSync(directory, { recursive: true, force: true })
 })
 
-const hostileTest = (project = "desktop", browser = "chromium") => ({
+const hostileTest = (project = "desktop", browser = "chromium", page: string = SENTINEL) => ({
   title: SENTINEL,
   location: { file: join(ROOT, SPEC), line: 12, column: 3 },
   annotations: [
     { type: PLAYWRIGHT_EFFECTIVE_BROWSER_ANNOTATION, description: browser },
+    { type: PLAYWRIGHT_PAGE_ANNOTATION, description: page },
     { type: SENTINEL, description: SENTINEL },
   ],
   parent: { title: SENTINEL, project: () => ({ name: project }) },
@@ -338,14 +346,14 @@ describe("diagnosis of a Playwright run", () => {
       assert.doesNotMatch(text, new RegExp(SENTINEL))
       const at = `${SPEC}:12 at ${HELPER}:20:5`
       for (const line of [
-        `playwright production desktop chromium failed 1234ms ${at}`,
-        `playwright production webkit-rum webkit timedOut 30000ms ${at}`,
+        `playwright production desktop chromium failed 1234ms ${at} ${UNKNOWN} reason=other`,
+        `playwright production webkit-rum webkit timedOut 30000ms ${at} ${UNKNOWN} reason=timeout`,
         `playwright production mobile chromium passed 7ms ${SPEC}:12`,
         `playwright production tablet chromium skipped 0ms ${SPEC}:12`,
         `playwright production global-error at ${HELPER}:20:5`,
         "playwright production global-error",
-        `::error file=${SPEC},line=12::Playwright failed (production desktop)`,
-        `::error file=${SPEC},line=12::Playwright timedOut (production webkit-rum)`,
+        `::error file=${SPEC},line=12::Playwright failed (production desktop) ${UNKNOWN} reason=other`,
+        `::error file=${SPEC},line=12::Playwright timedOut (production webkit-rum) ${UNKNOWN} reason=timeout`,
         `::error file=${HELPER},line=20::Playwright global error (production)`,
         "::error::Playwright global error (production)",
       ]) {
@@ -356,6 +364,76 @@ describe("diagnosis of a Playwright run", () => {
         /^playwright production total=4 passed=1 failed=1 timedOut=1 skipped=1 interrupted=0 errors=2 end=failed elapsed=\d+ms$/m
       )
     }
+  })
+
+  it("tells the route, the language and the theme of the page that failed", () => {
+    const { run, printed } = open()
+    const reporter = reporterFor(run)
+    const pages = [
+      ...ROUTE_IDS.flatMap((id) => LOCALES.map((locale) => [localizePath(id, locale), locale])),
+      ["/missing-page", "en"],
+    ] as const
+    for (const [route = "", language = ""] of pages) {
+      for (const theme of ["light", "dark"]) {
+        const url = `https://127.0.0.1:8443${route}?a=${SENTINEL}#${SENTINEL}`
+        const page = describePage({ url, language, theme })
+        reporter.onTestEnd(hostileTest("desktop", "chromium", page), hostileResult("failed"))
+        const known = route === "/missing-page" ? "other" : route
+        assert.equal(page, `${known} ${language} ${theme}`)
+      }
+    }
+    for (const [url, language, theme] of [
+      [`https://example.com/${SENTINEL}`, SENTINEL, SENTINEL],
+      [SENTINEL, "", ""],
+    ] as const) {
+      const page = describePage({ url, language, theme })
+      assert.doesNotMatch(page, new RegExp(SENTINEL))
+      reporter.onTestEnd(hostileTest("desktop", "chromium", page), hostileResult("failed"))
+    }
+    run.close()
+    assert.doesNotMatch(printed(), new RegExp(SENTINEL))
+    for (const [route, language] of pages.slice(0, -1)) {
+      const line = ` route=${route} language=${language} theme=light reason=other\n`
+      assert.ok(printed().includes(line), line)
+    }
+    for (const line of [
+      "route=/pt-br/sobre language=pt-BR theme=dark",
+      "route=/contact language=en theme=light",
+      "route=other language=en theme=dark",
+      "route=other language=unknown theme=unknown",
+      UNKNOWN,
+    ]) {
+      assert.ok(printed().includes(` ${line} reason=other\n`), line)
+    }
+  })
+
+  it("tells the kind of a failure, and nothing of its message", () => {
+    const reasonOf = (message: string, status = "failed"): string | undefined => {
+      const { run, printed } = open()
+      const error = { ...hostileError(), message }
+      reporterFor(run).onTestEnd(hostileTest(), { ...hostileResult(status), error })
+      run.close()
+      assert.doesNotMatch(printed(), new RegExp(SENTINEL))
+      return / reason=(\S+)$/m.exec(printed())?.[1]
+    }
+    const colors = "\u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22m"
+    for (const [message, reason] of [
+      [`Error: ${colors}toBe\u001b[2m(\u001b[22mexpected\u001b[2m)\u001b[22m\n${SENTINEL}`, "toBe"],
+      [`Error: ${SENTINEL}\n\nexpect(received).toEqual(expected) // deep equality`, "toEqual"],
+      [`Error: expect(locator).not.toHaveText(expected) failed\n${SENTINEL}`, "not.toHaveText"],
+      [`Error: expect(page).toHaveURL(expected) failed\nTimeout: 5000ms`, "toHaveURL"],
+      [`Error: expect(received).to${SENTINEL}(expected)`, "other"],
+      [`Error: page.goto: net::ERR_CONNECTION_REFUSED at https://a/${SENTINEL}`, "network"],
+      [`Error: locator.click: strict mode violation: ${SENTINEL}`, "strict-mode"],
+      [`TimeoutError: locator.click: Timeout 5000ms exceeded.\n${SENTINEL}`, "timeout"],
+      ["Error: page.evaluate: Target page, context or browser has been closed", "closed"],
+      [`TypeError: ${SENTINEL}`, "other"],
+    ] as const) {
+      assert.equal(reasonOf(message), reason, reason)
+    }
+    assert.equal(reasonOf("Test timeout of 30000ms exceeded.", "timedOut"), "timeout")
+    // The ones that passed have no failure to explain.
+    assert.equal(reasonOf(SENTINEL, "passed"), undefined)
   })
 
   it("writes no annotation outside GitHub Actions", () => {
@@ -378,6 +456,8 @@ describe("diagnosis of a Playwright run", () => {
       durationMs: SENTINEL,
       test: { file: `${SPEC}\n::add-mask::${SENTINEL}`, line: 1, column: 1 },
       at: { file: SPEC, line: `1${SENTINEL}`, column: 1 },
+      page: `/${SENTINEL} ${SENTINEL} ${SENTINEL}`,
+      reason: `toBe ${SENTINEL}`,
       title: SENTINEL,
     }
     writeSync(
@@ -404,10 +484,13 @@ describe("diagnosis of a Playwright run", () => {
       assert.doesNotMatch(text, new RegExp(`${SENTINEL}|add-mask|xxxx`))
       assert.match(
         text,
-        /^playwright production unknown unknown failed \?ms unknown-location$/m,
+        /^playwright production unknown unknown failed \?ms unknown-location route=unknown language=unknown theme=unknown reason=unknown$/m,
         text
       )
-      assert.match(text, /^::error::Playwright failed \(production unknown\)$/m)
+      assert.match(
+        text,
+        /^::error::Playwright failed \(production unknown\) route=unknown language=unknown theme=unknown reason=unknown$/m
+      )
       assert.match(text, / total=2 passed=0 failed=2 .* end=missing /m)
     }
   })
