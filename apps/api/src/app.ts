@@ -2,6 +2,7 @@ import Fastify, { LogController, type FastifyInstance } from "fastify"
 
 import { normalizeRoute, SpanStatusCode, startServerSpan } from "@portfolio/telemetry"
 
+import { registerAdminContextRoutes } from "./access/admin-context-routes.ts"
 import { registerAuthRoutes } from "./auth/routes.ts"
 import { registerContactAdminRoutes } from "./contact/admin-routes.ts"
 import { registerContactRateLimit } from "./contact/rate-limit.ts"
@@ -72,6 +73,7 @@ export const buildApp = async (context: ApiContext): Promise<FastifyInstance> =>
   registerErrorHandling(app)
   await registerContactRateLimit(app, context)
   registerAdminScope(app, context.config.webOrigins, (scope) => {
+    registerAdminContextRoutes(scope, context)
     registerContactAdminRoutes(scope, context)
   })
   registerHealthRoutes(app, context)

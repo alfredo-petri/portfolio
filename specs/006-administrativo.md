@@ -1,6 +1,6 @@
 # 006 — Administrativo (P5)
 
-**Em revisão técnica.** Base: `origin/main` em `194ae9d98bab86864c0f05bbebd039ed7e90bb45` (P4r, #47). Em 31/12/2026, o plano inicial foi aprovado apenas para P5a–c e P5i.1. O desenvolvimento dessas fatias depende da revisão e integração das specs 006 e 007 e deve respeitar as dependências de cada entrega. As demais linhas do plano continuam propostas. A ativação exige decisão separada e o formulário público continua sujeito às condições de D3. A aprovação não autoriza gastos nem permissões adicionais. “Vigente” identifica uma regra já aprovada; “na base” indica o que existe nesse SHA.
+**Plano inicial aprovado para P5a–c e P5i.1; P5a em implementação, sem aceite.** Base da proposta: `origin/main` em `194ae9d98bab86864c0f05bbebd039ed7e90bb45` (P4r, #47). O plano foi aprovado em 31/12/2026, e as specs 006 e 007 estão integradas na `main`. O desenvolvimento dessas fatias deve respeitar as dependências de cada entrega. As demais linhas do plano continuam propostas. A ativação exige decisão separada e o formulário público continua sujeito às condições de D3. A aprovação não autoriza gastos nem permissões adicionais. “Vigente” identifica uma regra já aprovada; “na base” indica o que existe nesse SHA.
 
 **Primeiro resultado:** uma pessoa autorizada entra com GitHub, abre a caixa no seu idioma e lê uma mensagem completa, inclusive quando o idioma da mensagem difere do da interface. Comprovar isso antes de ligar o formulário público. Entregar essa leitura sem depender do CMS, da nova identidade visual, do fim da P4 ou da P6.
 

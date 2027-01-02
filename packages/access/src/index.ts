@@ -1,3 +1,4 @@
+export { projectAdminCapabilities, type AdminCapability } from "./admin-capabilities.ts"
 export {
   decide,
   type AccessAction,
@@ -9,3 +10,9 @@ export {
   type Role,
 } from "./policy.ts"
 export { createAccessPolicy, type AccessPolicy, type GrantReader } from "./ports.ts"
+export {
+  readAdminContext,
+  type AdminContextPorts,
+  type ReadAdminContextQuery,
+  type ReadAdminContextResult,
+} from "./read-admin-context.ts"

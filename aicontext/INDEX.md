@@ -31,6 +31,8 @@ Abra os guias **Geral** e apenas os assuntos pertinentes. Caminhos relativos a `
 | Implementar API, autorização e worker (implementada no PR #3) | [Spec 003](../specs/003-api-worker.md) | Contato, contratos, plano, decisões e tarefas concluídas |
 | Implementar infraestrutura, entrega e operação (aprovada na Round 15, em implementação; P3q cobre R2, GFS, config/ e verificação) | [Spec 004](../specs/004-infraestrutura.md) | Topologia, configuração, deploy, backup local/R2, GFS, telemetria (incluindo RUM no navegador), corte e matriz de testes |
 | Construir o site público (aprovada, em implementação) | [Spec 005](../specs/005-site-publico.md) | Páginas, blog, contato, mídia, renderização, SEO, dados e fatias |
+| Construir o administrativo (plano aprovado só para P5a–c e P5i.1) | [Spec 006](../specs/006-administrativo.md) | Experiência privada, políticas, contratos, fatias e aceite |
+| Expor o MCP remoto (plano aprovado só para P6a–d) | [Spec 007](../specs/007-mcp.md) | Autorização OAuth, consulta da eliminação, borda e provas |
 | Registrar conhecimento | [Onde salvar](#onde-salvar) | Classificação |
 | Criar ou revisar textos | [Como documentar](#como-documentar) | Manutenção e cadastro |
 | Redigir a primeira entrada | [Modelo](#modelo-de-guia) e [exemplos](#exemplos) | Estrutura mínima |
