@@ -1,0 +1,23 @@
+---
+import "./landscape.css"
+
+import ContactScene from "./ContactScene.astro"
+import ExperienceScene from "./ExperienceScene.astro"
+import HomeScene from "./HomeScene.astro"
+import ProjectsScene from "./ProjectsScene.astro"
+
+interface Props {
+  /** Use it once per page: the IDs inside each drawing are fixed. */
+  scene: "home" | "experience" | "projects" | "contact"
+}
+
+const SCENES = {
+  home: HomeScene,
+  experience: ExperienceScene,
+  projects: ProjectsScene,
+  contact: ContactScene,
+}
+const Scene = SCENES[Astro.props.scene]
+---
+
+<Scene />

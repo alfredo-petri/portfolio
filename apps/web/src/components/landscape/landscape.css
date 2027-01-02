@@ -1,0 +1,273 @@
+/*
+ * Needs a centered parent inside an inline-size container as wide as the page. Without the
+ * container, `cqw` counts the scrollbar and the drawing can overflow.
+ *
+ * Small screens crop the sides: the box ratio sets the visible width, in viewBox units, and the
+ * offset sets where it starts. Every waypoint and reflection stays inside.
+ */
+
+.alpine-scene {
+  display: block;
+  width: 100cqw;
+  max-width: none;
+  height: auto;
+  margin-top: 1rem;
+  margin-left: calc(50% - 50cqw);
+  aspect-ratio: var(--alpine-crop-width) / 480;
+  pointer-events: none;
+}
+
+.alpine-scene > g {
+  transform: translateX(calc(-1px * var(--alpine-crop-start)));
+}
+
+.alpine-scene[data-scene="home"] {
+  --alpine-crop-start: 10;
+  --alpine-crop-width: 1206;
+}
+
+.alpine-scene[data-scene="experience"] {
+  --alpine-crop-start: 31;
+  --alpine-crop-width: 1048;
+}
+
+.alpine-scene[data-scene="projects"] {
+  --alpine-crop-start: 336;
+  --alpine-crop-width: 774;
+}
+
+.alpine-scene[data-scene="contact"] {
+  --alpine-crop-start: 74;
+  --alpine-crop-width: 1188;
+}
+
+/* Wider screens show the whole drawing: large on Home, discreet on the inner pages. */
+
+@media (min-width: 30rem) {
+  .alpine-scene {
+    width: 100%;
+    max-width: 40rem;
+    margin-left: auto;
+    aspect-ratio: 3 / 1;
+  }
+
+  .alpine-scene > g {
+    transform: none;
+  }
+
+  .alpine-scene[data-scene="home"] {
+    width: min(100cqw, 1440px);
+    max-width: none;
+    margin-left: calc(50% - min(50cqw, 720px));
+  }
+}
+
+/*
+ * Each color is a day and night pair. The active side is `initial`, which selects its fallback.
+ * The theme script sets `.dark` and always marks the preference. Without the mark, because scripts
+ * are off or that one never ran, the drawing follows the system, like the page tokens.
+ */
+
+.alpine-scene {
+  --alpine-day: initial;
+  --alpine-night: ;
+}
+
+.dark .alpine-scene {
+  --alpine-day: ;
+  --alpine-night: initial;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme-preference]) .alpine-scene {
+    --alpine-day: ;
+    --alpine-night: initial;
+  }
+}
+
+.alpine-scene {
+  --alpine-shared-1: var(--alpine-day, #2a5e87) var(--alpine-night, #1a3561);
+  --alpine-shared-2: var(--alpine-day, #0f3252) var(--alpine-night, #0b1b37);
+  --alpine-shared-3: var(--alpine-day, #1d5074) var(--alpine-night, #123856);
+  --alpine-shared-4: var(--alpine-day, #092641) var(--alpine-night, #07182d);
+  --alpine-shared-5: var(--alpine-day, #143858) var(--alpine-night, #0b203b);
+  --alpine-shared-6: var(--alpine-day, #ffffff) var(--alpine-night, #082f4e);
+  --alpine-shared-7: var(--alpine-day, #0083a9) var(--alpine-night, #47ebff);
+}
+
+.alpine-scene[data-scene="home"] {
+  --alpine-home-1: var(--alpine-day, #ffbc7a) var(--alpine-night, #f6fdff);
+  --alpine-home-2: var(--alpine-day, #ffd39b) var(--alpine-night, #d9f3ff);
+  --alpine-home-3: var(--alpine-day, #ffedcc) var(--alpine-night, #a3d3ef);
+  --alpine-home-4: var(--alpine-day, #fffdf5) var(--alpine-night, #77aed3);
+  --alpine-home-5: var(--alpine-day, #fff8eb) var(--alpine-night, #84bedc);
+  --alpine-home-6: var(--alpine-day, #fff2d8) var(--alpine-night, #c4e3f8);
+  --alpine-home-7: var(--alpine-day, #fffefa) var(--alpine-night, #86bad5);
+  --alpine-home-8: var(--alpine-day, #ffc99b) var(--alpine-night, #bfddff);
+  --alpine-home-9: var(--alpine-day, #ffedce) var(--alpine-night, #7fb6e2);
+  --alpine-home-10: var(--alpine-day, #e5f4fb) var(--alpine-night, #75acda);
+  --alpine-home-11: var(--alpine-day, #c4e0ef) var(--alpine-night, #457dac);
+  --alpine-home-12: var(--alpine-day, #153e62) var(--alpine-night, #102948);
+  --alpine-home-13: var(--alpine-day, #d5e7f1) var(--alpine-night, #192e51);
+  --alpine-home-14: var(--alpine-day, #a0c6de) var(--alpine-night, #23426a);
+  --alpine-home-15: var(--alpine-day, #93bed7) var(--alpine-night, #30577e);
+  --alpine-home-16: var(--alpine-day, #72a7c7) var(--alpine-night, #3a7194);
+  --alpine-home-17: var(--alpine-day, #568db4) var(--alpine-night, #2b5586);
+  --alpine-home-18: var(--alpine-day, #37729b) var(--alpine-night, #204677);
+  --alpine-home-19: var(--alpine-day, #28618b) var(--alpine-night, #0c2445);
+  --alpine-home-20: var(--alpine-day, #489dc0) var(--alpine-night, #205880);
+  --alpine-home-21: var(--alpine-day, #98dce7) var(--alpine-night, #4c94b3);
+  --alpine-home-22: var(--alpine-day, #cef6fa) var(--alpine-night, #99d7ef);
+  --alpine-home-23: var(--alpine-day, #fff0cb) var(--alpine-night, #bbeaff);
+}
+
+.alpine-scene[data-scene="experience"] {
+  --alpine-experience-1: var(--alpine-day, #c6e1f2) var(--alpine-night, #f3fdff);
+  --alpine-experience-2: var(--alpine-day, #eff9ff) var(--alpine-night, #c8eaff);
+  --alpine-experience-3: var(--alpine-day, #ffffff) var(--alpine-night, #94c2ee);
+  --alpine-experience-4: var(--alpine-day, #deeffb) var(--alpine-night, #aac9ef);
+  --alpine-experience-5: var(--alpine-day, #cce5f6) var(--alpine-night, #5f90c6);
+  --alpine-experience-6: var(--alpine-day, #b1d6ed) var(--alpine-night, #355886);
+  --alpine-experience-7: var(--alpine-day, #5384ad) var(--alpine-night, #355f8a);
+  --alpine-experience-8: var(--alpine-day, #275f8c) var(--alpine-night, #17375e);
+  --alpine-experience-9: var(--alpine-day, #164971) var(--alpine-night, #0e264c);
+  --alpine-experience-10: var(--alpine-day, #103754) var(--alpine-night, #0c1c38);
+  --alpine-experience-11: var(--alpine-day, #ffffff) var(--alpine-night, #f4fdff);
+  --alpine-experience-12: var(--alpine-day, #f9fdff) var(--alpine-night, #d6f1ff);
+  --alpine-experience-13: var(--alpine-day, #f0f9ff) var(--alpine-night, #a5d7ff);
+  --alpine-experience-14: var(--alpine-day, #daeeff) var(--alpine-night, #82b5e2);
+  --alpine-experience-15: var(--alpine-day, #bddcef) var(--alpine-night, #5894cc);
+  --alpine-experience-16: var(--alpine-day, #87b5d3) var(--alpine-night, #4576ab);
+  --alpine-experience-17: var(--alpine-day, #d5edfa) var(--alpine-night, #c0e8ff);
+  --alpine-experience-18: var(--alpine-day, #a7d1ed) var(--alpine-night, #73ade0);
+  --alpine-experience-19: var(--alpine-day, #85b2d5) var(--alpine-night, #517fbb);
+  --alpine-experience-20: var(--alpine-day, #689dc3) var(--alpine-night, #356ba1);
+  --alpine-experience-21: var(--alpine-day, #4c86b0) var(--alpine-night, #29558d);
+  --alpine-experience-22: var(--alpine-day, #366990) var(--alpine-night, #1e436f);
+  --alpine-experience-23: var(--alpine-day, #e8f5ff) var(--alpine-night, #71a2d4);
+  --alpine-experience-24: var(--alpine-day, #ffffff) var(--alpine-night, #c9edff);
+  --alpine-experience-25: var(--alpine-day, #eaf8ff) var(--alpine-night, #68a0ca);
+  --alpine-experience-26: var(--alpine-day, #d6eafa) var(--alpine-night, #1f3b62);
+  --alpine-experience-27: var(--alpine-day, #a1d2ed) var(--alpine-night, #26557d);
+  --alpine-experience-28: var(--alpine-day, #89bfdc) var(--alpine-night, #32658e);
+  --alpine-experience-29: var(--alpine-day, #c3e1f6) var(--alpine-night, #4c8bbd);
+  --alpine-experience-30: var(--alpine-day, #72aacb) var(--alpine-night, #4181a6);
+  --alpine-experience-31: var(--alpine-day, #588fb6) var(--alpine-night, #2b5586);
+  --alpine-experience-32: var(--alpine-day, #39769d) var(--alpine-night, #204677);
+}
+
+.alpine-scene[data-scene="projects"] {
+  --alpine-projects-1: var(--alpine-day, #b3d2e9) var(--alpine-night, #97b0cc);
+  --alpine-projects-2: var(--alpine-day, #b2cde2) var(--alpine-night, #7698ba);
+  --alpine-projects-3: var(--alpine-day, #a9c2d4) var(--alpine-night, #5c81ac);
+  --alpine-projects-4: var(--alpine-day, #a5c1d9) var(--alpine-night, #6485ac);
+  --alpine-projects-5: var(--alpine-day, #8eb1cd) var(--alpine-night, #39628a);
+  --alpine-projects-6: var(--alpine-day, #749ebd) var(--alpine-night, #224268);
+  --alpine-projects-7: var(--alpine-day, #5983a7) var(--alpine-night, #335b82);
+  --alpine-projects-8: var(--alpine-day, #30618a) var(--alpine-night, #1f3d62);
+  --alpine-projects-9: var(--alpine-day, #174369) var(--alpine-night, #0f274a);
+  --alpine-projects-10: var(--alpine-day, #113553) var(--alpine-night, #0a1b34);
+  --alpine-projects-11: var(--alpine-day, #ffd6ba) var(--alpine-night, #fafbff);
+  --alpine-projects-12: var(--alpine-day, #fce0c1) var(--alpine-night, #dbecff);
+  --alpine-projects-13: var(--alpine-day, #f8ebd3) var(--alpine-night, #abd6ff);
+  --alpine-projects-14: var(--alpine-day, #e8e3e3) var(--alpine-night, #89b6e1);
+  --alpine-projects-15: var(--alpine-day, #bfd1e4) var(--alpine-night, #578abd);
+  --alpine-projects-16: var(--alpine-day, #85aac9) var(--alpine-night, #446b9a);
+  --alpine-projects-17: var(--alpine-day, #ebbeaa) var(--alpine-night, #c3e5ff);
+  --alpine-projects-18: var(--alpine-day, #d5c7b7) var(--alpine-night, #8abcea);
+  --alpine-projects-19: var(--alpine-day, #c4afa7) var(--alpine-night, #628fc5);
+  --alpine-projects-20: var(--alpine-day, #afa0a0) var(--alpine-night, #4671a4);
+  --alpine-projects-21: var(--alpine-day, #848aa2) var(--alpine-night, #2f5485);
+  --alpine-projects-22: var(--alpine-day, #4c759a) var(--alpine-night, #1f426a);
+  --alpine-projects-23: var(--alpine-day, #d4e6f4) var(--alpine-night, #507caa);
+  --alpine-projects-24: var(--alpine-day, #f9efeb) var(--alpine-night, #9bbfe2);
+  --alpine-projects-25: var(--alpine-day, #f5e6d7) var(--alpine-night, #98bce3);
+  --alpine-projects-26: var(--alpine-day, #d4e5f3) var(--alpine-night, #1f355b);
+  --alpine-projects-27: var(--alpine-day, #a2c6e2) var(--alpine-night, #2b4d76);
+  --alpine-projects-28: var(--alpine-day, #8ab3d0) var(--alpine-night, #315682);
+  --alpine-projects-29: var(--alpine-day, #afcee5) var(--alpine-night, #3e6e9f);
+  --alpine-projects-30: var(--alpine-day, #709ec0) var(--alpine-night, #3b6a93);
+  --alpine-projects-31: var(--alpine-day, #4d7ba3) var(--alpine-night, #214674);
+  --alpine-projects-32: var(--alpine-day, #32658d) var(--alpine-night, #193a64);
+  --alpine-projects-33: var(--alpine-day, #0f3252) var(--alpine-night, #0a1932);
+  --alpine-projects-34: var(--alpine-day, #b7cfe1) var(--alpine-night, #5580b0);
+  --alpine-projects-35: var(--alpine-day, #1b486d) var(--alpine-night, #0f2c49);
+  --alpine-projects-36: var(--alpine-day, #143b60) var(--alpine-night, #102948);
+}
+
+.alpine-scene[data-scene="contact"] {
+  --alpine-contact-1: var(--alpine-day, #a2c4e0) var(--alpine-night, #43699c);
+  --alpine-contact-2: var(--alpine-day, #79a5c7) var(--alpine-night, #2a4d7b);
+  --alpine-contact-3: var(--alpine-day, #5989ac) var(--alpine-night, #284570);
+  --alpine-contact-4: var(--alpine-day, #7097b9) var(--alpine-night, #23476f);
+  --alpine-contact-5: var(--alpine-day, #5481a7) var(--alpine-night, #163752);
+  --alpine-contact-6: var(--alpine-day, #3c6b90) var(--alpine-night, #112d4d);
+  --alpine-contact-7: var(--alpine-day, #5f82a2) var(--alpine-night, #32577a);
+  --alpine-contact-8: var(--alpine-day, #396389) var(--alpine-night, #274365);
+  --alpine-contact-9: var(--alpine-day, #183e61) var(--alpine-night, #102848);
+  --alpine-contact-10: var(--alpine-day, #113353) var(--alpine-night, #091b31);
+  --alpine-contact-11: var(--alpine-day, #ffb07a) var(--alpine-night, #fffaff);
+  --alpine-contact-12: var(--alpine-day, #ffc688) var(--alpine-night, #e0e8ff);
+  --alpine-contact-13: var(--alpine-day, #ffdeab) var(--alpine-night, #b1d6ff);
+  --alpine-contact-14: var(--alpine-day, #f5d9c9) var(--alpine-night, #8fb7e0);
+  --alpine-contact-15: var(--alpine-day, #c0c6d9) var(--alpine-night, #5680b0);
+  --alpine-contact-16: var(--alpine-day, #839fc0) var(--alpine-night, #43608a);
+  --alpine-contact-17: var(--alpine-day, #ff9360) var(--alpine-night, #c6e3ff);
+  --alpine-contact-18: var(--alpine-day, #ffbd86) var(--alpine-night, #9fcaf4);
+  --alpine-contact-19: var(--alpine-day, #ffac7c) var(--alpine-night, #729dcf);
+  --alpine-contact-20: var(--alpine-day, #f1a380) var(--alpine-night, #5676a6);
+  --alpine-contact-21: var(--alpine-day, #b78e96) var(--alpine-night, #34537e);
+  --alpine-contact-22: var(--alpine-day, #6181a4) var(--alpine-night, #1f4265);
+  --alpine-contact-23: var(--alpine-day, #c2d8ea) var(--alpine-night, #325984);
+  --alpine-contact-24: var(--alpine-day, #f3e1d8) var(--alpine-night, #7195c7);
+  --alpine-contact-25: var(--alpine-day, #ffd6b3) var(--alpine-night, #c5d5fa);
+  --alpine-contact-26: var(--alpine-day, #d2e0ed) var(--alpine-night, #1f3054);
+  --alpine-contact-27: var(--alpine-day, #a3bbd7) var(--alpine-night, #2f466f);
+  --alpine-contact-28: var(--alpine-day, #8ba7c4) var(--alpine-night, #314976);
+  --alpine-contact-29: var(--alpine-day, #9cbcd6) var(--alpine-night, #315483);
+  --alpine-contact-30: var(--alpine-day, #6e93b5) var(--alpine-night, #355581);
+  --alpine-contact-31: var(--alpine-day, #8cacc9) var(--alpine-night, #385789);
+  --alpine-contact-32: var(--alpine-day, #426991) var(--alpine-night, #183863);
+  --alpine-contact-33: var(--alpine-day, #0f3252) var(--alpine-night, #09172e);
+  --alpine-contact-34: var(--alpine-day, #1a4167) var(--alpine-night, #0d213d);
+  --alpine-contact-35: var(--alpine-day, #2b567e) var(--alpine-night, #132f52);
+  --alpine-contact-36: var(--alpine-day, #183d61) var(--alpine-night, #0c1d38);
+  --alpine-contact-37: var(--alpine-day, #254c79) var(--alpine-night, #101e3b);
+  --alpine-contact-38: var(--alpine-day, #4286a8) var(--alpine-night, #1d466f);
+  --alpine-contact-39: var(--alpine-day, #88c3d5) var(--alpine-night, #427797);
+  --alpine-contact-40: var(--alpine-day, #bfe7f2) var(--alpine-night, #87bcde);
+  --alpine-contact-41: var(--alpine-day, #ffbd94) var(--alpine-night, #99bdff);
+  --alpine-contact-42: var(--alpine-day, #13395e) var(--alpine-night, #102948);
+}
+
+/* The Home waypoints light up once, from the valley to the summit, in 1.4s. */
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-scene="home"] .alpine-marker {
+    animation: alpine-marker 500ms ease-out backwards;
+  }
+
+  [data-scene="home"] .alpine-marker + .alpine-marker {
+    animation-delay: 300ms;
+  }
+
+  [data-scene="home"] .alpine-marker + .alpine-marker + .alpine-marker {
+    animation-delay: 600ms;
+  }
+
+  [data-scene="home"] .alpine-marker + .alpine-marker + .alpine-marker + .alpine-marker {
+    animation-delay: 900ms;
+  }
+}
+
+@keyframes alpine-marker {
+  from {
+    opacity: 0.2;
+  }
+}
+
+@media print {
+  .alpine-scene {
+    display: none;
+  }
+}
