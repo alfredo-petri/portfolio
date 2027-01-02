@@ -43,14 +43,6 @@ case " $* " in
 export type Call = { began: number; ended: number; status: number; text: string }
 export type Attempt = { attempt: string; stage: string; boot: string }
 export type Action = "start" | "reload"
-export type Ended = {
-  // Of the command, and of the process of the guard, as systemd tells it.
-  status: number | null
-  code: number
-  said: string[]
-  // Of the whole entry, in seconds.
-  took: number
-}
 
 export class GuardedHost extends DockerHost {
   override install(): void {
@@ -134,10 +126,6 @@ export class GuardedHost extends DockerHost {
     return said
   }
 
-  uptime(): number {
-    return Number(this.run("cut -d ' ' -f 1 /proc/uptime").stdout)
-  }
-
   // The status of the guard in its last entry, or 128 and the signal that ended it.
   code(action: Action): number {
     const property = action === "start" ? "ExecStart" : "ExecReload"
@@ -147,7 +135,7 @@ export class GuardedHost extends DockerHost {
     return how === "exited" ? Number(status) : 128 + Number(status)
   }
 
-  act(action: Action): { status: number | null; code: number; took: number } {
+  act(action: Action): { status: number | null; code: number; began: number; took: number } {
     const { status, stdout } = this.run(
       `
 systemctl reset-failed portfolio.service 2>/dev/null || :
@@ -159,14 +147,14 @@ exit $status`,
       true
     )
     const [began = NaN, ended = NaN] = stdout.split(" ").map(Number)
-    return { status, code: this.code(action), took: ended - began }
+    return { status, code: this.code(action), began, took: ended - began }
   }
 
-  succeeds(action: Action): { took: number } {
-    const { status, code, took } = this.act(action)
+  succeeds(action: Action): { began: number; took: number } {
+    const { status, code, began, took } = this.act(action)
     assert.deepEqual([status, code], [0, 0], `${action}: ${this.run("journalctl -n 20").stdout}`)
     assert.equal(this.attempt(), undefined, "a start that was confirmed leaves no record")
-    return { took }
+    return { began, took }
   }
 
   // Waits for what Docker may still be doing for a client that is gone.

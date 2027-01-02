@@ -30,7 +30,8 @@ const CRASHES = [
     `  ${UP})
     project=$(cat)
     ${CRASH}
-    printf '%s\\n' "$project" | "$real" "$@"
+    # Nobody reads what it says any more, and it would end at its first word.
+    printf '%s\\n' "$project" | "$real" "$@" >/dev/null 2>&1
     exit ;;`,
   ],
   ["protection", `  ${HEALTH}) ${CRASH} ;;`],
@@ -158,8 +159,14 @@ describe("start that was not confirmed (T45, B2)", { timeout: 1_200_000 }, () =>
       )
       assert.equal(host.isActive(), "failed")
       assert.notEqual(host.run(`systemctl start ${BACKUP}`, true).status, 0)
-      assert.deepEqual(host.asked(), [], "a job that requires the unit does not run")
-      assert.equal(host.database(), "origin")
+      assert.equal(
+        host.run(`systemctl show --property ExecMainStartTimestampMonotonic --value ${BACKUP}`)
+          .stdout,
+        "0",
+        "a job that requires the unit does not run"
+      )
+      assert.deepEqual(host.asked(), [])
+      await waitFor(() => host.database() === "origin" || undefined, 60_000, "the database")
       recovers("start")
     })
 

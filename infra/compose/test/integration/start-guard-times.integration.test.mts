@@ -32,11 +32,13 @@ systemctl --version | head -n 1`).stdout
       `measured with ${cpus().length} CPUs (${cpus()[0]?.model}), ${Math.round(totalmem() / 2 ** 30)} GiB, ${versions.replaceAll("\n", ", ")}`
     )
 
+    // The installation left only the database running, and nothing of the unit.
+    host.succeeds("start")
+
     // From the entry of the guard until each client, by the clock that both share.
     const measure = (action: Action, times: Times) => {
       host.forget()
-      const began = host.uptime()
-      const { took } = host.succeeds(action)
+      const { began, took } = host.succeeds(action)
       const calls = host.calls()
       const probe = calls.find(isProbe)
       const up = calls.find(isUp)

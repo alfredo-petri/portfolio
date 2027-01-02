@@ -75,6 +75,10 @@ insert into filler select number, md5(number::text) from generate_series(1, ${RO
           "the database is not stopped"
         )
 
+        const log = () => host.run(`docker logs ${host.postgres()} 2>&1`).stdout
+        assert.match(log(), /automatic recovery in progress/)
+        assert.doesNotMatch(log(), /ready to accept connections/, "it was held in the recovery")
+
         // The server goes on by itself, and no other start does.
         host.run(release)
         await waitFor(

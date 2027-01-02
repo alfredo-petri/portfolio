@@ -169,9 +169,12 @@ systemctl daemon-reload`)
     echo $$ > /root/orphan
     exec sleep 600 ;;`)
         try {
-          const { status, code } = host.act("reload")
-          assert.notEqual(status, 0)
-          assert.equal(code, 128 + 9, "systemd ended only the guard")
+          assert.notEqual(host.run("systemctl reload portfolio.service", true).status, 0)
+          // systemd forgets the process that it ends by itself, and keeps only why.
+          assert.equal(
+            host.run("systemctl show --property ReloadResult --value portfolio.service").stdout,
+            "timeout"
+          )
           host.run("kill -0 $(cat /root/orphan)")
           assert.equal(host.isActive(), "active")
           assert.equal(host.attempt()?.stage, "start")
@@ -193,6 +196,7 @@ systemctl daemon-reload`)
       host.watch(`  ${UP}) "$real" "$@"; echo SENTINEL-of-the-client >&2; exit 1 ;;`)
       const cursor = host.cursor()
       assert.notEqual(host.act("start").status, 0)
+      await host.said(cursor, /stays pending in stage start: do not repeat before/)
       host.isQuiet(cursor, "SENTINEL")
       host.watch()
       assert.equal(host.attempt()?.stage, "start")

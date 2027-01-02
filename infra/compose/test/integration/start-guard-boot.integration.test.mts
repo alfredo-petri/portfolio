@@ -95,6 +95,8 @@ systemctl enable portfolio.service portfolio-firewall.service`)
   }
 
   starts(action: "start" | "reload"): void {
+    // What the stand-in knew before a power cut would pass for what this one starts.
+    this.run("rm -f /var/lib/docker-stub/*")
     const { status, code } = this.act(action)
     const journal = this.run("journalctl --no-pager --lines 30 --unit portfolio.service").stdout
     assert.deepEqual([status, code], [0, 0], journal)
