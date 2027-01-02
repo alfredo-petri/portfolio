@@ -1,8 +1,10 @@
 // Runs only inside the disposable container of origin-isolation.int.test.ts. Every path lives under
 // the anonymous volume mounted at /data; each scenario prints one JSON line with what happened.
-import { spawn, spawnSync } from "node:child_process"
+import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
+  chmodSync,
+  chownSync,
   existsSync,
   linkSync,
   lstatSync,
@@ -10,10 +12,13 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 
 import {
   directoryIdentity,
@@ -22,9 +27,11 @@ import {
 } from "../filesystem-isolation.ts"
 import {
   discardIsolatedOrigin,
+  OriginClusterError,
   recoverLegacyOriginIdentity,
   registerIsolatedOrigin,
 } from "../origin-isolation.ts"
+import { beside, requireRegistered } from "./origin-isolation-steps.ts"
 
 const REGISTERED_AT = "2026-12-24T10:00:00.000Z"
 const DISCARDED_AT = "2027-01-02T10:00:00.000Z"
@@ -281,7 +288,7 @@ for (const [name, scenario] of Object.entries(scenarios)) {
   scenario.prepare?.(late)
   const overlay = name === "active-is-overlay-with-layer-inside-origin"
   if (overlay) scenario.connect(late)
-  else await register(name, late)
+  else requireRegistered(`${name}-late`, await register(name, late))
   if (!overlay) scenario.connect(late)
   // The recorded identity always matches the directory now at the path, so the only barrier left
   // is the isolation check. The recovery starts from a legacy state without identity.
@@ -344,7 +351,7 @@ symlinkSync(legitimate.active, join(legitimate.origin, "link-to-active"))
 tmpfs(join(legitimate.root, "unrelated"))
 bind(join(legitimate.active, "base"), join(legitimate.root, "active-alias"))
 const activeBefore = digest(legitimate.active)
-const registered = await register("legitimate", legitimate)
+requireRegistered("legitimate", await register("legitimate", legitimate))
 const discarded = await discardIsolatedOrigin({
   directory: legitimate.state,
   originId: ORIGIN_ID,
@@ -355,7 +362,7 @@ const discarded = await discardIsolatedOrigin({
 results.push({
   name: "legitimate",
   phase: "discard",
-  outcome: registered === "registered" && discarded.discarded ? "discarded" : registered,
+  outcome: discarded.discarded ? "discarded" : discarded.reason,
   intact: activeBefore === digest(legitimate.active),
   leftovers: readdirSync(legitimate.root).sort(),
 })
@@ -433,64 +440,229 @@ for (const [name, prepare] of Object.entries(races)) {
 // same path of this namespace is an unrelated empty directory.
 const magic = withPlace("magic-link")
 put(join(magic.origin, "18/docker/base/1/2619"), "active rows")
-const other = spawn(
-  "unshare",
+await beside(
   [
-    "--mount",
-    "sh",
-    "-c",
-    'mount --bind "$1" "$2" && echo ready && exec sleep 60',
-    "sh",
-    join(magic.origin, "18/docker"),
-    magic.active,
+    "unshare",
+    ...["--mount", "sh", "-c", 'mount --bind "$1" "$2" && echo ready && exec sleep 60', "sh"],
+    ...[join(magic.origin, "18/docker"), magic.active],
   ],
-  { stdio: ["ignore", "pipe", "inherit"] }
+  async (other) => {
+    results.push({
+      name: "active-through-another-process-root",
+      phase: "discard",
+      outcome: inspectOriginIsolation({
+        targetPath: magic.origin,
+        activePath: `/proc/${other.pid}/root${magic.active}`,
+        stateDirectory: magic.state,
+      }),
+      intact: true,
+    })
+  }
 )
-await new Promise((ready) => other.stdout.once("data", ready))
-results.push({
-  name: "active-through-another-process-root",
-  phase: "discard",
-  outcome: inspectOriginIsolation({
-    targetPath: magic.origin,
-    activePath: `/proc/${other.pid}/root${magic.active}`,
-    stateDirectory: magic.state,
-  }),
-  intact: true,
-})
-other.kill("SIGKILL")
 
 // A container that still uses the origin has its own mount table.
 const foreign = withPlace("foreign-namespace")
 put(join(foreign.active, "base/1/2619"), "active rows")
 put(join(foreign.origin, "18/docker/base/1/2619"), "rows in use elsewhere")
-await register("foreign-namespace", foreign)
-const container = spawn(
-  "unshare",
+requireRegistered("foreign-namespace", await register("foreign-namespace", foreign))
+await beside(
   [
-    "--mount",
-    "sh",
-    "-c",
-    'mount --bind "$1" /mnt && echo ready && exec sleep 60',
-    "sh",
+    "unshare",
+    ...["--mount", "sh", "-c", 'mount --bind "$1" /mnt && echo ready && exec sleep 60', "sh"],
     join(foreign.origin, "18"),
   ],
-  { stdio: ["ignore", "pipe", "inherit"] }
+  async () => {
+    const before = digest(foreign.origin)
+    const discard = await discardIsolatedOrigin({
+      directory: foreign.state,
+      originId: ORIGIN_ID,
+      clock: clock(DISCARDED_AT),
+      activeTargetPath: foreign.active,
+      confirmation,
+    })
+    results.push({
+      name: "origin-mounted-in-another-namespace",
+      phase: "discard",
+      outcome: discard.discarded ? "discarded" : discard.reason,
+      intact: before === digest(foreign.origin),
+    })
+  }
 )
-await new Promise((ready) => container.stdout.once("data", ready))
-const foreignBefore = digest(foreign.origin)
-const foreignDiscard = await discardIsolatedOrigin({
-  directory: foreign.state,
+
+// Official PostgreSQL 18 layout: the volume holds <version>/docker, and only the last directory
+// belongs to the server user.
+const POSTGRES_UID = 999
+const postgresBinary = (name: string): string => `/usr/lib/postgresql/18/bin/${name}`
+const asPostgres = (...command: string[]): void => run("gosu", "postgres", ...command)
+const createCluster = (dataDirectory: string): void => {
+  mkdirSync(dataDirectory, { recursive: true })
+  chownSync(dataDirectory, POSTGRES_UID, POSTGRES_UID)
+  chmodSync(dataDirectory, 0o700)
+  asPostgres(postgresBinary("initdb"), "-D", dataDirectory, "--auth=trust")
+}
+const startCluster = (dataDirectory: string): void =>
+  asPostgres(
+    postgresBinary("pg_ctl"),
+    ...["-D", dataDirectory, "-w", "-l", "/tmp/server.log"],
+    ...["-o", `-c listen_addresses='' -c unix_socket_directories='${dataDirectory}'`, "start"]
+  )
+const stopCluster = (dataDirectory: string): void =>
+  asPostgres(postgresBinary("pg_ctl"), "-D", dataDirectory, "-w", "-m", "fast", "stop")
+const systemIdentifier = (dataDirectory: string): string =>
+  readFileSync(join(dataDirectory, "global/pg_control")).readBigUInt64LE().toString()
+
+const layout = withPlace("official-layout")
+const originData = join(layout.origin, "18/docker")
+const activeData = join(layout.active, "18/docker")
+createCluster(originData)
+createCluster(activeData)
+startCluster(activeData)
+const activeId = systemIdentifier(activeData)
+const originId = systemIdentifier(originData)
+const layoutBase = {
+  directory: layout.state,
   originId: ORIGIN_ID,
   clock: clock(DISCARDED_AT),
-  activeTargetPath: foreign.active,
-  confirmation,
-})
-results.push({
-  name: "origin-mounted-in-another-namespace",
-  phase: "discard",
-  outcome: foreignDiscard.discarded ? "discarded" : foreignDiscard.reason,
-  intact: foreignBefore === digest(foreign.origin),
-})
-container.kill("SIGKILL")
+  activeTargetPath: layout.active,
+  activeSystemIdentifier: activeId,
+}
+const attempt = async (
+  name: string,
+  overrides: Partial<Parameters<typeof discardIsolatedOrigin>[0]> = {},
+  // A running server writes to its own files, so only the version file is compared.
+  watched = originData
+): Promise<void> => {
+  const before = digest(watched)
+  const result = await discardIsolatedOrigin({ ...layoutBase, confirmation, ...overrides })
+  results.push({
+    name,
+    phase: "discard",
+    outcome: result.discarded ? "discarded" : result.reason,
+    intact: before === digest(watched),
+  })
+}
+const registerLayout = async (
+  name: string,
+  targetPath: string,
+  overrides: Partial<Parameters<typeof registerIsolatedOrigin>[0]> = {}
+): Promise<string> => {
+  let outcome = "registered"
+  try {
+    await registerIsolatedOrigin({
+      ...layoutBase,
+      targetPath,
+      clock: clock(REGISTERED_AT),
+      ...overrides,
+    })
+  } catch (error) {
+    outcome = error instanceof OriginClusterError ? error.reason : (error as Error).message
+  }
+  results.push({
+    name,
+    phase: "register",
+    outcome,
+    stateWritten: existsSync(stateFile(layout)),
+    intact: true,
+  })
+  return outcome
+}
+
+// Both paths swapped by the operator, with the active server running and without its lock file.
+const swapped = {
+  directory: join(layout.root, "swapped-state"),
+  activeTargetPath: layout.origin,
+}
+await registerLayout("swapped-paths-running", activeData, swapped)
+const lockFile = join(activeData, "postmaster.pid")
+const lockContent = readFileSync(lockFile)
+unlinkSync(lockFile)
+await registerLayout("swapped-paths-without-lock-file", activeData, swapped)
+writeFileSync(lockFile, lockContent, { mode: 0o600 })
+chownSync(lockFile, POSTGRES_UID, POSTGRES_UID)
+
+requireRegistered("official-layout", await registerLayout("official-layout", originData))
+
+startCluster(originData)
+await attempt("origin-server-running", {}, join(originData, "PG_VERSION"))
+stopCluster(originData)
+writeFileSync(join(originData, "postmaster.pid"), "1\n")
+await attempt("origin-server-killed")
+unlinkSync(join(originData, "postmaster.pid"))
+
+// Another container mounts the volume that contains the data directory.
+await beside(
+  [
+    "unshare",
+    ...["--mount", "sh", "-c"],
+    'mount --bind "$1" /mnt && umount -l /data && echo ready && exec sleep 60',
+    ...["sh", layout.origin],
+  ],
+  async () => {
+    await attempt("origin-volume-mounted-elsewhere")
+    await registerLayout("volume-mounted-elsewhere", originData, {
+      directory: join(layout.root, "other-state"),
+    })
+  }
+)
+
+await attempt("active-path-of-another-cluster", { activeSystemIdentifier: "1" })
+await attempt("origin-is-the-connected-cluster", { activeSystemIdentifier: originId })
+stopCluster(activeData)
+await attempt("active-server-not-visible")
+startCluster(activeData)
+
+// The same discard, run by a job with other privileges.
+const job = (name: string, ...privileges: string[]): void => {
+  const before = digest(originData)
+  const child = spawnSync(
+    "setpriv",
+    [
+      ...privileges,
+      process.execPath,
+      ...process.execArgv,
+      fileURLToPath(new URL("./discard-job.ts", import.meta.url)),
+      JSON.stringify({ ...layoutBase, clock: undefined, now: DISCARDED_AT, confirmation }),
+    ],
+    { encoding: "utf8" }
+  )
+  results.push({
+    name,
+    phase: "discard",
+    outcome: child.stdout.trim() || child.stderr,
+    intact: before === digest(originData),
+    leftovers: existsSync(join(layout.origin, "18")) ? readdirSync(join(layout.origin, "18")) : [],
+  })
+}
+// The state must be readable by the job, so only the privileges over the origin are at stake.
+chownSync(layout.state, POSTGRES_UID, POSTGRES_UID)
+for (const name of readdirSync(layout.state)) {
+  chownSync(join(layout.state, name), POSTGRES_UID, POSTGRES_UID)
+}
+job("job-as-server-user", "--reuid=999", "--regid=999", "--clear-groups")
+// With the parent directory granted, a file of root in a sticky directory still cannot be removed.
+chownSync(join(layout.origin, "18"), POSTGRES_UID, POSTGRES_UID)
+const sticky = join(originData, "sticky")
+mkdirSync(sticky)
+chmodSync(sticky, 0o1777)
+put(join(sticky, "file"), "owned by root")
+job("job-as-server-user-with-sticky-directory", "--reuid=999", "--regid=999", "--clear-groups")
+rmSync(sticky, { recursive: true })
+chownSync(join(layout.origin, "18"), 0, 0)
+// Only a rootful daemon may set the immutable attribute.
+const immutable = join(originData, "PG_VERSION")
+if (spawnSync("chattr", ["+i", immutable]).status === 0) {
+  await attempt("immutable-file")
+  run("chattr", "-i", immutable)
+}
+for (const path of [layout.state, ...readdirSync(layout.state).map((n) => join(layout.state, n))]) {
+  chownSync(path, 0, 0)
+}
+job("job-as-root-without-capabilities", "--bounding-set=-all", "--inh-caps=-all")
+job(
+  "job-with-minimal-capabilities",
+  "--bounding-set=-all,+dac_override,+sys_ptrace",
+  "--inh-caps=-all"
+)
+stopCluster(activeData)
 
 for (const result of results) console.log(JSON.stringify(result))

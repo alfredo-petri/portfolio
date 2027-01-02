@@ -21,12 +21,17 @@ const SCRIPT = resolve(import.meta.dirname, "../../postgres-volume.sh")
 
 const VOLUME = "portfolio_postgres-data"
 const IMAGE = "postgres:18-alpine@sha256:0"
+// Whole identifiers, and the lines of the list.
+const PRODUCT_ID = "a1".repeat(32)
+const FOREIGN_ID = "0f".repeat(32)
+const EXPECTED = `${PRODUCT_ID} product`
+const FOREIGN = `${FOREIGN_ID} other`
 
 // Result of the script with a stand-in docker and the Docker calls that it made.
 const run = (
   directory: string,
   docker: string,
-  mode: "before" | "after" = "before",
+  mode: "before" | "all" | "running" = "before",
   volume = VOLUME,
   path = process.env.PATH ?? ""
 ) => {
@@ -35,8 +40,7 @@ const run = (
   rmSync(calls, { force: true })
   writeFileSync(program, `#!/bin/sh\necho "$@" >> ${calls}\n${docker}\n`)
   chmodSync(program, 0o755)
-  const image = mode === "before" ? [IMAGE] : []
-  return runProcess("sh", [SCRIPT, mode, program, "test", volume, ...image], { PATH: path })
+  return runProcess("sh", [SCRIPT, mode, program, "test", volume], { PATH: path })
 }
 
 // The behavior with a real Docker is in postgres-volume.integration.test.mts.
@@ -99,12 +103,14 @@ describe("name of the active PostgreSQL volume (T41)", () => {
     }
   })
 
-  it("needs the volume and the image of the project that starts", async () => {
+  it("needs the volume of the project that starts", async () => {
     for (const args of [
       [],
-      ["before", "docker", "test", VOLUME],
-      ["after", "docker", "test"],
-      ["reload", "docker", "test", VOLUME, IMAGE],
+      ["before", "docker", "test"],
+      ["before", "docker", "test", VOLUME, IMAGE],
+      ["all", "docker", "test"],
+      ["after", "docker", "test", VOLUME],
+      ["reload", "docker", "test", VOLUME],
     ]) {
       const { status, stderr } = await runProcess("sh", [SCRIPT, ...args], {
         PATH: process.env.PATH,
@@ -117,8 +123,7 @@ describe("name of the active PostgreSQL volume (T41)", () => {
   it("never accepts because a tool of the machine failed (T41)", async () => {
     const tools = join(directory, "tools")
     mkdirSync(tools)
-    const user = "id-bad|intruder|//"
-    const listed = `case "$*" in *"volume ls"*) echo ${VOLUME};; *"ps "*) echo '${user}';; esac`
+    const listed = `case "$*" in *"volume ls"*) echo ${VOLUME};; *"ps "*) echo '${FOREIGN}';; esac`
     for (const code of [0, 1, 2]) {
       for (const tool of ["grep", "cut", "tr", "sed", "sort"]) {
         writeFileSync(join(tools, tool), `#!/bin/sh\nexit ${code}\n`, { mode: 0o755 })
@@ -126,24 +131,20 @@ describe("name of the active PostgreSQL volume (T41)", () => {
       const path = `${tools}:${process.env.PATH ?? ""}`
       const used = await run(directory, listed, "before", VOLUME, path)
       assert.equal(used.status, 1)
-      assert.match(used.stderr, /is also used by a container to remove first: intruder/)
+      assert.match(
+        used.stderr,
+        new RegExp(`is also used by a container to remove first: ${FOREIGN_ID}\\n$`)
+      )
       const absent = await run(directory, "echo portfolio-other", "before", VOLUME, path)
       assert.equal(absent.status, 1)
       assert.match(absent.stderr, /does not exist/)
-      const after = await run(
-        directory,
-        `case "$*" in *"ps "*) printf '%s\\n' 'id-pg|pg|portfolio/postgres/False' '${user}';; esac`,
-        "after",
-        VOLUME,
-        path
-      )
-      assert.equal(after.status, 1)
-      assert.match(after.stderr, /could not stop the unexpected container/)
+      const all = await run(directory, listed, "all", VOLUME, path)
+      assert.deepEqual([all.status, all.stdout], [0, `${FOREIGN}\n`])
     }
   })
 
   it("refuses when Docker does not answer, at any step", async () => {
-    const steps = ["volume ls", "ps --all", "run --rm"]
+    const steps = ["volume ls", "ps --all"]
     for (const step of steps) {
       const { status, stderr } = await check(
         `case "$*" in *"${step}"*) exit 1;; *"volume ls"*) echo portfolio_postgres-data;; esac`
@@ -155,110 +156,40 @@ describe("name of the active PostgreSQL volume (T41)", () => {
       'case "$*" in *"volume ls"*) echo portfolio_postgres-data;; esac'
     )
     assert.equal(status, 0)
-    // The probe of the volume does not download the image of the server either.
-    const calls = readFileSync(join(directory, "calls"), "utf8")
-    assert.match(calls, / run --rm --pull never /)
-    assert.doesNotMatch(calls, / pull [^n]| create /)
+    // It only reads. What looks inside the volume creates a container, so start-guard.py does it.
+    const calls = readFileSync(join(directory, "calls"), "utf8").split("\n").filter(Boolean)
+    assert.equal(calls.length, 2)
+    assert.match(calls.join(), / volume ls .* ps --all /)
   })
 
-  it("fails when the second list of containers does not arrive", async () => {
-    const result = await run(
-      directory,
-      `case "$*" in
-        *"ps --all --filter volume="*) printf '%s\\n' 'id-pg|pg|portfolio/postgres/False' 'id-bad|x|//';;
-        *"ps --filter volume="*) exit 1;;
-      esac`,
-      "after"
-    )
-    assert.equal(result.status, 1)
-    assert.match(result.stderr, /could not stop the unexpected container/)
-    assert.match(readFileSync(join(directory, "calls"), "utf8"), /stop id-pg/)
-  })
-
-  it("stops an unexpected container after the start and fails naming it", async () => {
-    const expected = "id-pg|portfolio-postgres-1|portfolio/postgres/False"
-    const foreign = "id-bad|intruder|//"
-    const result = await run(
-      directory,
-      `case "$*" in
-        *"ps --all --filter volume="*) printf '%s\\n' "${expected}" "${foreign}";;
-        *"ps --filter volume="*) printf '%s\\n' "${expected}";;
-      esac`,
-      "after"
-    )
-    assert.equal(result.status, 1)
-    assert.match(result.stderr, /unexpected container\(s\).*intruder/)
-    const calls = readFileSync(join(directory, "calls"), "utf8")
-    assert.match(calls, /stop id-bad/)
-    assert.doesNotMatch(calls, /stop id-pg/)
-  })
-
-  it("passes after the start when only the expected container mounts the volume", async () => {
-    const result = await run(
-      directory,
-      `echo 'id-pg|portfolio-postgres-1|portfolio/postgres/False'`,
-      "after"
-    )
-    assert.equal(result.status, 0, result.stderr)
-    assert.doesNotMatch(readFileSync(join(directory, "calls"), "utf8"), /stop /)
-  })
-
-  it("stops the expected container when an unexpected one cannot be stopped", async () => {
-    const expected = "id-pg|portfolio-postgres-1|portfolio/postgres/False"
-    const foreign = "id-bad|intruder|//"
-    const result = await run(
-      directory,
-      `case "$*" in
-        *"stop id-bad"*) exit 1;;
-        *"ps --all --filter volume="*) printf '%s\\n' "${expected}" "${foreign}";;
-        *"ps --filter volume="*) printf '%s\\n' "${expected}" "${foreign}";;
-      esac`,
-      "after"
-    )
-    assert.equal(result.status, 1)
-    assert.match(result.stderr, /could not stop the unexpected container/)
-    const calls = readFileSync(join(directory, "calls"), "utf8")
-    assert.match(calls, /stop id-bad/)
-    assert.match(calls, /stop id-pg/)
-  })
-
-  it("says that the database stopped only when Docker confirms it", async () => {
-    const expected = "id-pg|portfolio-postgres-1|portfolio/postgres/False"
-    const foreign = "id-bad|intruder|//"
-    const confirmed = /; the expected container was stopped too\n$/
-    const unknown =
-      /; the stop of the expected container was not confirmed, so PostgreSQL may still be running\n$/
-    const done = join(directory, "asked")
-    const before = `printf '%s\\n' "${expected}" "${foreign}"`
-    // `stop` answers the stop of the database, and `list` the list that comes after it.
-    for (const [name, stop, list, message] of [
-      ["it stopped", "exit 0", `echo "${foreign}"`, confirmed],
-      ["it was already stopped", "exit 1", `echo "${foreign}"`, confirmed],
-      ["the stop failed", "exit 1", before, unknown],
-      ["the stop says yes and it still runs", "exit 0", before, unknown],
-      ["the list did not come", "exit 0", "exit 1", unknown],
-      ["the list was cut", "exit 0", `echo "${expected}"; exit 1`, unknown],
+  it("gives the containers of the volume, and only a list that came whole", async () => {
+    const listed = `${EXPECTED}\n${FOREIGN}\n`
+    for (const [mode, asked] of [
+      ["all", "ps --all --no-trunc --filter"],
+      ["running", "ps --no-trunc --filter"],
     ] as const) {
-      rmSync(done, { force: true })
-      const result = await run(
-        directory,
-        `case "$*" in
-          *"stop id-bad"*) exit 1;;
-          *"stop id-pg"*) : > ${done}; ${stop};;
-          *"ps "*) if [ -e ${done} ]; then ${list}; else ${before}; fi;;
-        esac`,
-        "after"
-      )
-      assert.equal(result.status, 1, name)
-      assert.match(result.stderr, /could not stop the unexpected container/, name)
-      assert.match(result.stderr, message, name)
-      assert.match(readFileSync(join(directory, "calls"), "utf8"), /stop id-pg/, name)
+      const says = (out: string, status = 0) =>
+        run(
+          directory,
+          `case "$*" in *"${asked} volume=${VOLUME} --format "*) printf '%s' '${out}'; echo SENTINEL >&2; exit ${status};; esac; exit 97`,
+          mode
+        )
+      assert.deepEqual(await says(listed), { status: 0, stdout: listed, stderr: "" }, mode)
+      const calls = readFileSync(join(directory, "calls"), "utf8").split("\n").filter(Boolean)
+      assert.equal(calls.length, 1, "it only asks, and stops nothing")
+      assert.deepEqual(await says(""), { status: 0, stdout: "", stderr: "" }, "an empty volume")
+      for (const [name, out, status] of [
+        ["a failure after the whole list", listed, 1],
+        ["an empty line", "\n", 0],
+        ["an empty line in the middle", `${EXPECTED}\n\n${FOREIGN}\n`, 0],
+        ["a short identifier", `${FOREIGN_ID.slice(1)} other\n`, 0],
+        ["another word", `${FOREIGN_ID} stranger\n`, 0],
+        ["one more word", `${EXPECTED} other\n`, 0],
+        ["a text", "SENTINEL\n", 0],
+      ] as const) {
+        const answer = await says(out, status)
+        assert.deepEqual(answer, { status: 1, stdout: "", stderr: "" }, `${mode}: ${name}`)
+      }
     }
-  })
-
-  it("refuses after the start when the expected container is not unique", async () => {
-    const result = await run(directory, `echo 'id-other|other|//'`, "after")
-    assert.equal(result.status, 1)
-    assert.match(result.stderr, /expected one portfolio\/postgres container/)
   })
 })

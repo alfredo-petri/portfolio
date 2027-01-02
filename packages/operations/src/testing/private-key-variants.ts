@@ -57,6 +57,14 @@ const base32 = (bytes: Buffer): string => {
     .join("")
 }
 
+// The value of a YAML mapping written as a block scalar.
+const yamlBlock = (name: string, value: string, style = "|", indent = "  "): string =>
+  `app:\n  other: value\n  ${name}: ${style}\n${value
+    .trimEnd()
+    .split("\n")
+    .map((line) => `  ${indent}${line}`)
+    .join("\n")}\n  next: value\n`
+
 const pemOf = (key: KeyObject, type: "pkcs8" | "pkcs1" | "sec1" = "pkcs8"): string =>
   key.export({ format: "pem", type: type as "pkcs8" }).toString()
 
@@ -220,6 +228,37 @@ export const refusedPayloads = (): PayloadCase[] => {
       "age recovery identity",
       `AGE-SECRET-KEY-1${"QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L".repeat(2).slice(0, 58)}`
     ),
+    unknown("base64 of PEM in a private key field", btoa(pem), "APP_PRIVATE_KEY"),
+    unknown(
+      "base64 of PEM with line breaks in a private key field",
+      btoa(pem).replace(/.{64}/g, "$&\n"),
+      "APP_PRIVATE_KEY"
+    ),
+    unknown("base64 of PEM in .env text", `A=1\nAPP_PRIVATE_KEY=${btoa(pem)}\n`),
+    unknown("base64 of RSA and Ed25519 PEM", btoa(`${rsaPem}${pem}`), "APP_PRIVATE_KEY"),
+    unknown(
+      "PKCS8 DER base64 after the base64 of a permitted PEM",
+      `${btoa(rsaPem)}\n${signing.privateKey}`,
+      "APP_PRIVATE_KEYS"
+    ),
+    unknown(
+      "OpenSSH between two permitted PEM in base64",
+      btoa(`${rsaPem}${ssh.text}${rsaPem}`),
+      "APP_PRIVATE_KEY"
+    ),
+    unknown("base64 of other text in a private key field", btoa("synthetic"), "APP_PRIVATE_KEY"),
+    unknown("PEM in a YAML block scalar", yamlBlock("APP_PRIVATE_KEY", pem)),
+    unknown("PEM in a YAML block scalar of a private key field", `|\n  ${pem}`, "APP_PRIVATE_KEY"),
+    unknown("base64 of PEM in a YAML block scalar", yamlBlock("app_private_key", btoa(pem), ">-")),
+    unknown(
+      "PKCS8 DER base64 in a YAML block scalar",
+      yamlBlock("app_private_key", signing.privateKey, "|-")
+    ),
+    unknown("other text in a YAML block scalar", yamlBlock("app_private_key", "zzz")),
+    unknown(
+      "other text after a permitted PEM in a YAML block scalar",
+      yamlBlock("app_private_key", `${rsaPem}zzz`)
+    ),
     [
       "PEM as a secret name",
       { version: 3, secrets: { [pem]: "value" }, signingPublicKeys: history },
@@ -247,6 +286,7 @@ export const acceptedPayloads = (): PayloadCase[] => {
     { version: 4, secrets, signingPublicKeys: history },
   ]
   const rsaPem = pemOf(rsa.privateKey)
+  const ecPem = pemOf(ec.privateKey, "sec1")
   return [
     ["public key", { version: 4, secrets: {}, signingPublicKeys: history }],
     [
@@ -271,6 +311,25 @@ export const acceptedPayloads = (): PayloadCase[] => {
         .replace(/.{64}/g, "$&\n"),
     }),
     secret("RSA JWK", { APP_JWK: JSON.stringify(rsa.privateKey.export({ format: "jwk" })) }),
+    secret("base64 of RSA PKCS8 PEM", { APP_PRIVATE_KEY: btoa(rsaPem) }),
+    secret("base64 of RSA PKCS1 PEM with line breaks", {
+      APP_PRIVATE_KEY: btoa(pemOf(rsa.privateKey, "pkcs1")).replace(/.{64}/g, "$&\n"),
+    }),
+    secret("base64 of EC SEC1 PEM in .env text", {
+      API_ENV: `A=1\nTLS_PRIVATE_KEY="${btoa(pemOf(ec.privateKey, "sec1"))}"\nB=2\n`,
+    }),
+    secret("RSA and EC PEM in YAML block scalars", {
+      CONFIG_YAML: yamlBlock("app_private_key", rsaPem) + yamlBlock("tls-private-key", ecPem, "|-"),
+    }),
+    secret("RSA PEM in a deeply indented YAML block scalar with a comment", {
+      CONFIG_YAML: yamlBlock("app_private_key", rsaPem, "|4+ # synthetic", "    "),
+    }),
+    secret("base64 of RSA PEM in a folded YAML block scalar", {
+      CONFIG_YAML: yamlBlock("app_private_key", btoa(rsaPem).replace(/.{64}/g, "$&\n"), ">-"),
+    }),
+    secret("YAML block scalar as the value of a private key field", {
+      APP_PRIVATE_KEY: `|\n${rsaPem.replace(/^/gm, "  ")}`,
+    }),
     secret("EC PEM of a TLS certificate", { TLS_PRIVATE_KEY: pemOf(ec.privateKey, "sec1") }),
     secret("public PEM and JWK in secrets", {
       VERIFIER: publicPem,

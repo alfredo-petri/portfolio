@@ -27,6 +27,7 @@ import {
   ROOT,
   runbookProject,
   RUNBOOK_FILE,
+  RUNBOOK_PARTS,
 } from "./suite-projects.mts"
 import { CI_ONLY_TESTS, PUSH_FILES, quickSelection, reportUnits } from "./suite-push.mts"
 import { makeContext, planProblems, type UnitReport, unitProblems } from "./suite-report.mts"
@@ -239,8 +240,8 @@ describe("local selection", () => {
     const inherited = {
       ...process.env,
       PORTFOLIO_RUNBOOK_MUTANTS: "all",
-      PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "2",
-      PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
+      PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "11",
+      PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "12",
       ASTRO_TELEMETRY_DISABLED: "0",
       DOCKER_HOST: "tcp://inherited.invalid:2375",
       DOCKER_CONTEXT: "inherited-context",
@@ -257,23 +258,25 @@ describe("local selection", () => {
       (unit) => unit
     )
     assert.ok(slice)
-    const fullEnv = childEnv(
-      runbookProject,
-      {
-        project: "runbook",
-        part: "2/3",
-        files: [RUNBOOK_FILE],
-        env: {
-          PORTFOLIO_RUNBOOK_MUTANTS: "all",
-          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "2",
-          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
+    for (const index of ["2", "12"]) {
+      const fullEnv = childEnv(
+        runbookProject,
+        {
+          project: "runbook",
+          part: `${index}/12`,
+          files: [RUNBOOK_FILE],
+          env: {
+            PORTFOLIO_RUNBOOK_MUTANTS: "all",
+            PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: index,
+            PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "12",
+          },
         },
-      },
-      inherited
-    )
-    assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS, "all")
-    assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX, "2")
-    assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, "3")
+        inherited
+      )
+      assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS, "all")
+      assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX, index)
+      assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, "12")
+    }
   })
 
   it("gives the exact files of the pre-push only to its own units, never from the shell", () => {
@@ -328,7 +331,7 @@ describe("local selection", () => {
 
   it("refuses runbook full slices from local --report or job and allows them only in Product CI", () => {
     const slices = divide(runbookProject, [RUNBOOK_FILE], {})
-    assert.equal(slices.length, 3)
+    assert.equal(slices.length, RUNBOOK_PARTS)
     assert.throws(() => assertRunbookSweepAllowed(slices, {}), /only in GitHub Actions Product CI/)
     assert.throws(
       () => assertRunbookSweepAllowed(slices, { GITHUB_ACTIONS: "true" }),

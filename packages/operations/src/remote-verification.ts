@@ -1,5 +1,5 @@
 import { toUtcTimestamp, type Clock } from "./clock.ts"
-import { createS3ErasureDestination } from "./erasure-destination.ts"
+import { coverageFromBatchKey, createS3ErasureDestination } from "./erasure-destination.ts"
 import {
   objectCreatedMetadataName,
   readRemoteManifest,
@@ -9,11 +9,14 @@ import {
 } from "./external-backup.ts"
 import { erasureEnvelopeSchema, parseErasureEnvelope, type BackupManifest } from "./formats.ts"
 import {
+  DEFAULT_RETRY,
   isObjectNotFoundError,
   isTransientObjectStorageError,
+  retryTransient,
   StorageUnavailableError,
   type S3ObjectStorage,
 } from "./s3.ts"
+import { DEFAULT_LOCK_DAYS, lockEnded, lockEndOf, type ObjectLockDays } from "./object-locks.ts"
 import { resolveSigningPublicKey, type SigningPublicKeys } from "./signing-keys.ts"
 
 export type RemoteVerificationAlertCode =
@@ -32,12 +35,7 @@ export type RemoteVerificationAlert = {
   snapshotAt?: string
 }
 
-export type RemoteVerificationLockDays = {
-  daily: number
-  weekly: number
-  monthly: number
-  erasures: number
-}
+export type RemoteVerificationLockDays = ObjectLockDays
 
 export type VerifyRemoteStateOptions = {
   storage: S3ObjectStorage
@@ -63,40 +61,15 @@ export type VerifyRemoteStateResult = {
   unconfirmedExpirations?: string[]
 }
 
-const DAY_MS = 24 * 60 * 60 * 1000
-const DEFAULT_LOCK_DAYS: RemoteVerificationLockDays = {
-  daily: 7,
-  weekly: 28,
-  monthly: 92,
-  erasures: 100,
-}
 const DEFAULT_CONCURRENCY = 64
 const DEFAULT_MANIFEST_CONCURRENCY = 2
 const MAX_CONCURRENCY = 256
-const DEFAULT_RETRY_ATTEMPTS = 3
 const MAX_RETRY_ATTEMPTS = 10
-const DEFAULT_RETRY_DELAY_MS = 100
 const LOCK_SAFETY_MARGIN_MS = 60_000
 const MANIFEST_KEY = /^(daily|weekly|monthly)\/[A-Za-z0-9._-]+\/backup-manifest\.json$/
 const BATCH_PREFIX = "erasures/"
 const ENVELOPE_FILE = "envelope.json"
 const CIPHERTEXT_FILE = "ciphertext.age"
-
-const coverageFromBatchKey = (key: string): number | null => {
-  const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{3})?Z-/.exec(key)
-  if (!match) return null
-  return Date.UTC(
-    Number(match[1]),
-    Number(match[2]) - 1,
-    Number(match[3]),
-    Number(match[4]),
-    Number(match[5]),
-    Number(match[6]),
-    Number(match[7] ?? "0")
-  )
-}
-
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
 const positiveDuration = (value: number, label: string): number => {
   if (!Number.isFinite(value) || value < 0) throw new Error(`${label} is invalid`)
@@ -152,12 +125,12 @@ export const verifyRemoteState = async (
   ) {
     throw new Error("verification manifest concurrency is invalid")
   }
-  const retryAttempts = options.retryAttempts ?? DEFAULT_RETRY_ATTEMPTS
+  const retryAttempts = options.retryAttempts ?? DEFAULT_RETRY.attempts
   if (!Number.isInteger(retryAttempts) || retryAttempts < 1 || retryAttempts > MAX_RETRY_ATTEMPTS) {
     throw new Error("verification retry attempts are invalid")
   }
   const retryDelayMs = positiveDuration(
-    options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS,
+    options.retryDelayMs ?? DEFAULT_RETRY.delayMs,
     "retry delay"
   )
   const now = await options.clock.now()
@@ -180,7 +153,7 @@ export const verifyRemoteState = async (
     ) {
       return toUtcTimestamp(new Date(proposed))
     }
-    const lockEnd = creationAtMs + lockDays[kind] * DAY_MS
+    const lockEnd = lockEndOf(creationAtMs, lockDays[kind])
     if (!Number.isFinite(lockEnd) || lockEnd <= now.getTime()) {
       return toUtcTimestamp(new Date(proposed))
     }
@@ -193,13 +166,7 @@ export const verifyRemoteState = async (
   const lockExpired = (
     creationAtMs: number | null | undefined,
     kind: keyof RemoteVerificationLockDays
-  ): boolean => {
-    if (creationAtMs === null || creationAtMs === undefined || !Number.isFinite(creationAtMs)) {
-      return false
-    }
-    const lockEnd = creationAtMs + lockDays[kind] * DAY_MS
-    return Number.isFinite(lockEnd) && now.getTime() >= lockEnd
-  }
+  ): boolean => lockEnded(creationAtMs, lockDays[kind], now.getTime())
   const missingAfterList = (error: unknown): boolean => {
     if (isObjectNotFoundError(error)) return true
     if (typeof error === "object" && error !== null && "cause" in error) {
@@ -209,14 +176,11 @@ export const verifyRemoteState = async (
   }
 
   const retry = async <T>(key: string, operation: () => Promise<T>): Promise<T> => {
-    for (let attempt = 1; ; attempt += 1) {
-      try {
-        return await operation()
-      } catch (error) {
-        if (!isTransientObjectStorageError(error)) throw error
-        if (attempt >= retryAttempts) throw new StorageUnavailableError(key)
-        if (retryDelayMs > 0) await sleep(retryDelayMs * attempt)
-      }
+    try {
+      return await retryTransient(operation, { attempts: retryAttempts, delayMs: retryDelayMs })
+    } catch (error) {
+      if (isTransientObjectStorageError(error)) throw new StorageUnavailableError(key)
+      throw error
     }
   }
   const storage: S3ObjectStorage = {
