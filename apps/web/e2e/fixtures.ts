@@ -21,6 +21,11 @@ export const waitForThemeToggle = async (page: Page) => {
   await expect(readyThemeToggle(page)).toBeAttached()
 }
 
+export const themeSwitch = (page: Page, name = "Dark mode") =>
+  page.getByRole("switch", { name, exact: true })
+
+export const autoButton = (page: Page) => page.getByRole("button", { name: "Auto", exact: true })
+
 export type FocusStop = readonly [role: "link" | "button", name: string]
 
 /** Walks the whole header with Tab and back with Shift+Tab, from the start of the document. */
