@@ -2975,6 +2975,22 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
           } satisfies Hazard,
         ]
       : []),
+    ...(isFirst
+      ? [
+          {
+            // For who compares the Docker, a tab is the disk. For who reads the place, it is nothing, and the
+            // path would be the disk: without this refusal, a loss would be shown that nobody checked.
+            id: "a loss is not shown when a tab is in the place of the disk of the origin",
+            ...{ after: "close the origin", step: "simulate the declared loss", ...refused },
+            host: [
+              ...[{ clear: `volume/${OLD}` }, { clear: `volumes/${OLD}` }],
+              { edit: ["LOST=no", "LOST=yes"] as const },
+              { place: "unix:///run/docker.sock \t <path>" },
+            ],
+            ...{ prints: "WORK.id não diz onde a origem ficava", lacks: "nada mudou" },
+          } satisfies Hazard,
+        ]
+      : []),
     // --- a start that was not confirmed. The other answers of the guard are in runbook.test.ts, out of
     // the sweep: nothing in the script tells one from another.
     ...(isFirst

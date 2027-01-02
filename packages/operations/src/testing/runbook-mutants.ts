@@ -553,8 +553,6 @@ export const EXCUSES: readonly Excuse[] = [
       'claim: without the word: read_release "$RELEASE" >/dev/null «||» return 1',
       'release: without the word: stack_uses "$NEW" «||» return 1',
       'values: without the word: [[ $ID =~ ^[a-z0-9][a-z0-9-]{0,44}$ ]] && [ "$ID" = "${ID,,}" ] || { refuse "confira ID: só a-z, 0-9 e -, até 45"; «return;» }',
-      'load_choice: without the word: *) refuse "carregue o script sem nada, com abandon ou com keys" «||» return 1 ;;',
-      "load_choice: without the word: same_docker «||» return 1",
     ],
   },
   {

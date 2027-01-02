@@ -174,6 +174,28 @@ grep -aoE '"[A-Z]+ /v2[^ "]* HTTP/[0-9.]+"' /root/registry.log || :`
     }
   }
 
+  // What a pull of this image may ask for, and nothing else: its own digest, the manifests that its index
+  // names, and the tag where a registry without the API of referrers keeps what refers to one of them.
+  manifestsOf(repository: string): string[] {
+    const own = this.manifest(repository)
+    const types = ["oci.image.index.v1", "oci.image.manifest.v1"].map(
+      (type) => `application/vnd.${type}+json`
+    )
+    const { stdout } = this.run(
+      `node -e 'fetch("http://${REGISTRY}${own}", { headers: { accept: "${types.join(", ")}" } }).then(async (r) => {
+  if (!r.ok) throw new Error(String(r.status))
+  for (const { digest } of (await r.json()).manifests ?? []) console.log(digest)
+})'`
+    )
+    const children = stdout.split("\n").filter((line) => line !== "")
+    for (const digest of children) assert.match(digest, /^sha256:[0-9a-f]{64}$/)
+    const base = own.slice(0, own.lastIndexOf("/") + 1)
+    return [own.slice(base.length), ...children].flatMap((digest) => [
+      `${base}${digest}`,
+      `${base}${digest.replace(":", "-")}`,
+    ])
+  }
+
   async registryRequests(use: () => void): Promise<string[]> {
     // Bracket the test with real requests to the same server so startup traffic is excluded and
     // broken access logging cannot make a negative assertion pass.
@@ -781,9 +803,18 @@ printf '%s\\n' "$project" | tail -n +2 > ${handed}`)
           )
         })
         const repositories = ["postgres", "portfolio-stand-in", PREPARED]
+        for (const image of repositories) {
+          assert.ok(requests.includes(host.manifest(image)), `${image} by its digest`)
+        }
+        const allowed = new Set(repositories.flatMap((image) => host.manifestsOf(image)))
         assert.deepEqual(
-          new Set(requests.filter((path) => path.includes("/manifests/"))),
-          new Set(repositories.map((image) => host.manifest(image)))
+          requests.filter((path) => path.includes("/manifests/") && !allowed.has(path)),
+          [],
+          "only the captured images, and what their digests name"
+        )
+        assert.ok(
+          !requests.some((path) => path.startsWith("/v2/portfolio-next/")),
+          "nothing of the image that came to the file later"
         )
         host.run(`grep -Fx 'PORTFOLIO_RUM_GATEWAY_IMAGE=${changed}' /etc/portfolio/portfolio.env`)
         assert.deepEqual({ containers: host.containers(), volumes: host.volumes() }, before)
