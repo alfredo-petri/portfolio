@@ -107,9 +107,9 @@ const date = (value, locale) => {
   return `<time datetime="${esc(value)}">${esc(text)}</time>`
 }
 
-const projectCards = (data, locale, heading) => {
+const projectCards = (data, locale, heading, projects = data.projects) => {
   const { linkLabels } = data.pages.projects[locale]
-  const cards = data.projects.filter(({ text }) => text[locale])
+  const cards = projects.filter(({ text }) => text[locale])
   return `<div class="grid">${each(cards, ({ id, stack, links, text }) => {
     const { title, description } = text[locale]
     const label = linkLabels?.[id]?.github
@@ -125,6 +125,17 @@ const renderHome = (data, locale) => {
   const profile = data.profile[locale]
   const copy = data.pages.home[locale]
   const roles = Object.entries(copy.experience.items)
+  const highlights = data.projects
+    .filter(({ featured, text }) => featured === true && Boolean(text[locale]))
+    .slice(0, 3)
+  const projects =
+    highlights.length === 0
+      ? ""
+      : section(
+          copy.projects.title,
+          projectCards(data, locale, "h3", highlights),
+          cta(copy.projects.cta)
+        )
   const timeline = `<div class="timeline">${each(roles, ([id, { label, href }]) => {
     const summary = data.experience.find((item) => item.id === id)?.text[locale]?.summary
     return `<article class="entry"><h3><a href="${linkHref(href)}">${esc(label)}</a></h3><p>${esc(summary)}</p></article>`
@@ -132,7 +143,7 @@ const renderHome = (data, locale) => {
   return [
     hero(profile.headline, profile.introduction),
     section(copy.specialties.title, tags(profile.specialties)),
-    section(copy.projects.title, projectCards(data, locale, "h3"), cta(copy.projects.cta)),
+    projects,
     section(copy.experience.title, timeline),
     `<section class="section"><p>${cta(copy.contact.cta)}</p></section>`,
   ].join("")

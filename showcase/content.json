@@ -190,6 +190,27 @@
   ],
   "projects": [
     {
+      "id": "ai-dev-framework",
+      "stack": ["Node.js", "JavaScript", "MCP", "SQLite"],
+      "links": {
+        "github": "https://github.com/alfredo-petri/ai-dev-framework"
+      },
+      "featured": true,
+      "type": "library",
+      "text": {
+        "en": {
+          "slug": "supervised-ai-agents",
+          "title": "AI Dev Framework: who approves an agent’s work?",
+          "description": "I built AI Dev Framework so coding agents can share engineering instructions across projects. Its MCP server is read-only by default. In supervised mode, an agent can request a check, but a person must sign the approval before it runs. Passing the check still leaves the merge to a human."
+        },
+        "pt-BR": {
+          "slug": "agentes-de-ia-supervisionados",
+          "title": "AI Dev Framework: quem aprova o trabalho do agente?",
+          "description": "Criei o AI Dev Framework para que agentes de programação usem as mesmas instruções de engenharia em diferentes projetos. Por padrão, o servidor MCP só permite leitura. No modo supervisionado, o agente pode pedir uma verificação, mas ela só roda após uma pessoa assinar a autorização. Mesmo se passar, a decisão de integrar a mudança continua nas mãos de quem revisa."
+        }
+      }
+    },
+    {
       "id": "editorial-core",
       "stack": ["TypeScript", "PostgreSQL", "Drizzle ORM", "Vitest"],
       "links": {
@@ -233,7 +254,7 @@
       "id": "document-workflow",
       "stack": ["NestJS", "TypeScript", "MongoDB"],
       "links": {},
-      "featured": true,
+      "featured": false,
       "type": "api",
       "text": {
         "en": {
@@ -328,9 +349,12 @@
         "route": "/projects",
         "seo": {
           "title": "Software projects by Alfredo Petri",
-          "description": "Explore Scriptum, a bike-sharing app and a purchasing integration, with the technology and my contribution to each."
+          "description": "Explore AI Dev Framework, Scriptum, a bike-sharing app and a purchasing integration. See what I built and how each project works."
         },
         "linkLabels": {
+          "ai-dev-framework": {
+            "github": "View AI Dev Framework on GitHub"
+          },
           "editorial-core": {
             "github": "View Scriptum on GitHub"
           }
@@ -341,15 +365,18 @@
         "route": "/pt-br/projetos",
         "seo": {
           "title": "Projetos de software de Alfredo Petri",
-          "description": "Conheça o Scriptum, um app de bicicletas compartilhadas e uma integração de compras, com as tecnologias e minha participação em cada projeto."
+          "description": "Conheça o AI Dev Framework, o Scriptum, um app de bicicletas compartilhadas e uma integração de compras. Veja minha contribuição em cada projeto."
         },
         "linkLabels": {
+          "ai-dev-framework": {
+            "github": "Ver o AI Dev Framework no GitHub"
+          },
           "editorial-core": {
             "github": "Ver o Scriptum no GitHub"
           }
         }
       },
-      "order": ["editorial-core", "rider-app", "document-workflow"]
+      "order": ["ai-dev-framework", "editorial-core", "rider-app", "document-workflow"]
     },
     "home": {
       "en": {

@@ -51,8 +51,42 @@ const both = <T,>(make: (locale: Locale) => T): Localized<T> => ({
   "pt-BR": make("pt-BR"),
 })
 
+type ProjectText = { slug: string; title: string; description: string }
+
+type Project = {
+  id: string
+  stack: string[]
+  links: { github: string }
+  featured: boolean
+  type: "web"
+  text: Record<Locale, ProjectText | null>
+}
+
+const projectOf = (
+  name: string,
+  mark: string,
+  { featured = true, locales = ["en", "pt-BR"] }: { featured?: boolean; locales?: Locale[] } = {}
+): Project => {
+  const text = (locale: Locale): ProjectText => ({
+    slug: `project-${name}`,
+    title: `Sample project ${name} ${locale} ${mark}`,
+    description: `Sample description ${name} ${locale} ${mark}`,
+  })
+  return {
+    id: `project-${name}`,
+    stack: ["TypeScript"],
+    links: { github: `https://example.com/${name}?a=1&b=2` },
+    featured,
+    type: "web",
+    text: {
+      en: locales.includes("en") ? text("en") : null,
+      "pt-BR": locales.includes("pt-BR") ? text("pt-BR") : null,
+    },
+  }
+}
+
 /** Fictional content (RG8): every text names its field and language and ends with `mark`. */
-const createContent = (mark: string) => {
+const createContent = (mark: string, projects?: Project[]) => {
   const text = (label: string, locale: Locale) => `Sample ${label} ${locale} ${mark}`
   const page = (id: PageId, locale: Locale) => ({
     title: text(`${id} title`, locale),
@@ -85,18 +119,7 @@ const createContent = (mark: string) => {
         results: [text(`result ${name}`, locale)],
       })),
     })),
-    projects: ["alpha", "beta", "gamma"].map((name) => ({
-      id: `project-${name}`,
-      stack: ["TypeScript"],
-      links: { github: `https://example.com/${name}?a=1&b=2` },
-      featured: true,
-      type: "web",
-      text: both((locale) => ({
-        slug: `project-${name}`,
-        title: text(`project ${name}`, locale),
-        description: text(`description ${name}`, locale),
-      })),
-    })),
+    projects: projects ?? ["alpha", "beta", "gamma"].map((name) => projectOf(name, mark)),
     site: {
       channels: both((locale) => [
         { kind: "linkedin", url: `https://example.com/profile?lang=${locale}&from=site` },
@@ -310,6 +333,14 @@ const parse = (html: string) => {
   }
 }
 
+const projectCardsOf = (document: ReturnType<typeof parse>): string[] =>
+  document.elements
+    .filter(
+      ({ name, attributes }) =>
+        name === "article" && (attributes.get("class")?.split(/\s+/).includes("card") ?? false)
+    )
+    .map(({ attributes }) => attributes.get("id") ?? "")
+
 const headingOf = (data: Content, id: PageId, locale: Locale): string =>
   id === "home" ? data.profile[locale].headline : data.pages[id][locale].title
 
@@ -321,7 +352,10 @@ const textsOf = (data: Content, id: PageId, locale: Locale): string[] => {
     home: [introduction, ...specialties, ...Object.values(items).map(({ label }) => label)],
     about: biography,
     experience: data.experience.map(({ text }) => text[locale].role),
-    projects: data.projects.map(({ text }) => text[locale].title),
+    projects: data.projects.flatMap(({ text }) => {
+      const localized = text[locale]
+      return localized ? [localized.title] : []
+    }),
     contact: [copy.heading, copy.body, ...Object.values(channelLabels)],
   }
   return texts[id]
@@ -562,6 +596,118 @@ describe("provisional static showcase", () => {
           `escaped-json-ld: ${code}`
         )
       }
+    })
+  })
+
+  it("shows at most three featured projects per language in catalog order", async () => {
+    const order = ["gamma", "alpha", "delta", "beta"]
+    const data = createContent(
+      SPECIAL,
+      order.map((name) => projectOf(name, SPECIAL))
+    )
+    await withShowcase(data, false, ({ read }) => {
+      for (const locale of ["en", "pt-BR"] as const) {
+        const cards = projectCardsOf(parse(read(fileOf(routeOf("home", locale)))))
+        const expected = order.slice(0, 3).map((name) => `project-${name}`)
+        check(cards.join() === expected.join(), `home-highlights-order: ${locale}`)
+        check(!cards.includes(`project-${order[3]}`), `home-highlights-extra: ${locale}`)
+      }
+    })
+  })
+
+  it("uses each language's text for Home highlights", async () => {
+    const data = createContent(SPECIAL, [
+      projectOf("english-only", SPECIAL, { locales: ["en"] }),
+      projectOf("both", SPECIAL),
+      projectOf("pt-third", SPECIAL),
+      projectOf("both-extra", SPECIAL),
+      projectOf("last", SPECIAL),
+    ])
+    await withShowcase(data, false, ({ read }) => {
+      const en = projectCardsOf(parse(read(fileOf(routeOf("home", "en")))))
+      check(
+        en.join() === ["english-only", "both", "pt-third"].map((name) => `project-${name}`).join(),
+        "home-en-language"
+      )
+      const pt = projectCardsOf(parse(read(fileOf(routeOf("home", "pt-BR")))))
+      check(
+        pt.join() === ["both", "pt-third", "both-extra"].map((name) => `project-${name}`).join(),
+        "home-pt-language"
+      )
+      check(!pt.includes("project-english-only"), "home-pt-absent-language")
+    })
+  })
+
+  it("filters out unfeatured projects before limiting Home highlights to three", async () => {
+    const data = createContent(SPECIAL, [
+      projectOf("plain", SPECIAL, { featured: false }),
+      projectOf("first", SPECIAL),
+      projectOf("second", SPECIAL),
+      projectOf("third", SPECIAL),
+    ])
+    await withShowcase(data, false, ({ read }) => {
+      for (const locale of ["en", "pt-BR"] as const) {
+        const cards = projectCardsOf(parse(read(fileOf(routeOf("home", locale)))))
+        check(
+          cards.join() === ["first", "second", "third"].map((name) => `project-${name}`).join(),
+          `featured-before-limit: ${locale}`
+        )
+        check(!cards.includes("project-plain"), `unfeatured-on-home: ${locale}`)
+      }
+    })
+  })
+
+  it("omits the Home projects section and CTA when no project is eligible in the language", async () => {
+    const data = createContent(SPECIAL, [
+      projectOf("english-only", SPECIAL, { locales: ["en"] }),
+      projectOf("plain", SPECIAL, { featured: false }),
+    ])
+    await withShowcase(data, false, ({ read }) => {
+      const copy = data.pages.home["pt-BR"]
+      const home = parse(read(fileOf(routeOf("home", "pt-BR"))))
+      check(!home.text.includes(words(copy.projects.title)), "projects-section-shown")
+      check(
+        !home.anchors.some(({ text }) => text === words(copy.projects.cta.label)),
+        "projects-cta-shown"
+      )
+      check(
+        home.anchors.some(({ text }) => text === words(copy.contact.cta.label)),
+        "contact-cta-missing"
+      )
+
+      const enCopy = data.pages.home.en
+      const en = parse(read(fileOf(routeOf("home", "en"))))
+      check(projectCardsOf(en).join() === "project-english-only", "en-card-missing")
+      check(en.text.includes(words(enCopy.projects.title)), "en-section-missing")
+      check(
+        en.anchors.some(({ text }) => text === words(enCopy.projects.cta.label)),
+        "en-cta-missing"
+      )
+    })
+  })
+
+  it("keeps every project with local text in the catalog, unaffected by highlights", async () => {
+    const order = ["zeta", "missing-pt", "alpha", "beta", "gamma", "omega"]
+    const data = createContent(SPECIAL, [
+      projectOf("zeta", SPECIAL),
+      projectOf("missing-pt", SPECIAL, { locales: ["en"] }),
+      projectOf("alpha", SPECIAL, { featured: false }),
+      projectOf("beta", SPECIAL),
+      projectOf("gamma", SPECIAL, { featured: false }),
+      projectOf("omega", SPECIAL),
+    ])
+    await withShowcase(data, false, ({ read }) => {
+      const en = projectCardsOf(parse(read(fileOf(routeOf("projects", "en")))))
+      check(en.join() === order.map((name) => `project-${name}`).join(), "catalog-en-order")
+      const pt = projectCardsOf(parse(read(fileOf(routeOf("projects", "pt-BR")))))
+      check(
+        pt.join() ===
+          order
+            .filter((name) => name !== "missing-pt")
+            .map((name) => `project-${name}`)
+            .join(),
+        "catalog-pt-order"
+      )
     })
   })
 
