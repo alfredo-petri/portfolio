@@ -25,3 +25,18 @@ RUN apt-get -o Acquire::Check-Valid-Until=false update \
 COPY --from=engine /usr/local/bin/ /usr/bin/
 COPY --from=engine /usr/local/libexec/docker/ /usr/libexec/docker/
 VOLUME /var/lib/docker
+
+# The two stages of a virtual machine, for what only another boot of a kernel proves. Kernel, QEMU and the
+# rest come from the same dated snapshot, and stay inside these images: nothing is installed on the host.
+FROM stand-ins AS guest
+RUN apt-get -o Acquire::Check-Valid-Until=false update \
+    && apt-get install -y --no-install-recommends initramfs-tools linux-image-cloud-amd64 openssh-server \
+    && rm -rf /var/lib/apt/lists/* \
+    && systemctl unmask systemd-udevd.service \
+    && systemctl enable ssh.service systemd-networkd.service
+
+FROM stand-ins AS virtual-machine
+RUN apt-get -o Acquire::Check-Valid-Until=false update \
+    && apt-get install -y --no-install-recommends e2fsprogs openssh-client qemu-system-x86 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=guest / /guest

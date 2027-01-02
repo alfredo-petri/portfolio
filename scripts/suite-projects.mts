@@ -19,6 +19,7 @@ export type OutcomeStatus = "passed" | "failed" | "skipped" | "todo"
 // temporary paths, CI tokens and shard index/total pairs are deliberately absent.
 export const CONTEXT_ENVIRONMENT_KEYS = [
   "ASTRO_TELEMETRY_DISABLED",
+  "PORTFOLIO_MACHINE",
   "PORTFOLIO_NGINX_IMAGE",
   "PORTFOLIO_RUNBOOK_MUTANTS",
 ] as const
@@ -128,6 +129,8 @@ export type Project = {
 
 const UNIT = ["{apps,packages}/**/*.test.{ts,tsx}"]
 const DATABASE = ["{apps,packages}/**/*.int.test.ts"]
+const START_GUARD = "infra/compose/test/integration/start-guard*.integration.test.mts"
+const START_GUARD_BOOT = "infra/compose/test/integration/start-guard-boot.integration.test.mts"
 
 // The mutation sweep of the restoration runbook (#36) divides itself with two variables. The
 // project is reserved and only exists once its file is in the tree: no empty project is declared.
@@ -264,10 +267,42 @@ const METADATA_PROJECTS: readonly Project[] = [
     runner: "node",
     summary: "Compose stacks, telemetry, firewall and units under systemd in containers",
     include: ["infra/compose/test/integration/*.test.mts"],
+    exclude: [START_GUARD],
     division: { kind: "shards", total: 5 },
     concurrency: 1,
     needs: { docker: true, postgresImage: true },
     timeout: 20,
+  },
+  {
+    name: "guard",
+    runner: "node",
+    summary:
+      "Crashes, signals, times and recovery of a guarded start, with real systemd and Docker",
+    include: [START_GUARD],
+    exclude: [START_GUARD_BOOT],
+    // One file in each part: they wait for real limits, and none shares its machine.
+    division: { kind: "shards", total: 4 },
+    concurrency: 1,
+    needs: { docker: true, postgresImage: true },
+    timeout: 20,
+  },
+  {
+    name: "machine",
+    runner: "node",
+    summary: "Guarded start across two boots of a virtual machine, with KVM and by emulation",
+    include: [START_GUARD_BOOT],
+    // The first one also runs by emulation where there is no KVM. The second one always does, so that the
+    // way out of a runner without KVM is known to work, and how long it takes.
+    division: {
+      kind: "variants",
+      variants: {
+        automatic: { PORTFOLIO_MACHINE: "automatic" },
+        emulation: { PORTFOLIO_MACHINE: "emulation" },
+      },
+    },
+    concurrency: 1,
+    needs: { docker: true },
+    timeout: 45,
   },
   {
     name: "deploy",

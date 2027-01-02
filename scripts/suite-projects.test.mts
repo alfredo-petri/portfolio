@@ -206,6 +206,34 @@ describe("test projects of the repository", () => {
     assert.equal(total("infra"), 3)
   })
 
+  it("proves the guarded start apart, and its boots with and without KVM", () => {
+    const folder = "infra/compose/test/integration"
+    const byFile = classify(readSources())
+    const guard = byFile.get("guard") ?? []
+    assert.equal(guard.length, 4)
+    assert.ok(guard.every((file) => file.startsWith(`${folder}/start-guard`)))
+    assert.ok(!(byFile.get("compose") ?? []).some((file) => file.includes("start-guard")))
+    assert.deepEqual(
+      units
+        .filter((unit) => unit.project === "guard")
+        .map((unit) => [unit.part, unit.files.length]),
+      [1, 2, 3, 4].map((part) => [`${part}/4`, 1])
+    )
+    // No runner can leave the emulation without a proof, whatever it finds.
+    const machine = PROJECTS.find(({ name }) => name === "machine")
+    assert.ok(machine)
+    assert.deepEqual(
+      units
+        .filter((unit) => unit.project === "machine")
+        .map((unit) => [unit.part, unit.files, childEnv(machine, unit, {}).PORTFOLIO_MACHINE]),
+      ["automatic", "emulation"].map((mode) => [
+        mode,
+        [`${folder}/start-guard-boot.integration.test.mts`],
+        mode,
+      ])
+    )
+  })
+
   it("measures only files that exist", () => {
     const files = classify(readSources())
     const keys = new Set(PROJECTS.flatMap((configured) => files.get(configured.name) ?? []))
@@ -379,11 +407,11 @@ describe("test projects of the repository", () => {
       runbookProject.exclusive?.map(({ parts }) => parts),
       [["1/12"]]
     )
-    // The sweep is the only one that needs more than 20 minutes.
+    // Only the sweep and the boots of a virtual machine by emulation need more than 20 minutes.
     assert.equal(runbookProject.timeout, 75)
     assert.deepEqual(
       PROJECTS.filter(({ timeout }) => timeout > 20).map(({ name }) => name),
-      ["runbook"]
+      ["machine", "runbook"]
     )
     const indexes = Array.from({ length: RUNBOOK_PARTS }, (_, at) => at + 1)
     const slices = divide(runbookProject, [RUNBOOK_FILE], {})

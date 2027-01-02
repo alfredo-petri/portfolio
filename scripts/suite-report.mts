@@ -124,7 +124,11 @@ export const contextEnvironment = (
       unitEnv.ASTRO_TELEMETRY_DISABLED ?? ambient.ASTRO_TELEMETRY_DISABLED ?? "1",
     ],
   ]
-  for (const key of ["PORTFOLIO_NGINX_IMAGE", "PORTFOLIO_RUNBOOK_MUTANTS"] as const) {
+  for (const key of [
+    "PORTFOLIO_MACHINE",
+    "PORTFOLIO_NGINX_IMAGE",
+    "PORTFOLIO_RUNBOOK_MUTANTS",
+  ] as const) {
     const value = unitEnv[key]
     if (typeof value === "string") pairs.push([key, value])
   }
