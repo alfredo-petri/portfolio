@@ -18,7 +18,7 @@ import {
   type Step,
 } from "../../../test/mcp-read.ts"
 import type { McpAuthorization, McpIdentity } from "./authorization.ts"
-import type { McpToolResult } from "./portfolio-read.ts"
+import type { McpToolList, McpToolResult } from "./portfolio-read.ts"
 
 const MISSING = "0190d5a0-0000-7000-8000-000000000012"
 const MUCH_LATER = new Date("2026-12-31T13:00:00Z")
@@ -87,6 +87,10 @@ describe("portfolio_read_contact_operation (Spec 007, P6a)", () => {
       arguments: { operationId: OPERATION },
       traceId: null,
     })
+    const acquire = (
+      { mcp }: ReturnType<typeof setup>,
+      request: ReturnType<typeof requestFor>
+    ): Promise<McpToolList | McpToolResult> => mcp[method](request)
     const expectNoRead = ({ state }: ReturnType<typeof setup>) => {
       expect(state.lookups).toBe(0)
       expect(state.attempts.size).toBe(0)
@@ -110,7 +114,7 @@ describe("portfolio_read_contact_operation (Spec 007, P6a)", () => {
       }
 
       const request = requestFor({ ...HOLDER_IDENTITY, ...trusted })
-      expect(await harness.settle(harness.mcp[method](request))).toEqual(UNAUTHENTICATED)
+      expect(await harness.settle(acquire(harness, request))).toEqual(UNAUTHENTICATED)
       expectNoRead(harness)
       expect(state.trail).not.toContain("grants:1")
     })
@@ -120,7 +124,7 @@ describe("portfolio_read_contact_operation (Spec 007, P6a)", () => {
       const request = { ...requestFor(HOLDER_IDENTITY), identity: undefined, startedAt: -elapsed }
       // Exercise the runtime boundary without a typed caller.
       const unverified = request as unknown as ReturnType<typeof requestFor>
-      const result = await harness.settle(harness.mcp[method](unverified))
+      const result = await harness.settle(acquire(harness, unverified))
       expect(result).toEqual(
         elapsed < 500 ? UNAUTHENTICATED : { kind: "failed", code: "unavailable" }
       )
@@ -142,7 +146,7 @@ describe("portfolio_read_contact_operation (Spec 007, P6a)", () => {
         state.operations.set(ORGANIZATION, [operationOf(OTHER_HOLDER.userId)])
       }
 
-      expect(await harness.settle(harness.mcp[method](request))).toEqual(UNAUTHENTICATED)
+      expect(await harness.settle(acquire(harness, request))).toEqual(UNAUTHENTICATED)
       expectNoRead(harness)
     })
 
@@ -163,7 +167,7 @@ describe("portfolio_read_contact_operation (Spec 007, P6a)", () => {
         Object.assign(request.identity, HOLDER_IDENTITY)
       }
 
-      const result = await harness.settle(harness.mcp[method](request))
+      const result = await harness.settle(acquire(harness, request))
       if (method === "listTools") {
         expect(result.kind === "listed" && result.tools.map(({ name }) => name)).toEqual([TOOL])
         expectNoRead(harness)
