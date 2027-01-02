@@ -29,7 +29,7 @@ const header = (locale: Locale, routeId: RouteId, pages: SitePages) =>
 const linksOf = (document: RenderedPage) =>
   [...document.querySelectorAll("a[href], button")].map((link) => ({
     href: link.getAttribute("href"),
-    name: link.textContent?.trim(),
+    name: link.getAttribute("aria-label") ?? link.textContent?.trim(),
     language: link.getAttribute("hreflang"),
   }))
 
@@ -44,7 +44,7 @@ describe("navigation (RG2, CA-02)", () => {
     const english = await header("en", "experience", UNEVEN)
     expect(linksOf(english).map(({ href, name }) => [href, name])).toEqual([
       ["/", "Home"],
-      ["/pt-br", "Português: página inicial"],
+      ["/pt-br", "PT-BR: página inicial, Português"],
       ["/about", "About"],
       ["/experience", "Experience"],
       ["/contact", "Contact"],
@@ -89,8 +89,10 @@ describe("language switcher (RG3, CA-02)", () => {
       href: link?.getAttribute("href"),
       hreflang: link?.getAttribute("hreflang"),
       lang: link?.getAttribute("lang"),
-      name: link?.textContent?.trim(),
+      text: link?.textContent?.trim(),
+      name: link?.getAttribute("aria-label"),
       warning: document.querySelector("header p")?.textContent?.trim(),
+      described: link?.getAttribute("aria-describedby") ?? undefined,
     }
   }
 
@@ -99,8 +101,10 @@ describe("language switcher (RG3, CA-02)", () => {
       href: "/pt-br/sobre",
       hreflang: "pt-BR",
       lang: "pt-BR",
-      name: "Português",
+      text: "PT-BR",
+      name: "PT-BR, Português",
       warning: undefined,
+      described: undefined,
     })
   })
 
@@ -109,16 +113,47 @@ describe("language switcher (RG3, CA-02)", () => {
       href: "/pt-br",
       hreflang: "pt-BR",
       lang: "pt-BR",
-      name: "Português: página inicial",
+      text: "PT-BR: página inicial",
+      name: "PT-BR: página inicial, Português",
       warning: "This page is not available in Portuguese.",
+      described: "language-warning",
     })
     const onlyPortuguese = { ...NONE, projects: { "pt-BR": "/pt-br/projetos" } }
     expect(await switcher("pt-BR", "projects", onlyPortuguese)).toEqual({
       href: "/",
       hreflang: "en",
       lang: "en",
-      name: "English: home page",
+      text: "EN: home page",
+      name: "EN: home page, English",
       warning: "Esta página não está disponível em inglês.",
+      described: "language-warning",
+    })
+  })
+
+  it("keeps EN before PT-BR and makes a link only of the other language", async () => {
+    const segments = async (locale: Locale) => {
+      const group = (await header(locale, "home", NONE)).querySelector("header [role=group]")
+      return {
+        label: group?.getAttribute("aria-label"),
+        segments: [...(group?.children ?? [])].map((child) => [
+          child.tagName,
+          child.textContent?.trim(),
+        ]),
+      }
+    }
+    expect(await segments("en")).toEqual({
+      label: "Language",
+      segments: [
+        ["SPAN", "EN"],
+        ["A", "PT-BR"],
+      ],
+    })
+    expect(await segments("pt-BR")).toEqual({
+      label: "Idioma",
+      segments: [
+        ["A", "EN"],
+        ["SPAN", "PT-BR"],
+      ],
     })
   })
 })

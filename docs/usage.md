@@ -6,9 +6,9 @@ Use Node 26 LTS, Git and pnpm 11.8.0. In your authorized checkout, run `pnpm ins
 
 ## Available now
 
-- **Languages:** English at `/` and Brazilian Portuguese under `/pt-br`. The language link in the header opens the same page in the other language and works without JavaScript. The site does not pick a language from your browser settings.
+- **Languages:** English at `/` and Brazilian Portuguese under `/pt-br`. The header shows `EN | PT-BR`, always in this order: your current language is plain text and the other one is a link to the same page. When a page has no translation, the link names the page that it opens instead. It works without JavaScript. The site does not pick a language from your browser settings.
 - **Former addresses:** `/en` and `/pt-BR`, with or without a trailing slash, redirect to `/` and `/pt-br` in a single step.
-- **Theme:** the theme menu offers light, dark and system. Your choice is saved in the browser and applied before the page appears, including on the not-found page. Reduced-motion preferences are respected.
+- **Theme:** the site follows your system until you choose. The “Dark mode” switch (“Modo escuro” in Portuguese) changes to the opposite of the theme on the page and keeps it, and **Auto** follows the system again; a check mark shows when Auto is on. Your choice is saved in the browser and applied before the page appears, including on the not-found page. Without JavaScript, the page follows the system and shows no theme controls. Reduced-motion preferences are respected.
 - **Keyboard:** the first <kbd>Tab</kbd> shows “Skip to content”. Every control is reachable with a visible focus indicator.
 - **Not found:** unknown addresses show a page in both languages with links to each home page.
 

@@ -19,18 +19,18 @@ const links = navigationLinks(pages, locale)
 const warningId = target.untranslated ? "language-warning" : undefined
 ---
 
-<header class="border-border border-b">
-  <div class="mx-auto flex h-14 max-w-5xl items-center justify-between gap-4 px-4 md:px-6">
+<header class="border-border border-b wrap-anywhere">
+  <div class="mx-auto flex min-h-14 max-w-5xl flex-wrap items-center justify-between gap-x-2 gap-y-1 px-4 py-1.5 md:px-6">
     <nav aria-label={t(locale, "nav.label")}>
       <a
         href={localizePath("home", locale)}
         aria-current={routeId === "home" ? "page" : undefined}
-        class="rounded-md px-2 py-1 font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
+        class="inline-flex min-h-11 min-w-11 items-center rounded-md px-2 font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
       >
         {t(locale, "nav.home")}
       </a>
     </nav>
-    <div class="flex h-8 items-center gap-2">
+    <div class="flex max-w-full min-w-0 flex-wrap items-center gap-x-1 gap-y-1 sm:gap-x-2">
       <LanguageSwitcher locale={locale} target={target} describedBy={warningId} />
       <slot name="actions" />
     </div>
@@ -48,7 +48,7 @@ const warningId = target.untranslated ? "language-warning" : undefined
             <a
               href={href}
               aria-current={routeId === id ? "page" : undefined}
-              class="text-muted-foreground hover:text-foreground aria-[current=page]:text-foreground inline-block rounded-md px-2 py-1 text-sm aria-[current=page]:underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
+              class="text-muted-foreground hover:text-foreground aria-[current=page]:text-foreground inline-flex min-h-11 min-w-11 items-center rounded-md px-2 text-sm aria-[current=page]:underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
             >
               {t(locale, `nav.${id}`)}
             </a>
