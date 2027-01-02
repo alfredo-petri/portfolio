@@ -51,12 +51,12 @@ Home, Sobre, Experiência, Projetos e Contato saem de `showcase/` só na Vercel,
 - **Idioma:** o chip `EN | PT-BR` segue a [regra do alternador](../internacionalizacao.md#critérios-para-a-web-e-o-cms).
 - **Contato:** a pergunta é a maior voz da página e cada canal é um bloco clicável com o endereço visível. LinkedIn vem primeiro e em destaque, seja qual for a ordem em `content.json`; os demais seguem a ordem do arquivo. O build recusa LinkedIn e GitHub fora de `https://` e e-mail que não seja `mailto:` com um só endereço, sem parâmetros.
 - **Cenas:** [`scenes.mjs`](../../showcase/scenes.mjs) insere no HTML os SVG de `showcase/scenes/`, sem requisição própria. As cores e o recorte ficam no fim de `style.css`. Regras visuais no [design system](../design-system.md#o-que-já-existe).
-- As cenas e a composição de Contato existem só nestas páginas. O Astro já tem o próprio chip e o próprio `switch`, com o mesmo comportamento, e só substitui a vitrine na [troca conjunta](../../specs/005-site-publico.md#entregas-visuais-e-transição).
+- A composição de Contato existe só nestas páginas. O Astro já tem o próprio chip e o próprio `switch`, com o mesmo comportamento, e [cópias das cenas](../design-system.md#o-que-já-existe), iguais por teste; ele só substitui a vitrine na [troca conjunta](../../specs/005-site-publico.md#entregas-visuais-e-transição).
 - Na Home, entram até 3 projetos com texto no idioma e `featured: true`, na ordem do catálogo, filtrando os dois critérios antes do limite. Sem nenhum elegível, a seção de projetos e seu CTA são omitidos nesse idioma. Em Projetos, aparecem todos os itens com texto no idioma, sem filtro nem limite nesta versão. As dez páginas não têm RUM.
 - A [autorização por item e idioma](../../specs/005-site-publico.md#insumos-para-publicação) vale também para `showcase/content.json`. Nenhum dado privado entra ali, porque o repositório é público.
 - O teste [`scripts/showcase.test.mts`](../../scripts/showcase.test.mts) usa só dados fictícios, da massa em [`showcase-fixture.mts`](../../scripts/showcase-fixture.mts).
 - `pnpm build`, `pnpm dev` e as imagens Docker não usam `showcase/`.
-- Ao publicar as páginas em Astro, remover `showcase/`, o trecho do comando em [`vercel-config.ts`](../../apps/web/src/deploy/vercel-config.ts) (e gerar `vercel.json` de novo), a linha do `.dockerignore`, esta seção e a exceção da spec.
+- Ao publicar as páginas em Astro, remover `showcase/`, o teste [`showcase-parity.test.ts`](../../apps/web/src/components/landscape/showcase-parity.test.ts), o trecho do comando em [`vercel-config.ts`](../../apps/web/src/deploy/vercel-config.ts) (e gerar `vercel.json` de novo), a linha do `.dockerignore`, esta seção e a exceção da spec.
 
 ## Como verificar
 

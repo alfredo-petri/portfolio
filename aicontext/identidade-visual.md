@@ -208,6 +208,6 @@ Antes de aprovar uma peça:
 
 - [Design system](design-system.md): componentes, estados e acessibilidade
 - [Spec 005](../specs/005-site-publico.md#identidade-visual-e-controles): requisitos e decisões aprovadas
-- [Cenas em SVG](../showcase/scenes/) e [estilos da vitrine](../showcase/style.css): fonte dos desenhos e das cores atuais
+- [Cenas em SVG](../showcase/scenes/) e [estilos da vitrine](../showcase/style.css): fonte dos desenhos e das cores atuais, com [cópia no Astro](design-system.md#o-que-já-existe) igual por teste
 - [Tokens do site](../apps/web/src/styles/global.css): fonte dos valores em código
 - [Internacionalização](internacionalizacao.md): idiomas e revisão de textos
