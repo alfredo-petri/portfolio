@@ -459,7 +459,7 @@ test.describe("browser RUM", () => {
           missing.src = "/missing-asset.png?q=secret"
           document.body.append(missing)
         })
-        await page.getByRole("button", { name: "Theme" }).click()
+        await page.getByRole("switch", { name: "Dark mode", exact: true }).click()
         await page.waitForTimeout(100)
         await waitForPost(posts, (payload) =>
           spansOf(payload).some((span) => span.name === "js_error")

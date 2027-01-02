@@ -1,0 +1,496 @@
+{
+  "profile": {
+    "en": {
+      "headline": "Full Stack Software Engineer",
+      "introduction": "I’m Alfredo Petri. I build generative AI agents that extract and check invoice data, and I integrate SAP ERP with other business systems. My work spans TypeScript APIs, React dashboards and mobile apps built with React Native.",
+      "biography": [
+        "Reading an invoice is only part of the job. The software also has to work out what each value represents and check it. I use multimodal optical character recognition and large language models to extract, classify and validate that data. I also integrate SAP ERP with other systems using RFC, OData and REST APIs. I’ve added audit trails so teams can trace transactions across systems.",
+        "I help my team use AI in software development. I use it to write specifications, plan changes, implement features, review code and write automated tests. I create reusable skills for agents and connect them to tools through the Model Context Protocol (MCP).",
+        "One practical question is how to share instructions across coding assistants. I built a JavaScript command-line tool to distribute them from a single source and check what’s installed. Suppose a team wanted its assistants to define an API contract before writing the implementation. The team could share that instruction through the tool. Checking the code against the contract would still be a separate step.",
+        "In my previous role, I led frontend development for web and mobile applications in urban mobility. One decision was where to manage state. I used Zustand for application state and TanStack Query to fetch and cache data from the server.",
+        "Earlier in my IT career, I supported users, taught networking and introductory web development, and coordinated infrastructure, security and support teams. I also built websites and worked with IT teams in other countries.",
+        "In Scriptum, a multilingual publishing library, I kept review rules separate from the code that stores edits. The same rules apply however a proposal arrives. When an editor accepts an AI translation, the library creates a draft and leaves the published text in place."
+      ],
+      "specialties": [
+        "Web and mobile development with TypeScript, React and React Native",
+        "Backend development with Node.js and NestJS, and SAP ERP integrations",
+        "Generative AI in products: extracting, classifying and validating invoice data",
+        "AI in engineering: reusable agent skills and Model Context Protocol (MCP) integrations"
+      ]
+    },
+    "pt-BR": {
+      "headline": "Engenheiro de software full stack",
+      "introduction": "Sou Alfredo Petri. Desenvolvo agentes de IA generativa que extraem e conferem dados de notas fiscais e integro o SAP ERP a outros sistemas de gestão. Minha trajetória inclui APIs em TypeScript, painéis em React e aplicativos móveis em React Native.",
+      "biography": [
+        "Ler uma nota fiscal é só parte do trabalho. O sistema também precisa identificar o que cada valor representa e conferir os dados. Uso reconhecimento óptico de caracteres multimodal e grandes modelos de linguagem para extrair, classificar e validar esses dados. Também integro o SAP ERP a outros sistemas por meio de RFC, OData e APIs REST. Implementei trilhas de auditoria para que as equipes possam rastrear transações entre sistemas.",
+        "Ajudo a equipe a usar IA no desenvolvimento de software. Uso IA para escrever especificações, planejar mudanças, implementar funcionalidades, revisar código e escrever testes automatizados. Crio skills reutilizáveis para agentes e uso o Model Context Protocol (MCP) para conectá-los a ferramentas.",
+        "Uma questão prática é como compartilhar instruções entre assistentes de programação. Criei uma ferramenta de linha de comando em JavaScript para distribuí-las a partir de uma fonte comum e conferir o que está instalado. Suponha que uma equipe queira que os assistentes definam o contrato de uma API antes de implementá-la. A equipe poderia compartilhar essa instrução pela ferramenta. Conferir se o código segue o contrato ainda seria uma etapa à parte.",
+        "Na função anterior, liderei o desenvolvimento de frontend de aplicações web e mobile para mobilidade urbana. Uma das decisões foi onde gerenciar o estado. Usei o Zustand para o estado da aplicação e o TanStack Query para buscar e armazenar em cache os dados do servidor.",
+        "No início da minha trajetória em TI, prestei suporte a usuários, dei aulas de redes e de introdução ao desenvolvimento web e coordenei equipes de infraestrutura, segurança e suporte. Também desenvolvi sites e trabalhei com equipes de TI de outros países.",
+        "No Scriptum, uma biblioteca de publicação multilíngue, separei as regras de revisão do código que grava as alterações. As mesmas regras valem independentemente de como a proposta chega. Quando um editor aceita uma tradução sugerida pela IA, a biblioteca cria um rascunho e mantém o texto publicado no ar."
+      ],
+      "specialties": [
+        "Desenvolvimento web e mobile com TypeScript, React e React Native",
+        "Desenvolvimento de backend com Node.js e NestJS e integrações com o SAP ERP",
+        "IA generativa em produtos: extração, classificação e validação de dados de notas fiscais",
+        "IA na engenharia: skills reutilizáveis para agentes e integrações via Model Context Protocol (MCP)"
+      ]
+    }
+  },
+  "experience": [
+    {
+      "id": "exp-01",
+      "start": "2026-03",
+      "end": null,
+      "technologies": [
+        "TypeScript",
+        "React",
+        "Next.js",
+        "Node.js",
+        "NestJS",
+        "SAP ERP",
+        "RFC",
+        "OData",
+        "REST",
+        "MCP"
+      ],
+      "text": {
+        "en": {
+          "organization": "Sipal | Agronegócio",
+          "role": "Full Stack Software Engineer",
+          "summary": "I build AI agents that extract, classify and validate invoice data. I also connect SAP ERP to internal applications and third-party systems.",
+          "results": [
+            "I captured operational data that teams hadn’t tracked before, making it available for analysis and reporting.",
+            "I implemented audit trails, access controls and data integrity checks.",
+            "I defined architectural patterns and testing strategies and built reusable agent skills and MCP integrations."
+          ]
+        },
+        "pt-BR": {
+          "organization": "Sipal | Agronegócio",
+          "role": "Engenheiro de software full stack",
+          "summary": "Desenvolvo agentes de IA que extraem, classificam e validam dados de notas fiscais. Também integro o SAP ERP a aplicações internas e sistemas de terceiros.",
+          "results": [
+            "Passei a registrar dados operacionais que as equipes antes não acompanhavam e os disponibilizei para análises e relatórios.",
+            "Implementei trilhas de auditoria, controles de acesso e verificações de integridade dos dados.",
+            "Defini padrões de arquitetura e estratégias de testes e desenvolvi skills reutilizáveis para agentes e integrações via MCP."
+          ]
+        }
+      }
+    },
+    {
+      "id": "exp-02",
+      "start": "2025-01",
+      "end": "2026-03",
+      "technologies": [
+        "React",
+        "React Native",
+        "TypeScript",
+        "Expo",
+        "Zustand",
+        "TanStack Query",
+        "React Hook Form",
+        "Zod",
+        "WebSocket",
+        "Jest",
+        "Vitest",
+        "Testing Library"
+      ],
+      "text": {
+        "en": {
+          "organization": "Bike Fácil",
+          "role": "Fullstack Software Engineer",
+          "summary": "I led frontend architecture and development for web dashboards and mobile apps on an urban mobility platform. The applications communicated with connected devices in real time.",
+          "results": [
+            "I organized the frontend into layers and grouped code by feature. I used Zustand for application state and TanStack Query to fetch and cache server data.",
+            "I defined and implemented the automated testing strategy and contributed to CI/CD pipelines for code analysis, tests, builds and deployment."
+          ]
+        },
+        "pt-BR": {
+          "organization": "Bike Fácil",
+          "role": "Engenheiro de software full stack",
+          "summary": "Liderei a arquitetura e o desenvolvimento de frontend de painéis web e aplicativos móveis de uma plataforma de mobilidade urbana. As aplicações se comunicavam com dispositivos conectados em tempo real.",
+          "results": [
+            "Organizei o frontend em camadas e agrupei o código por funcionalidade. Usei o Zustand para o estado da aplicação e o TanStack Query para buscar e armazenar em cache os dados do servidor.",
+            "Defini e implementei a estratégia de testes automatizados e contribuí para os fluxos de CI/CD de análise de código, testes, compilação e implantação."
+          ]
+        }
+      }
+    },
+    {
+      "id": "exp-03",
+      "start": "2024-06",
+      "end": "2024-12",
+      "technologies": [
+        "React Native",
+        "REST",
+        "IoT",
+        "React",
+        "JavaScript",
+        "Sass",
+        "PHP",
+        "WordPress"
+      ],
+      "text": {
+        "en": {
+          "organization": "Petri Soluções",
+          "role": "Fullstack Software Engineer",
+          "summary": "I developed a mobile proof of concept for smart bike parking and built websites for small businesses and startups.",
+          "results": [
+            "I connected the React Native prototype to external REST APIs, access control systems and smart locks to demonstrate that the integrations worked together.",
+            "I built a news blog with WordPress and developed company websites and landing pages with React."
+          ]
+        },
+        "pt-BR": {
+          "organization": "Petri Soluções",
+          "role": "Engenheiro de software full stack",
+          "summary": "Desenvolvi uma prova de conceito mobile para bicicletários inteligentes e sites para pequenas empresas e startups.",
+          "results": [
+            "Integrei o protótipo em React Native a APIs REST externas, sistemas de controle de acesso e travas inteligentes para demonstrar o funcionamento conjunto dessas integrações.",
+            "Criei um blog de notícias com WordPress e desenvolvi sites institucionais e páginas de campanha com React."
+          ]
+        }
+      }
+    },
+    {
+      "id": "exp-04",
+      "start": "2022-03",
+      "end": "2024-05",
+      "technologies": [
+        "React",
+        "React Native Web",
+        "TypeScript",
+        "MUI",
+        "Vite",
+        "Sass",
+        "Docker",
+        "Docker Compose",
+        "GitHub Actions"
+      ],
+      "text": {
+        "en": {
+          "organization": "Agência BOZ",
+          "role": "Frontend Software Engineer",
+          "summary": "I contributed to web and mobile interfaces for invoicing and inventory management, as well as e-commerce and online learning platforms.",
+          "results": [
+            "I integrated geolocation and shipping quote APIs into an e-commerce platform.",
+            "I helped migrate projects from Create React App to Vite, refactored legacy Sass styles and supported the team’s work on Docker environments and GitHub Actions pipelines."
+          ]
+        },
+        "pt-BR": {
+          "organization": "Agência BOZ",
+          "role": "Engenheiro de software frontend",
+          "summary": "Contribuí para interfaces web e mobile de emissão de notas fiscais e controle de estoque e para plataformas de comércio eletrônico e ensino a distância.",
+          "results": [
+            "Integrei APIs de geolocalização e cotação de frete a uma plataforma de comércio eletrônico.",
+            "Participei da migração de projetos de Create React App para Vite, refatorei estilos legados em Sass e apoiei a equipe na configuração de ambientes Docker e fluxos do GitHub Actions."
+          ]
+        }
+      }
+    }
+  ],
+  "projects": [
+    {
+      "id": "ai-dev-framework",
+      "stack": ["Node.js", "JavaScript", "MCP", "SQLite"],
+      "links": {
+        "github": "https://github.com/alfredo-petri/ai-dev-framework"
+      },
+      "featured": true,
+      "type": "library",
+      "text": {
+        "en": {
+          "slug": "supervised-ai-agents",
+          "title": "AI Dev Framework: who approves an agent’s work?",
+          "description": "I built AI Dev Framework so coding agents can share engineering instructions across projects. Its MCP server is read-only by default. In supervised mode, an agent can request a check, but a person must sign the approval before it runs. Passing the check still leaves the merge to a human."
+        },
+        "pt-BR": {
+          "slug": "agentes-de-ia-supervisionados",
+          "title": "AI Dev Framework: quem aprova o trabalho do agente?",
+          "description": "Criei o AI Dev Framework para que agentes de programação usem as mesmas instruções de engenharia em diferentes projetos. Por padrão, o servidor MCP só permite leitura. No modo supervisionado, o agente pode pedir uma verificação, mas ela só roda após uma pessoa assinar a autorização. Mesmo se passar, a decisão de integrar a mudança continua nas mãos de quem revisa."
+        }
+      }
+    },
+    {
+      "id": "editorial-core",
+      "stack": ["TypeScript", "PostgreSQL", "Drizzle ORM", "Vitest"],
+      "links": {
+        "github": "https://github.com/alfredo-petri/scriptum"
+      },
+      "featured": true,
+      "type": "library",
+      "text": {
+        "en": {
+          "slug": "ai-translation-review",
+          "title": "Scriptum: human review for AI translations",
+          "description": "I designed and built the core of Scriptum, a multilingual publishing library. When an editor accepts an AI translation proposal, Scriptum creates a draft. The published version stays online. Review, editorial approval and publication are separate steps. Anyone can install the stable release."
+        },
+        "pt-BR": {
+          "slug": "revisao-de-traducoes-por-ia",
+          "title": "Scriptum: revisão humana de traduções por IA",
+          "description": "Projetei e desenvolvi o núcleo do Scriptum, uma biblioteca de publicação multilíngue. Quando um editor aceita uma tradução proposta pela IA, o Scriptum cria um rascunho. A versão publicada continua no ar. Revisão, aprovação editorial e publicação são etapas distintas. Qualquer pessoa pode instalar a versão estável."
+        }
+      }
+    },
+    {
+      "id": "rider-app",
+      "stack": ["React Native", "Expo", "TypeScript"],
+      "links": {},
+      "featured": true,
+      "type": "mobile",
+      "text": {
+        "en": {
+          "slug": "bike-sharing-app",
+          "title": "Bike sharing: from map to ride",
+          "description": "I built most of the iOS and Android app that riders use for a bike-sharing service. Riders find a station on the map and scan a QR code to ask the service to unlock a bike. Once the ride starts, they can track it in real time."
+        },
+        "pt-BR": {
+          "slug": "app-de-bicicletas-compartilhadas",
+          "title": "Bicicletas compartilhadas: do mapa à viagem",
+          "description": "Desenvolvi a maior parte do aplicativo para iOS e Android que os ciclistas usam em um serviço de bicicletas compartilhadas. Pelo app, o ciclista localiza uma estação no mapa e lê um código QR para solicitar o desbloqueio da bicicleta. Quando a viagem começa, pode acompanhá-la em tempo real."
+        }
+      }
+    },
+    {
+      "id": "document-workflow",
+      "stack": ["NestJS", "TypeScript", "MongoDB"],
+      "links": {},
+      "featured": false,
+      "type": "api",
+      "text": {
+        "en": {
+          "slug": "retrying-purchase-requests",
+          "title": "Picking up an interrupted purchase request",
+          "description": "I contributed to the purchasing integration for a document processing service. The service saves progress after each step. Before retrying, it checks the current task and, when possible, asks the other system whether the action took effect. If the other system doesn’t reply, it may still be unclear whether it created the order."
+        },
+        "pt-BR": {
+          "slug": "retomada-de-solicitacoes-de-compra",
+          "title": "Retomada de uma solicitação de compra interrompida",
+          "description": "Contribuí para a integração de compras de um serviço de processamento de documentos. O serviço salva o progresso a cada etapa. Antes de tentar de novo, consulta a tarefa atual e, quando possível, verifica no outro sistema se a ação teve efeito. Se o outro sistema não responder, ainda pode haver dúvida sobre a criação do pedido."
+        }
+      }
+    }
+  ],
+  "site": {
+    "channels": {
+      "en": [
+        {
+          "kind": "linkedin",
+          "url": "https://www.linkedin.com/in/alfredo-augusto-petri/"
+        },
+        {
+          "kind": "github",
+          "url": "https://github.com/alfredo-petri"
+        }
+      ],
+      "pt-BR": [
+        {
+          "kind": "linkedin",
+          "url": "https://www.linkedin.com/in/alfredo-augusto-petri/"
+        },
+        {
+          "kind": "github",
+          "url": "https://github.com/alfredo-petri"
+        }
+      ]
+    },
+    "blogInNavigation": {
+      "en": false,
+      "pt-BR": false
+    },
+    "privacyNotice": {
+      "en": null,
+      "pt-BR": null
+    }
+  },
+  "pages": {
+    "about": {
+      "en": {
+        "title": "About",
+        "route": "/about",
+        "seo": {
+          "title": "About Alfredo Petri — Software architecture and AI",
+          "description": "How I use AI from specification to testing, and how Scriptum keeps the published text online when an editor accepts a translation."
+        }
+      },
+      "pt-BR": {
+        "title": "Sobre",
+        "route": "/pt-br/sobre",
+        "seo": {
+          "title": "Sobre Alfredo Petri — Arquitetura de software e IA",
+          "description": "Como uso IA da especificação aos testes e como o Scriptum mantém o texto publicado no ar quando um editor aceita uma tradução."
+        }
+      },
+      "jsonLd": {
+        "@type": "Person",
+        "name": "Alfredo Petri"
+      }
+    },
+    "experience": {
+      "en": {
+        "title": "Experience",
+        "route": "/experience",
+        "seo": {
+          "title": "Alfredo Petri — Engineering experience",
+          "description": "I worked on web and mobile apps for urban mobility. Today I develop AI agents for invoice processing and integrate SAP ERP with other systems."
+        }
+      },
+      "pt-BR": {
+        "title": "Experiência",
+        "route": "/pt-br/experiencia",
+        "seo": {
+          "title": "Alfredo Petri — Experiência em engenharia de software",
+          "description": "Trabalhei em aplicações web e mobile para mobilidade urbana. Hoje desenvolvo agentes de IA para processar notas fiscais e integro o SAP ERP a outros sistemas."
+        }
+      }
+    },
+    "projects": {
+      "en": {
+        "title": "Projects",
+        "route": "/projects",
+        "seo": {
+          "title": "Software projects by Alfredo Petri",
+          "description": "Explore AI Dev Framework, Scriptum, a bike-sharing app and a purchasing integration. See what I built and how each project works."
+        },
+        "linkLabels": {
+          "ai-dev-framework": {
+            "github": "View AI Dev Framework on GitHub"
+          },
+          "editorial-core": {
+            "github": "View Scriptum on GitHub"
+          }
+        }
+      },
+      "pt-BR": {
+        "title": "Projetos",
+        "route": "/pt-br/projetos",
+        "seo": {
+          "title": "Projetos de software de Alfredo Petri",
+          "description": "Conheça o AI Dev Framework, o Scriptum, um app de bicicletas compartilhadas e uma integração de compras. Veja minha contribuição em cada projeto."
+        },
+        "linkLabels": {
+          "ai-dev-framework": {
+            "github": "Ver o AI Dev Framework no GitHub"
+          },
+          "editorial-core": {
+            "github": "Ver o Scriptum no GitHub"
+          }
+        }
+      },
+      "order": ["ai-dev-framework", "editorial-core", "rider-app", "document-workflow"]
+    },
+    "home": {
+      "en": {
+        "title": "Home",
+        "route": "/",
+        "seo": {
+          "title": "Alfredo Petri — Full Stack Software Engineer",
+          "description": "Explore my work on AI agents for invoice processing, SAP ERP integrations and web and mobile applications."
+        },
+        "specialties": {
+          "title": "Specialties"
+        },
+        "projects": {
+          "title": "Featured projects",
+          "cta": {
+            "label": "View my projects",
+            "href": "/projects"
+          }
+        },
+        "experience": {
+          "title": "Recent experience",
+          "items": {
+            "exp-01": {
+              "label": "Agribusiness",
+              "href": "/experience#exp-01"
+            },
+            "exp-02": {
+              "label": "Urban mobility",
+              "href": "/experience#exp-02"
+            }
+          }
+        },
+        "contact": {
+          "cta": {
+            "label": "Get in touch",
+            "href": "/contact"
+          }
+        }
+      },
+      "pt-BR": {
+        "title": "Início",
+        "route": "/pt-br",
+        "seo": {
+          "title": "Alfredo Petri — Engenheiro de software full stack",
+          "description": "Conheça meu trabalho com agentes de IA para processar notas fiscais, integrações com o SAP ERP e aplicações web e mobile."
+        },
+        "specialties": {
+          "title": "Especialidades"
+        },
+        "projects": {
+          "title": "Projetos em destaque",
+          "cta": {
+            "label": "Ver meus projetos",
+            "href": "/pt-br/projetos"
+          }
+        },
+        "experience": {
+          "title": "Experiência recente",
+          "items": {
+            "exp-01": {
+              "label": "Agronegócio",
+              "href": "/pt-br/experiencia#exp-01"
+            },
+            "exp-02": {
+              "label": "Mobilidade urbana",
+              "href": "/pt-br/experiencia#exp-02"
+            }
+          }
+        },
+        "contact": {
+          "cta": {
+            "label": "Entre em contato",
+            "href": "/pt-br/contato"
+          }
+        }
+      },
+      "jsonLd": {
+        "@type": "WebSite",
+        "name": "Alfredo Petri"
+      }
+    },
+    "contact": {
+      "en": {
+        "title": "Contact",
+        "route": "/contact",
+        "seo": {
+          "title": "Contact Alfredo Petri",
+          "description": "Get in touch about a software project. Describe who will use it, what they need to do and the problem you’re trying to solve."
+        },
+        "copy": {
+          "heading": "What are you building?",
+          "body": "Tell me who it’s for, what they need to do and where you’re stuck. A short example is a good place to start."
+        },
+        "channelLabels": {
+          "linkedin": "LinkedIn",
+          "github": "GitHub"
+        }
+      },
+      "pt-BR": {
+        "title": "Contato",
+        "route": "/pt-br/contato",
+        "seo": {
+          "title": "Fale com Alfredo Petri",
+          "description": "Entre em contato sobre um projeto de software. Conte quem vai usá-lo, o que essas pessoas precisam fazer e qual problema você quer resolver."
+        },
+        "copy": {
+          "heading": "O que você está desenvolvendo?",
+          "body": "Conte para quem é o projeto, o que essas pessoas precisam fazer e onde está a dificuldade. Um exemplo curto é um bom começo."
+        },
+        "channelLabels": {
+          "linkedin": "LinkedIn",
+          "github": "GitHub"
+        }
+      }
+    }
+  }
+}

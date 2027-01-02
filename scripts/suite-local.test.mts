@@ -20,19 +20,18 @@ import { Repository } from "./suite-files.mts"
 import { settleAllOrThrow } from "../infra/docker/test/helpers/containers.mts"
 import {
   divide,
+  planJobs,
   type Project,
+  readDurations,
+  readSources,
   ROOT,
   runbookProject,
   RUNBOOK_FILE,
   RUNBOOK_PARTS,
 } from "./suite-projects.mts"
-import {
-  assertRunbookSweepAllowed,
-  childEnv,
-  pullPinned,
-  quickSelection,
-  selectUnits,
-} from "./suite-run.mts"
+import { CI_ONLY_TESTS, PUSH_FILES, quickSelection, reportUnits } from "./suite-push.mts"
+import { makeContext, planProblems, type UnitReport, unitProblems } from "./suite-report.mts"
+import { assertRunbookSweepAllowed, childEnv, pullPinned, selectUnits } from "./suite-run.mts"
 
 const cleanGitEnvironment = (): NodeJS.ProcessEnv =>
   Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
@@ -277,6 +276,56 @@ describe("local selection", () => {
       assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS, "all")
       assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX, index)
       assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, "12")
+    }
+  })
+
+  it("gives the exact files of the pre-push only to its own units, never from the shell", () => {
+    const functional = project({ name: "functional", runner: "vitest" })
+    const unit = { project: "functional", part: "local", files: ["apps/f.test.ts"], env: {} }
+    const inherited = { [PUSH_FILES]: '["apps/other.test.ts"]' }
+    const ordinary = childEnv(functional, unit, inherited)
+    assert.ok(Object.hasOwn(ordinary, PUSH_FILES))
+    assert.equal(ordinary[PUSH_FILES], undefined)
+    const own = JSON.stringify(unit.files)
+    const pushed = childEnv(functional, { ...unit, env: { [PUSH_FILES]: own } }, inherited)
+    assert.equal(pushed[PUSH_FILES], own)
+  })
+
+  it("asks the CI for the tests that only it runs, and refuses them missing or skipped there", () => {
+    const jobs = planJobs(readSources(), readDurations())
+    const ci = { GITHUB_ACTIONS: "true", GITHUB_WORKFLOW: "Product CI" }
+    for (const file of CI_ONLY_TESTS) {
+      const owners = jobs.filter(({ units }) => units.some(({ files }) => files.includes(file)))
+      assert.deepEqual(
+        owners.map(({ name }) => name),
+        ["tooling"]
+      )
+      const units = owners.flatMap((job) => job.units)
+      assert.deepEqual(reportUnits(units, ci), units)
+      const local = reportUnits(units, {})
+      assert.ok(local.every(({ files }) => files.length > 0 && !files.includes(file)))
+
+      const planned = units.find(({ files }) => files.includes(file))
+      assert.ok(planned)
+      const unit = { ...planned, files: [file] }
+      const context = makeContext("node")
+      const report = (status?: "passed" | "skipped"): UnitReport => {
+        const outcome = { file, groups: [], title: "a case", context }
+        const outcomes = status === undefined ? [] : [{ ...outcome, status }]
+        const files = [{ file, durationMs: 1, outcomes, failures: [] }]
+        const { project: name, part } = unit
+        return { project: name, part, exitCode: 0, durationMs: 1, context, files }
+      }
+      const problems = (status?: "passed" | "skipped") =>
+        unitProblems(unit, report(status), [], undefined, context).join("\n")
+      assert.equal(problems("passed"), "")
+      assert.match(problems("skipped"), /suite-push-run\.test\.mts skipped "a case"/)
+      assert.match(problems(), /suite-push-run\.test\.mts did not run/)
+      // The final check of the CI compares with the whole plan, whatever a job left out.
+      const plan = owners.map((job) => ({ ...job, units: [planned] }))
+      const reports = [{ job: "tooling", units: [{ ...report("passed"), files: [] }] }]
+      const missing = planProblems(plan, reports, []).join("\n")
+      assert.match(missing, /suite-push-run\.test\.mts did not run/)
     }
   })
 

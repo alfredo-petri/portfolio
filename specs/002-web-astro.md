@@ -173,6 +173,8 @@ Arquivos `apps/web/src/i18n/messages/en.json` e `pt-BR.json`. As chaves existent
 
 ### Deploy na Vercel
 
+> **Precedência:** enquanto durar a [exceção temporária da Spec 005](005-site-publico.md#exceção-temporária-na-vercel), ela prevalece sobre o `buildCommand` do exemplo abaixo.
+
 `vercel.json` na raiz, gerado. O Root Directory do projeto continua `.`:
 
 ```json

@@ -433,7 +433,772 @@
       }
     }
   ],
-  "removals": [],
+  "removals": [
+    {
+      "file": "scripts/showcase.test.mts",
+      "groups": ["provisional static showcase"],
+      "title": "names the theme switch and Auto and hides both without JavaScript",
+      "reason": "The Auto button was removed; the switch keeps its own test",
+      "context": {
+        "runner": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "scripts/showcase.test.mts",
+      "groups": ["provisional static showcase"],
+      "title": "animates scenes only without reduced motion and leaves them out of print",
+      "reason": "No scene is animated; the new test checks that and the print rule",
+      "context": {
+        "runner": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "scripts/showcase.test.mts",
+      "groups": ["provisional static showcase"],
+      "title": "ends each opening with its decorative scene and leaves About without one",
+      "reason": "About has a scene now; the new test requires one on every page",
+      "context": {
+        "runner": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "walks the en header with Tab and Shift+Tab, language third (CA-02)",
+      "reason": "The language is now the second stop, covered by the test that says so",
+      "context": {
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "walks the pt-BR header with Tab and Shift+Tab, language third (CA-02)",
+      "reason": "The language is now the second stop, covered by the test that says so",
+      "context": {
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "colors the waypoints by the effective theme, in Auto and fixed (RA7)",
+      "reason": "The scenes have no waypoints; a new test compares every color of the scene",
+      "context": {
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "highlights the Home waypoints once, within 1.5 s (RA7)",
+      "reason": "The waypoints and their animation were removed",
+      "context": {
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "keeps the scenes of the other pages static (RA7)",
+      "reason": "Every scene is static now, Home included, in a single new test",
+      "context": {
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "shows the final scene at once with reduced motion (RA7)",
+      "reason": "No scene is animated; the new static test also runs with reduced motion",
+      "context": {
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "shows the final Home scene when animations are disabled (RA7)",
+      "reason": "No scene is animated, so there is no final state to reach",
+      "context": {
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "walks the en header with Tab and Shift+Tab, language third (CA-02)",
+      "reason": "The language is now the second stop, covered by the test that says so",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "walks the pt-BR header with Tab and Shift+Tab, language third (CA-02)",
+      "reason": "The language is now the second stop, covered by the test that says so",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "colors the waypoints by the effective theme, in Auto and fixed (RA7)",
+      "reason": "The scenes have no waypoints; a new test compares every color of the scene",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "highlights the Home waypoints once, within 1.5 s (RA7)",
+      "reason": "The waypoints and their animation were removed",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "keeps the scenes of the other pages static (RA7)",
+      "reason": "Every scene is static now, Home included, in a single new test",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "shows the final scene at once with reduced motion (RA7)",
+      "reason": "No scene is animated; the new static test also runs with reduced motion",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "shows the final Home scene when animations are disabled (RA7)",
+      "reason": "No scene is animated, so there is no final state to reach",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "walks the en header with Tab and Shift+Tab, language third (CA-02)",
+      "reason": "The language is now the second stop, covered by the test that says so",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "walks the pt-BR header with Tab and Shift+Tab, language third (CA-02)",
+      "reason": "The language is now the second stop, covered by the test that says so",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "colors the waypoints by the effective theme, in Auto and fixed (RA7)",
+      "reason": "The scenes have no waypoints; a new test compares every color of the scene",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "highlights the Home waypoints once, within 1.5 s (RA7)",
+      "reason": "The waypoints and their animation were removed",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "keeps the scenes of the other pages static (RA7)",
+      "reason": "Every scene is static now, Home included, in a single new test",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "shows the final scene at once with reduced motion (RA7)",
+      "reason": "No scene is animated; the new static test also runs with reduced motion",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/showcase.spec.ts",
+      "groups": [],
+      "title": "shows the final Home scene when animations are disabled (RA7)",
+      "reason": "No scene is animated, so there is no final state to reach",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": ["focus visibility in the dark theme"],
+      "title": "every theme menu item shows a 3:1 indicator distinct from the selection",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": ["focus visibility in the dark theme"],
+      "title": "every theme menu item shows a 3:1 indicator distinct from the selection",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": ["focus visibility in the dark theme"],
+      "title": "every theme menu item shows a 3:1 indicator distinct from the selection",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": ["focus visibility in the light theme"],
+      "title": "every theme menu item shows a 3:1 indicator distinct from the selection",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": ["focus visibility in the light theme"],
+      "title": "every theme menu item shows a 3:1 indicator distinct from the selection",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": ["focus visibility in the light theme"],
+      "title": "every theme menu item shows a 3:1 indicator distinct from the selection",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": [],
+      "title": "opens the theme menu with one key press when the island arrives late",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": [],
+      "title": "opens the theme menu with one key press when the island arrives late",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/focus.spec.ts",
+      "groups": [],
+      "title": "opens the theme menu with one key press when the island arrives late",
+      "reason": "CA-34: the menu is gone. Focus tests cover the switch in both states, its contrast and the first Enter or Space after delayed hydration (#44).",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/theme.spec.ts",
+      "groups": [],
+      "title": "opens the theme menu without animation when reduced motion is requested",
+      "reason": "CA-34: reduced motion is checked on the switch instead of an opening menu.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/theme.spec.ts",
+      "groups": [],
+      "title": "opens the theme menu without animation when reduced motion is requested",
+      "reason": "CA-34: reduced motion is checked on the switch instead of an opening menu.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/theme.spec.ts",
+      "groups": [],
+      "title": "opens the theme menu without animation when reduced motion is requested",
+      "reason": "CA-34: reduced motion is checked on the switch instead of an opening menu.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/pages/_pages.test.ts",
+      "groups": ["home '/'"],
+      "title": "renders the theme menu button as the only island",
+      "reason": "CA-34: the single ThemeToggle island now contains only the switch. The page test asserts that switch and one island.",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/pages/_pages.test.ts",
+      "groups": ["home '/pt-br'"],
+      "title": "renders the theme menu button as the only island",
+      "reason": "CA-34: the single ThemeToggle island now contains only the switch. The page test asserts that switch and one island.",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle keyboard focus"],
+      "title": "closes with Escape and focuses the first item again on reopening",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle keyboard focus"],
+      "title": "does not move the focus back to the first item when the mouse leaves another",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle keyboard focus"],
+      "title": "does not treat a pointer reopening as keyboard after a keyboard one",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle keyboard focus"],
+      "title": "focuses the first item when \" \" opens the menu while the island hydrates",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle keyboard focus"],
+      "title": "focuses the first item when \"ArrowDown\" opens the menu while the island hydrates",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle keyboard focus"],
+      "title": "focuses the first item when \"Enter\" opens the menu while the island hydrates",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle keyboard focus"],
+      "title": "leaves the focus on the menu when mouse opens it while the island hydrates",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle keyboard focus"],
+      "title": "leaves the focus on the menu when touch opens it while the island hydrates",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle"],
+      "title": "applies and saves the chosen theme",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle"],
+      "title": "has an accessible name and opens with the keyboard",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle"],
+      "title": "restores a saved preference after hydration",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/src/theme/ThemeToggle.test.tsx",
+      "groups": ["ThemeToggle"],
+      "title": "treats an invalid saved value as system",
+      "reason": "CA-34: the switch replaces menu selection. Component tests cover saved choices, storage failures, the page cache and the first key during hydration (#44).",
+      "context": {
+        "runner": "vitest",
+        "vitestProject": "dom",
+        "workerEnvironment": "happy-dom",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/navigation.spec.ts",
+      "groups": [],
+      "title": "hydrates only the theme menu and stays within the JS budget (CA-14)",
+      "reason": "CA-34: the single island now has only the switch. The renamed test keeps the same island, scripts and JS budget.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/navigation.spec.ts",
+      "groups": [],
+      "title": "hydrates only the theme menu and stays within the JS budget (CA-14)",
+      "reason": "CA-34: the single island now has only the switch. The renamed test keeps the same island, scripts and JS budget.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/navigation.spec.ts",
+      "groups": [],
+      "title": "hydrates only the theme menu and stays within the JS budget (CA-14)",
+      "reason": "CA-34: the single island now has only the switch. The renamed test keeps the same island, scripts and JS budget.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/uneven-menus.spec.ts",
+      "groups": [],
+      "title": "keeps the language link third when the menus have different sizes (CA-02)",
+      "reason": "CA-02: without the home link before it, the language link is the second stop. The renamed test walks the same uneven menus.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "desktop",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/uneven-menus.spec.ts",
+      "groups": [],
+      "title": "keeps the language link third when the menus have different sizes (CA-02)",
+      "reason": "CA-02: without the home link before it, the language link is the second stop. The renamed test walks the same uneven menus.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/uneven-menus.spec.ts",
+      "groups": [],
+      "title": "keeps the language link third when the menus have different sizes (CA-02)",
+      "reason": "CA-02: without the home link before it, the language link is the second stop. The renamed test walks the same uneven menus.",
+      "context": {
+        "runner": "playwright",
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "infra/compose/test/unit/postgres-volume.test.mts",
+      "groups": ["name of the active PostgreSQL volume (T41)"],
+      "title": "needs the volume and the image of the project that starts",
+      "reason": "Renamed without the image, which no mode of the script takes now. The new test keeps the same refusals.",
+      "context": {
+        "runner": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "infra/compose/test/unit/postgres-volume.test.mts",
+      "groups": ["name of the active PostgreSQL volume (T41)"],
+      "title": "fails when the second list of containers does not arrive",
+      "reason": "The start guard stops the containers now, and the script only lists them. release-render.test.mts checks the start without the last list.",
+      "context": {
+        "runner": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "infra/compose/test/unit/postgres-volume.test.mts",
+      "groups": ["name of the active PostgreSQL volume (T41)"],
+      "title": "stops an unexpected container after the start and fails naming it",
+      "reason": "The start guard stops the containers now, and the script only lists them. release-render.test.mts checks that the intruder stops, that the product does not, and that the failure tells its identifier.",
+      "context": {
+        "runner": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "infra/compose/test/unit/postgres-volume.test.mts",
+      "groups": ["name of the active PostgreSQL volume (T41)"],
+      "title": "passes after the start when only the expected container mounts the volume",
+      "reason": "The start guard stops the containers now, and the script only lists them. release-render.test.mts checks the start with only the container of the product.",
+      "context": {
+        "runner": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "infra/compose/test/unit/postgres-volume.test.mts",
+      "groups": ["name of the active PostgreSQL volume (T41)"],
+      "title": "stops the expected container when an unexpected one cannot be stopped",
+      "reason": "The start guard stops the containers now, and the script only lists them. release-render.test.mts checks that the product stops too when the intruder does not.",
+      "context": {
+        "runner": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "infra/compose/test/unit/postgres-volume.test.mts",
+      "groups": ["name of the active PostgreSQL volume (T41)"],
+      "title": "says that the database stopped only when Docker confirms it",
+      "reason": "The start guard stops the containers now, and the script only lists them. release-render.test.mts checks the lists after each stop, and start-deadline.test.mts the status of the stop against the last list.",
+      "context": {
+        "runner": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "infra/compose/test/unit/postgres-volume.test.mts",
+      "groups": ["name of the active PostgreSQL volume (T41)"],
+      "title": "refuses after the start when the expected container is not unique",
+      "reason": "The start guard stops the containers now, and the script only lists them. release-render.test.mts checks the volume with no container and with two of the product.",
+      "context": {
+        "runner": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "infra/tmpfiles.d/test/unit/tmpfiles.test.mts",
+      "groups": ["systemd-tmpfiles.d portfolio directories and ACLs (T02/T07/T44)"],
+      "title": "keeps the restorations and the isolated origins private",
+      "reason": "Renamed: the new test keeps the same directories and adds the record of a start.",
+      "context": {
+        "runner": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    }
+  ],
   "support": [
     {
       "file": "packages/operations/src/testing/timeouts/timeouts.fixture.ts",

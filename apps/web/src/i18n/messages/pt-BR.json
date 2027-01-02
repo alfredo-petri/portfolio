@@ -5,7 +5,6 @@
   },
   "nav": {
     "label": "Principal",
-    "pages": "Páginas do site",
     "home": "Início",
     "blog": "Blog",
     "projects": "Projetos",
@@ -19,15 +18,12 @@
   "language": {
     "label": "Idioma",
     "switchTo": "English",
-    "switchToHome": "English: home page",
-    "switchToBlog": "English: blog",
+    "switchToHome": "home page",
+    "switchToBlog": "blog",
     "untranslated": "Esta página não está disponível em inglês."
   },
   "theme": {
-    "label": "Tema",
-    "light": "Claro",
-    "dark": "Escuro",
-    "system": "Sistema"
+    "label": "Modo escuro"
   },
   "home": {
     "heading": "Alfredo - Portfolio"

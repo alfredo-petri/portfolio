@@ -6,18 +6,26 @@ import { renderToString } from "react-dom/server"
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { mockSystemDark } from "@/test/match-media"
+import { coverStorage, refuseStorage } from "@/test/storage"
 
-import { applyTheme } from "./theme"
+import { applyTheme, initTheme, THEME_HYDRATED_EVENT, THEME_STORAGE_KEY } from "./theme"
 import { ThemeToggle } from "./ThemeToggle"
 
-const LABELS = { label: "Theme", light: "Light", dark: "Dark", system: "System" }
+const LABEL = "Dark mode"
 
 const root = () => document.documentElement
+const themeSwitch = () => screen.getByRole("switch", { name: LABEL })
+/** The real storage, also while a test covers the one of the window. */
+const storage = window.localStorage
+const saved = () => storage.getItem("theme")
 
 beforeEach(() => {
-  window.localStorage.clear()
+  storage.clear()
   root().className = ""
   root().style.colorScheme = ""
+  delete root().dataset.themePreference
+  // A switch of the previous test may still be waiting for its frame.
+  transitionBlockers().forEach((style) => style.remove())
   mockSystemDark(false)
 })
 
@@ -26,8 +34,46 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-const transitionBlocker = () =>
-  [...document.head.querySelectorAll("style")].find((style) =>
+/** The theme on the page and, in the attribute, the choice behind it: `system` is no choice. */
+const expectTheme = (theme: "light" | "dark", preference: "light" | "dark" | "system") => {
+  expect(root().classList.contains("dark")).toBe(theme === "dark")
+  expect(root().style.colorScheme).toBe(theme)
+  expect(root().dataset.themePreference).toBe(preference)
+  expect(themeSwitch()).toHaveAttribute("aria-checked", String(theme === "dark"))
+}
+
+const BLOCKED_STORAGE = [
+  { name: "reading", deny: () => coverStorage({ getItem: refuseStorage }) },
+  { name: "writing", deny: () => coverStorage({ setItem: refuseStorage }) },
+  { name: "removing", deny: () => coverStorage({ removeItem: refuseStorage }) },
+  {
+    name: "the storage itself",
+    deny: () => vi.spyOn(window, "localStorage", "get").mockImplementation(refuseStorage),
+  },
+]
+
+/** Every time that the choice was saved or removed, in order. */
+const recordWrites = () => {
+  const writes: string[] = []
+  coverStorage({
+    setItem: (key, value) => {
+      writes.push(`${key}=${value}`)
+      storage.setItem(key, value)
+    },
+    removeItem: (key) => {
+      writes.push(`${key} removed`)
+      storage.removeItem(key)
+    },
+  })
+  return () => [...writes]
+}
+
+/** What the browser sends when a page appears, `persisted` if it comes from the page cache. */
+const showPage = (persisted = true) =>
+  window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted }))
+
+const transitionBlockers = () =>
+  [...document.head.querySelectorAll("style")].filter((style) =>
     style.textContent?.includes("transition:none")
   )
 
@@ -40,214 +86,575 @@ const captureFrames = () => {
   return { flush: () => frames.splice(0).forEach((frame) => frame(0)) }
 }
 
-const openWithKeyboard = async () => {
-  const user = userEvent.setup()
-  await user.tab()
-  expect(screen.getByRole("button", { name: "Theme" })).toHaveFocus()
-  await user.keyboard("{Enter}")
-  return user
-}
-
 describe("ThemeToggle", () => {
-  it("has an accessible name and opens with the keyboard", async () => {
-    render(<ThemeToggle labels={LABELS} />)
-    await openWithKeyboard()
-    expect(await screen.findByRole("menuitemradio", { name: "Dark" })).toBeInTheDocument()
-    expect(screen.getByRole("menuitemradio", { name: "System" })).toHaveAttribute(
-      "aria-checked",
-      "true"
-    )
+  it("offers one switch, reached with Tab, without a menu or another button", async () => {
+    render(<ThemeToggle label={LABEL} />)
+    await userEvent.setup().tab()
+    expect(themeSwitch()).toHaveFocus()
+    expect(screen.queryAllByRole("button")).toEqual([])
+    expect(document.querySelector("[aria-haspopup]")).toBeNull()
   })
 
-  it("applies and saves the chosen theme", async () => {
-    render(<ThemeToggle labels={LABELS} />)
-    const user = await openWithKeyboard()
-    await user.click(await screen.findByRole("menuitemradio", { name: "Dark" }))
+  it.each([
+    { systemDark: false, system: "light", opposite: "dark" },
+    { systemDark: true, system: "dark", opposite: "light" },
+  ] as const)(
+    "saves the $opposite theme on a $system system and follows the system again when pressed back",
+    async ({ systemDark, system, opposite }) => {
+      const media = mockSystemDark(systemDark)
+      render(<ThemeToggle label={LABEL} />)
+      expectTheme(system, "system")
+      const user = userEvent.setup()
 
-    expect(root()).toHaveClass("dark")
-    expect(root().style.colorScheme).toBe("dark")
-    expect(window.localStorage.getItem("theme")).toBe("dark")
+      await user.click(themeSwitch())
+      expectTheme(opposite, opposite)
+      expect(saved()).toBe(opposite)
+
+      await user.click(themeSwitch())
+      expectTheme(system, "system")
+      expect(saved()).toBeNull()
+
+      act(() => media.setSystemDark(!systemDark))
+      expectTheme(opposite, "system")
+      expect(saved()).toBeNull()
+    }
+  )
+
+  it("keeps a choice that the system comes to match, until the switch is pressed", async () => {
+    storage.setItem("theme", "dark")
+    const system = mockSystemDark(false)
+    render(<ThemeToggle label={LABEL} />)
+    for (const dark of [true, false, true]) {
+      act(() => system.setSystemDark(dark))
+      expectTheme("dark", "dark")
+      expect(saved()).toBe("dark")
+    }
+
+    await userEvent.setup().click(themeSwitch())
+    expectTheme("light", "light")
+    expect(saved()).toBe("light")
   })
 
-  it("restores a saved preference after hydration", async () => {
-    window.localStorage.setItem("theme", "light")
-    render(<ThemeToggle labels={LABELS} />)
-    await openWithKeyboard()
-    await waitFor(() =>
-      expect(screen.getByRole("menuitemradio", { name: "Light" })).toHaveAttribute(
-        "aria-checked",
-        "true"
-      )
-    )
+  it.each([
+    { value: "dark", systemDark: false, theme: "dark", preference: "dark" },
+    { value: "light", systemDark: true, theme: "light", preference: "light" },
+    { value: "system", systemDark: true, theme: "dark", preference: "system" },
+    { value: "sepia", systemDark: false, theme: "light", preference: "system" },
+  ] as const)(
+    "still understands the saved value $value, without writing it again",
+    ({ value, systemDark, theme, preference }) => {
+      storage.setItem("theme", value)
+      mockSystemDark(systemDark)
+      const writes = recordWrites()
+      render(<ThemeToggle label={LABEL} />)
+      expectTheme(theme, preference)
+      expect(saved()).toBe(value)
+      expect(writes()).toEqual([])
+    }
+  )
+
+  it.each(BLOCKED_STORAGE)(
+    "applies every choice, and keeps it in the page cache, when $name is blocked",
+    async ({ deny }) => {
+      deny()
+      render(<ThemeToggle label={LABEL} />)
+      expectTheme("light", "system")
+      const user = userEvent.setup()
+      for (const theme of ["dark", "light", "dark"] as const) {
+        await user.click(themeSwitch())
+        const preference = theme === "dark" ? "dark" : "system"
+        expectTheme(theme, preference)
+        act(() => void showPage())
+        expectTheme(theme, preference)
+      }
+    }
+  )
+
+  it("trusts the storage again after a choice that could be saved", async () => {
+    const denied = coverStorage({ setItem: refuseStorage })
+    render(<ThemeToggle label={LABEL} />)
+    const user = userEvent.setup()
+    await user.click(themeSwitch())
+    expectTheme("dark", "dark")
+    denied.mockRestore()
+    await user.click(themeSwitch())
+    expectTheme("light", "system")
+
+    storage.setItem("theme", "dark")
+    act(() => void showPage())
+    expectTheme("dark", "dark")
   })
 
-  it("treats an invalid saved value as system", async () => {
-    window.localStorage.setItem("theme", "sepia")
-    render(<ThemeToggle labels={LABELS} />)
-    await openWithKeyboard()
-    expect(await screen.findByRole("menuitemradio", { name: "System" })).toHaveAttribute(
-      "aria-checked",
-      "true"
-    )
-  })
-
-  it("follows a system change without CSS transitions until the next frame", async () => {
+  it("reads the choice of another page only when it comes back from the page cache", () => {
     const system = mockSystemDark(false)
     const frames = captureFrames()
-    render(<ThemeToggle labels={LABELS} />)
-    await waitFor(() => expect(window.matchMedia).toHaveBeenCalled())
-
-    act(() => system.setSystemDark(true))
-
-    expect(root()).toHaveClass("dark")
-    expect(transitionBlocker()).toBeDefined()
+    render(<ThemeToggle label={LABEL} />)
+    storage.setItem("theme", "dark")
+    act(() => void showPage(false))
+    expectTheme("light", "system")
+    act(() => void showPage())
+    expectTheme("dark", "dark")
+    expect(transitionBlockers()).not.toEqual([])
     frames.flush()
-    expect(transitionBlocker()).toBeUndefined()
+
+    storage.removeItem("theme")
+    act(() => void showPage())
+    expectTheme("light", "system")
+    act(() => system.setSystemDark(true))
+    expectTheme("dark", "system")
+    frames.flush()
   })
 
-  it("ignores system changes when a theme was chosen explicitly", async () => {
-    window.localStorage.setItem("theme", "light")
+  it("follows a system change without CSS transitions until the next frame", () => {
     const system = mockSystemDark(false)
-    render(<ThemeToggle labels={LABELS} />)
-    await openWithKeyboard()
-    await waitFor(() =>
-      expect(screen.getByRole("menuitemradio", { name: "Light" })).toHaveAttribute(
-        "aria-checked",
-        "true"
-      )
-    )
+    const frames = captureFrames()
+    render(<ThemeToggle label={LABEL} />)
 
     act(() => system.setSystemDark(true))
 
+    expectTheme("dark", "system")
+    expect(transitionBlockers()).not.toEqual([])
+    frames.flush()
+    expect(transitionBlockers()).toEqual([])
+  })
+
+  it("catches up with a system change that happened before the island arrived", () => {
+    const system = mockSystemDark(false)
+    initTheme(THEME_STORAGE_KEY)
+    system.setSystemDark(true)
+    render(<ThemeToggle label={LABEL} />)
+    expectTheme("dark", "system")
+  })
+
+  it("ignores system changes when a theme was chosen explicitly", () => {
+    storage.setItem("theme", "light")
+    const system = mockSystemDark(false)
+    render(<ThemeToggle label={LABEL} />)
+    for (const dark of [true, false, true]) {
+      act(() => system.setSystemDark(dark))
+      expectTheme("light", "light")
+    }
+  })
+
+  it("does not lose a system change right after the choice is removed", async () => {
+    storage.setItem("theme", "dark")
+    const system = mockSystemDark(false)
+    render(<ThemeToggle label={LABEL} />)
+
+    // Outside act and in one task: React has not committed the choice yet.
+    themeSwitch().click()
     expect(root()).not.toHaveClass("dark")
-    expect(transitionBlocker()).toBeUndefined()
+    system.setSystemDark(true)
+
+    await waitFor(() => expectTheme("dark", "system"))
+    expect(saved()).toBeNull()
   })
 
   it("suspends CSS transitions while switching", async () => {
-    const frames: FrameRequestCallback[] = []
-    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
-      frames.push(callback)
-      return frames.length
-    })
-    render(<ThemeToggle labels={LABELS} />)
-    const user = await openWithKeyboard()
-    await user.click(await screen.findByRole("menuitemradio", { name: "Dark" }))
-
-    const blocker = () =>
-      [...document.head.querySelectorAll("style")].find((style) =>
-        style.textContent?.includes("transition:none")
-      )
-    expect(blocker()).toBeDefined()
-    frames.forEach((frame) => frame(0))
-    expect(blocker()).toBeUndefined()
+    const frames = captureFrames()
+    render(<ThemeToggle label={LABEL} />)
+    await userEvent.setup().click(themeSwitch())
+    expect(transitionBlockers()).not.toEqual([])
+    frames.flush()
+    expect(transitionBlockers()).toEqual([])
   })
 })
 
-describe("ThemeToggle keyboard focus", () => {
-  let root: Root | undefined
-  let island: HTMLDivElement | undefined
+describe("ThemeToggle first key during hydration (#44, CA-34)", () => {
+  let reactRoot: Root | undefined
+  let page: HTMLDivElement | undefined
 
   afterEach(() => {
-    act(() => root?.unmount())
-    island?.remove()
-    root = undefined
-    island = undefined
+    act(() => reactRoot?.unmount())
+    page?.remove()
+    reactRoot = undefined
+    page = undefined
   })
 
-  const item = (name: string) => screen.getByRole("menuitemradio", { name })
-
-  /**
-   * Starts hydrating the server markup and returns before React runs. An event dispatched right
-   * away makes React hydrate while handling it, after the document capture listeners have run, so
-   * whatever an effect adds to the document never sees that event.
-   */
-  const startHydration = () => {
-    island = document.createElement("div")
-    island.innerHTML = renderToString(<ThemeToggle labels={LABELS} />)
-    document.body.append(island)
-    const trigger = screen.getByRole("button", { name: "Theme" })
-    trigger.focus()
-    root = hydrateRoot(island, <ThemeToggle labels={LABELS} />)
-    return trigger
+  /** The page with the focus on the switch while the script of the island is still on its way. */
+  const holdIsland = () => {
+    // Rendered on the untouched page, as the server knows neither the saved value nor the system.
+    const markup = renderToString(<ThemeToggle label={LABEL} />)
+    expect(markup).toContain('aria-checked="false"')
+    initTheme(THEME_STORAGE_KEY)
+    page = document.createElement("div")
+    page.dataset.themeControls = ""
+    const island = document.createElement("astro-island")
+    island.setAttribute("ssr", "")
+    island.innerHTML = markup
+    page.append(island)
+    document.body.append(page)
+    document.dispatchEvent(new Event("DOMContentLoaded"))
+    const button = themeSwitch()
+    button.focus()
+    return { button, island }
   }
 
-  const press = (target: Element, key: string) =>
-    target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }))
-
-  it.each(["Enter", " ", "ArrowDown"])(
-    "focuses the first item when %j opens the menu while the island hydrates",
-    async (key) => {
-      const trigger = startHydration()
-      press(trigger, key)
-
-      await waitFor(() => expect(item("Light")).toHaveFocus())
+  /**
+   * Starts hydrating the island and returns before React runs. An event dispatched right away makes
+   * React hydrate while handling it. As in Astro, `ssr` is gone by then, although the switch is
+   * still the one of the server. `afterRender` runs between the first render and its commit.
+   */
+  const hydrate = (island: HTMLElement, afterRender?: () => void) => {
+    const onRecoverableError = vi.fn()
+    const onRender = vi.fn()
+    if (afterRender) onRender.mockImplementationOnce(afterRender)
+    const Probe = () => {
+      onRender()
+      return null
     }
-  )
+    const app = (
+      <>
+        <ThemeToggle label={LABEL} />
+        {afterRender && <Probe />}
+      </>
+    )
+    reactRoot = hydrateRoot(island, app, { onRecoverableError })
+    island.removeAttribute("ssr")
+    return onRecoverableError
+  }
 
-  it("closes with Escape and focuses the first item again on reopening", async () => {
-    const trigger = startHydration()
-    press(trigger, "Enter")
-    await waitFor(() => expect(item("Light")).toHaveFocus())
-    const user = userEvent.setup()
+  /** Resolves once the island has committed and taken over from the head script. */
+  const waitForHandover = () => {
+    const handover = vi.fn()
+    document.addEventListener(THEME_HYDRATED_EVENT, handover, { once: true })
+    return {
+      handover,
+      done: () => waitFor(() => expect(handover).toHaveBeenCalledTimes(1)),
+    }
+  }
 
-    await user.keyboard("{ArrowDown}")
-    await waitFor(() => expect(item("Dark")).toHaveFocus())
-    await user.keyboard("{Escape}")
-    await waitFor(() => expect(trigger).toHaveFocus())
-    expect(screen.queryByRole("menu")).not.toBeInTheDocument()
+  /** React warns about a markup that differs in the console, and only in development. */
+  const mismatches = (errors: { mock: { calls: unknown[][] } }) =>
+    errors.mock.calls.filter((call) => /hydrat/i.test(call.map(String).join(" ")))
 
-    await user.keyboard("{Enter}")
-    await waitFor(() => expect(item("Light")).toHaveFocus())
-    await user.keyboard("{ArrowDown}{Enter}")
-    await waitFor(() => expect(window.localStorage.getItem("theme")).toBe("dark"))
-  })
+  const startHydration = () => {
+    const { button, island } = holdIsland()
+    return { button, onRecoverableError: hydrate(island) }
+  }
 
-  it.each(["mouse", "touch"])(
-    "leaves the focus on the menu when %s opens it while the island hydrates",
-    async (pointerType) => {
-      const trigger = startHydration()
-      trigger.dispatchEvent(
-        new PointerEvent("pointerdown", { pointerType, button: 0, bubbles: true, cancelable: true })
+  /** Listeners of the system theme that are still installed, by the head script or the island. */
+  const systemListeners = ({ spy }: ReturnType<typeof mockSystemDark>) =>
+    spy.mock.results.reduce((total, result) => {
+      if (result.type !== "return") return total
+      const removed = vi.mocked(result.value.removeEventListener).mock.calls.map((call) => call[1])
+      const added = vi.mocked(result.value.addEventListener).mock.calls.map((call) => call[1])
+      return total + added.filter((listener) => !removed.includes(listener)).length
+    }, 0)
+
+  /** The same for the return from the page cache. */
+  const recordPageListeners = () => {
+    const add = vi.spyOn(window, "addEventListener")
+    const remove = vi.spyOn(window, "removeEventListener")
+    const of = (calls: readonly (readonly unknown[])[]) =>
+      calls.filter(([type]) => type === "pageshow").map((call) => call[1])
+    return () => {
+      const removed = of(remove.mock.calls)
+      return of(add.mock.calls).filter((listener) => !removed.includes(listener)).length
+    }
+  }
+
+  /** As a browser does: a button is clicked by the keydown of Enter and by the keyup of Space. */
+  const pressFocused = (key: string) => {
+    const send = (type: string) =>
+      document.activeElement?.dispatchEvent(
+        new KeyboardEvent(type, { key, bubbles: true, cancelable: true })
       )
+    const click = () => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.click()
+    }
+    const down = send("keydown")
+    if (down && key === "Enter") click()
+    const up = send("keyup")
+    if (down && up && key === " ") click()
+  }
 
-      await waitFor(() => expect(screen.getByRole("menu")).toHaveFocus())
+  const KEYS = ["Enter", " "]
+  const CASES = [
+    { was: null, system: "light", theme: "dark", preference: "dark", write: "theme=dark" },
+    { was: null, system: "dark", theme: "light", preference: "light", write: "theme=light" },
+    { was: "light", system: "light", theme: "dark", preference: "dark", write: "theme=dark" },
+    { was: "dark", system: "dark", theme: "light", preference: "light", write: "theme=light" },
+    { was: "dark", system: "light", theme: "light", preference: "system", write: "theme removed" },
+    { was: "light", system: "dark", theme: "dark", preference: "system", write: "theme removed" },
+  ] as const
+
+  it.each(CASES.flatMap((entry) => KEYS.map((key) => ({ ...entry, key }))))(
+    "runs once with $key when the saved value is $was on a $system system",
+    async ({ was, system, theme, preference, write, key }) => {
+      mockSystemDark(system === "dark")
+      if (was) storage.setItem("theme", was)
+      const writes = recordWrites()
+      const { button, onRecoverableError } = startHydration()
+
+      pressFocused(key)
+
+      // Same task: nothing was awaited between hydrateRoot and here.
+      expect(root().classList.contains("dark")).toBe(theme === "dark")
+      expect(root().dataset.themePreference).toBe(preference)
+      expect(writes()).toEqual([write])
+      expect(button).toHaveFocus()
+
+      await waitFor(() => expectTheme(theme, preference))
+      expect(writes()).toEqual([write])
+      expect(themeSwitch()).toBe(button)
+      expect(button).toHaveFocus()
+      expect(screen.queryByRole("menu")).toBeNull()
+      expect(onRecoverableError).not.toHaveBeenCalled()
     }
   )
 
-  it("does not treat a pointer reopening as keyboard after a keyboard one", async () => {
-    render(<ThemeToggle labels={LABELS} />)
-    const user = await openWithKeyboard()
-    await waitFor(() => expect(item("Light")).toHaveFocus())
-    await user.keyboard("{Escape}")
+  // Without a saved choice the first key never removes one: that refusal has the next test.
+  const REFUSED = BLOCKED_STORAGE.filter(({ name }) => name !== "removing")
+  it.each(REFUSED.flatMap((entry) => KEYS.map((key) => ({ ...entry, key }))))(
+    "keeps the choice made with $key, also in the page cache, when $name is blocked",
+    async ({ deny, key }) => {
+      deny()
+      const { button } = startHydration()
 
-    await user.click(screen.getByRole("button", { name: "Theme" }))
+      pressFocused(key)
 
-    await waitFor(() => expect(screen.getByRole("menu")).toHaveFocus())
+      await waitFor(() => expectTheme("dark", "dark"))
+      act(() => void showPage())
+      expectTheme("dark", "dark")
+      expect(button).toHaveFocus()
+    }
+  )
+
+  it.each(KEYS)("does not bring back a choice that %j could not remove", async (key) => {
+    storage.setItem("theme", "dark")
+    coverStorage({ removeItem: refuseStorage })
+    startHydration()
+
+    pressFocused(key)
+
+    await waitFor(() => expectTheme("light", "system"))
+    expect(saved()).toBe("dark")
+    act(() => void showPage())
+    expectTheme("light", "system")
   })
 
-  it("does not move the focus back to the first item when the mouse leaves another", async () => {
-    render(<ThemeToggle labels={LABELS} />)
-    const user = await openWithKeyboard()
-    await waitFor(() => expect(item("Light")).toHaveFocus())
+  it.each(KEYS)("follows a system change in the same task as %j removes a choice", async (key) => {
+    storage.setItem("theme", "dark")
+    const system = mockSystemDark(false)
+    startHydration()
 
-    await user.hover(item("Dark"))
-    expect(item("Dark")).toHaveFocus()
-    await user.hover(screen.getByRole("menu"))
+    pressFocused(key)
+    expect(root()).not.toHaveClass("dark")
+    system.setSystemDark(true)
 
-    expect(screen.getByRole("menu")).toHaveFocus()
+    await waitFor(() => expectTheme("dark", "system"))
   })
+
+  it.each(KEYS)(
+    "follows the system while the island is held and then runs once with %j",
+    async (key) => {
+      const system = mockSystemDark(false)
+      const writes = recordWrites()
+      const { button, island } = holdIsland()
+      for (const dark of [true, false, true]) {
+        system.setSystemDark(dark)
+        expectTheme(dark ? "dark" : "light", "system")
+        expect(button).toHaveFocus()
+      }
+      expect(systemListeners(system)).toBe(1)
+
+      const onRecoverableError = hydrate(island)
+      pressFocused(key)
+
+      await waitFor(() => expectTheme("light", "light"))
+      expect(writes()).toEqual(["theme=light"])
+      // The island took over from the head script: one listener, neither two nor none.
+      expect(systemListeners(system)).toBe(1)
+      for (const dark of [false, true]) {
+        act(() => system.setSystemDark(dark))
+        expectTheme("light", "light")
+      }
+      act(() => pressFocused(key))
+      expectTheme("dark", "system")
+      expect(writes()).toEqual(["theme=light", "theme removed"])
+      act(() => system.setSystemDark(false))
+      expectTheme("light", "system")
+      expect(themeSwitch()).toBe(button)
+      expect(button).toHaveFocus()
+      expect(onRecoverableError).not.toHaveBeenCalled()
+
+      act(() => reactRoot?.unmount())
+      reactRoot = undefined
+      expect(systemListeners(system)).toBe(0)
+    }
+  )
+
+  it.each(
+    KEYS.flatMap((key) =>
+      [[true], [true, false], [true, false, true]].map((changes) => ({ key, changes }))
+    )
+  )(
+    "tells the system changes $changes made before React commits and runs once with $key",
+    async ({ key, changes }) => {
+      const system = mockSystemDark(false)
+      const errors = vi.spyOn(console, "error").mockImplementation(() => undefined)
+      const writes = recordWrites()
+      const { handover, done } = waitForHandover()
+      const { button, onRecoverableError } = startHydration()
+      const expectSystem = (dark: boolean) => {
+        expectTheme(dark ? "dark" : "light", "system")
+        expect(button).toHaveFocus()
+        expect(systemListeners(system)).toBe(1)
+      }
+
+      // Same task as hydrateRoot, already without `ssr`.
+      for (const dark of changes) {
+        system.setSystemDark(dark)
+        expectSystem(dark)
+      }
+      expect(handover).not.toHaveBeenCalled()
+      await done()
+      const last = changes.at(-1) ?? false
+      await waitFor(() => expectSystem(last))
+
+      for (const dark of [!last, last, true]) {
+        act(() => system.setSystemDark(dark))
+        expectSystem(dark)
+      }
+      act(() => pressFocused(key))
+      expect(writes()).toEqual(["theme=light"])
+      expectTheme("light", "light")
+      expect(themeSwitch()).toBe(button)
+      expect(button).toHaveFocus()
+      expect(onRecoverableError).not.toHaveBeenCalled()
+      expect(mismatches(errors)).toEqual([])
+
+      act(() => reactRoot?.unmount())
+      reactRoot = undefined
+      expect(systemListeners(system)).toBe(0)
+    }
+  )
+
+  it("tells a system change made between the first render and its commit", async () => {
+    const system = mockSystemDark(false)
+    const { done } = waitForHandover()
+    const { button, island } = holdIsland()
+    hydrate(island, () => system.setSystemDark(true))
+
+    await done()
+    await waitFor(() => expectTheme("dark", "system"))
+    expect(button).toHaveFocus()
+    expect(systemListeners(system)).toBe(1)
+  })
+
+  it("does not keep a system change that was undone before the commit", async () => {
+    const system = mockSystemDark(false)
+    const { done } = waitForHandover()
+    const { island } = holdIsland()
+    const onRecoverableError = hydrate(island, () => {
+      system.setSystemDark(true)
+      expectTheme("dark", "system")
+      // The system is light again, but the head script has not been told yet.
+      mockSystemDark(false)
+    })
+
+    await done()
+    await waitFor(() => expectTheme("light", "system"))
+    expect(onRecoverableError).not.toHaveBeenCalled()
+  })
+
+  it("leaves the switch to the mounted island", async () => {
+    const system = mockSystemDark(false)
+    const { done } = waitForHandover()
+    const { island } = holdIsland()
+    hydrate(island)
+    await done()
+
+    // Only React may write from here on, and it has no reason to.
+    themeSwitch().setAttribute("aria-checked", "mixed")
+    page?.append(document.createElement("i"))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(themeSwitch()).toHaveAttribute("aria-checked", "mixed")
+    expect(systemListeners(system)).toBe(1)
+  })
+
+  it.each(["light", "dark"] as const)(
+    "keeps the fixed %s theme when the system changes before and after the hydration",
+    (fixed) => {
+      storage.setItem("theme", fixed)
+      const system = mockSystemDark(fixed === "light")
+      const { island } = holdIsland()
+      const expectFixed = () => {
+        for (const dark of [true, false, true]) {
+          act(() => system.setSystemDark(dark))
+          expectTheme(fixed, fixed)
+        }
+        expect(systemListeners(system)).toBe(1)
+      }
+      expectFixed()
+      act(() => void hydrate(island))
+      expectFixed()
+    }
+  )
+
+  it("reads the choice again from the page cache, with the island held and then mounted", () => {
+    const listeners = recordPageListeners()
+    const { button, island } = holdIsland()
+    storage.setItem("theme", "dark")
+    showPage(false)
+    expectTheme("light", "system")
+    showPage()
+    expectTheme("dark", "dark")
+    expect(listeners()).toBe(1)
+
+    act(() => void hydrate(island))
+    expectTheme("dark", "dark")
+    expect(listeners()).toBe(1)
+    storage.removeItem("theme")
+    act(() => void showPage())
+    expectTheme("light", "system")
+    expect(button).toHaveFocus()
+
+    act(() => reactRoot?.unmount())
+    reactRoot = undefined
+    expect(listeners()).toBe(0)
+  })
+
+  it.each([
+    { before: null, system: "light", theme: "light", preference: "system" },
+    { before: null, system: "dark", theme: "dark", preference: "system" },
+    { before: "dark", system: "light", theme: "dark", preference: "dark" },
+    { before: "light", system: "dark", theme: "light", preference: "light" },
+  ] as const)(
+    "tells the real state before and after the island hydrates ($before, $system system)",
+    ({ before, system, theme, preference }) => {
+      mockSystemDark(system === "dark")
+      if (before) storage.setItem("theme", before)
+      const errors = vi.spyOn(console, "error").mockImplementation(() => undefined)
+      const { button, island } = holdIsland()
+      // React has not run yet: this is what a screen reader finds while the island is held.
+      expectTheme(theme, preference)
+      expect(button).toHaveFocus()
+
+      const onRecoverableError = vi.fn()
+      act(() => {
+        reactRoot = hydrateRoot(island, <ThemeToggle label={LABEL} />, { onRecoverableError })
+      })
+      expectTheme(theme, preference)
+      expect(button).toHaveFocus()
+      expect(onRecoverableError).not.toHaveBeenCalled()
+      expect(errors).not.toHaveBeenCalled()
+    }
+  )
 })
 
 describe("ThemeToggle test isolation", () => {
   // Runs before the shared beforeEach, as a theme left behind by a previous test would.
   beforeAll(() => {
-    applyTheme(root(), "dark")
-    window.localStorage.setItem("theme", "dark")
+    applyTheme(root(), "dark", "dark")
+    storage.setItem("theme", "dark")
   })
 
   it("starts each test without the theme of the previous one", () => {
     expect(root()).not.toHaveClass("dark")
     expect(root().style.colorScheme).toBe("")
-    expect(window.localStorage.getItem("theme")).toBeNull()
+    expect(root().dataset.themePreference).toBeUndefined()
+    expect(saved()).toBeNull()
   })
 })

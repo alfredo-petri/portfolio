@@ -38,6 +38,27 @@ Implementado na P4a. Perfil, experiência, projetos e configuração do site fic
   - **Nos dois:** o que as páginas consomem é comparado, no próprio build, com o que a configuração validou.
 - **Sentinela da massa de teste:** todo item e idioma de `test/content/` tem `fixture-7c1e90-<arquivo>`, posta de propósito e sem uso em outro lugar. Ela prova o isolamento nas páginas e nas camadas da imagem real, e recusa um item da massa copiado para o site. Não prova origem: isso é papel dos hashes. O conteúdo do site pode usar qualquer texto, endereço, ID ou título, inclusive os da massa. Não troque a sentinela por palavra comum, prefixo de URL ou título. Depois de mudar `test/content/`, rode `pnpm --filter @portfolio/web test-content:digests`; um teste reprova se os hashes ficarem velhos.
 
+## Páginas provisórias na Vercel
+
+Home, Sobre, Experiência, Projetos e Contato saem de `showcase/` só na Vercel, pela [exceção temporária da Spec 005](../../specs/005-site-publico.md#exceção-temporária-na-vercel).
+
+- O comando de build da Vercel roda [`showcase/build.mjs`](../../showcase/build.mjs) depois do Astro. Ele grava em `apps/web/dist` os dez `index.html`, `showcase.css` e `sitemap-0.xml`. A 404, os outros arquivos, `robots.txt` e o índice do sitemap continuam os do Astro.
+- O texto aprovado fica em `showcase/content.json`, separado de `apps/web/content/`. Mudar um não muda o outro.
+- Os caminhos repetem o [registro de rotas](../../apps/web/src/i18n/routes.ts). Rota diferente em `content.json` para o build antes de gravar qualquer página.
+- Fora de `VERCEL_ENV=production`, as páginas são geradas como prévia, sem indexação.
+- Os textos de interface, em inglês e português, são próprios de `showcase/`. Não vêm dos catálogos do Astro.
+- **Tema:** sem escolha salva, segue o sistema e acompanha suas mudanças, inclusive sem JavaScript, quando o controle não aparece. O `switch` inverte o tema que está na tela: se o novo difere do sistema, grava `light` ou `dark` na chave `theme` do navegador; se coincide, remove a chave. Valores já gravados valem, e `system`, ausente, inválido ou com leitura bloqueada significa seguir o sistema. Se gravar ou remover falhar, a troca vale na página, mesmo ao voltar do cache de navegação. No HTML, `:root[data-theme]` só existe com escolha; sem ela, o CSS usa `prefers-color-scheme`.
+- **Idioma:** o chip `EN | PT-BR` segue a [regra do alternador](../internacionalizacao.md#critérios-para-a-web-e-o-cms).
+- **Contato:** a pergunta é a maior voz da página e cada canal é um bloco clicável com o endereço visível. LinkedIn vem primeiro e em destaque, seja qual for a ordem em `content.json`; os demais seguem a ordem do arquivo. O build recusa LinkedIn e GitHub fora de `https://` e e-mail que não seja `mailto:` com um só endereço simples, sem parâmetros nem caracteres codificados.
+- **Cenas:** [`scenes.mjs`](../../showcase/scenes.mjs) insere no HTML os SVG de `showcase/scenes/`, sem requisição própria. As cores e o recorte ficam no fim de `style.css`. Regras visuais no [design system](../design-system.md#o-que-já-existe).
+- **Fontes:** o build copia para `/fonts/` a Geist Sans e a Geist Mono variáveis, só Latin, dos pacotes Fontsource de `apps/web`, com o hash do conteúdo no nome e a licença OFL ao lado. Sem os pacotes instalados, ele para antes de gravar. Só a Sans é pré-carregada. Os `@font-face` entram no início de `showcase.css` e repetem os de [`fonts.ts`](../../apps/web/src/styles/fonts.ts); um teste reprova se divergirem. O [`vercel-config.ts`](../../apps/web/src/deploy/vercel-config.ts) dá cache de um ano, imutável, só a `/fonts/*.woff2`.
+- As cenas e a composição de Contato existem só nestas páginas. O Astro já tem o próprio chip e o próprio `switch`, com o mesmo comportamento, e só substitui a vitrine na [troca conjunta](../../specs/005-site-publico.md#entregas-visuais-e-transição).
+- Na Home, entram até 3 projetos com texto no idioma e `featured: true`, na ordem do catálogo, filtrando os dois critérios antes do limite. Sem nenhum elegível, a seção de projetos e seu CTA são omitidos nesse idioma. Em Projetos, aparecem todos os itens com texto no idioma, sem filtro nem limite nesta versão. As dez páginas não têm RUM.
+- A [autorização por item e idioma](../../specs/005-site-publico.md#insumos-para-publicação) vale também para `showcase/content.json`. Nenhum dado privado entra ali, porque o repositório é público.
+- O teste [`scripts/showcase.test.mts`](../../scripts/showcase.test.mts) usa só dados fictícios, da massa em [`showcase-fixture.mts`](../../scripts/showcase-fixture.mts).
+- `pnpm build`, `pnpm dev` e as imagens Docker não usam `showcase/`.
+- Ao publicar as páginas em Astro, remover `showcase/`, o trecho do comando e a regra de cache de `/fonts/` em [`vercel-config.ts`](../../apps/web/src/deploy/vercel-config.ts) (e gerar `vercel.json` de novo), a linha do `.dockerignore`, esta seção e a exceção da spec.
+
 ## Como verificar
 
 Testar teclado e navegação em telas pequenas, filtro com e sem resultado, links ausentes, artigo sem tradução e rascunho que não pode aparecer na busca ou no sitemap.

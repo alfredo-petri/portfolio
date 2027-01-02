@@ -1,0 +1,1100 @@
+:root {
+  color-scheme: light dark;
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --muted: oklch(0.97 0 0);
+  --muted-foreground: oklch(0.47 0 0);
+  --border: oklch(0.9 0 0);
+  --primary: oklch(0.715 0.143 215.2);
+  --radius: 0.625rem;
+  --font-sans: "Geist Variable", "Geist", "Geist Sans", system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, monospace;
+  --gutter: clamp(1rem, 4vw, 2.5rem);
+  --dark: 0;
+  --track: var(--muted-foreground);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --background: oklch(0.145 0 0);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.19 0 0);
+  --muted: oklch(0.269 0 0);
+  --muted-foreground: oklch(0.74 0 0);
+  --border: oklch(0.3 0 0);
+  --primary: oklch(0.789 0.154 211.5);
+  --dark: 1;
+  --track: var(--primary);
+}
+
+/* Without a saved theme, follow the system. Keep in sync with the block above. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --background: oklch(0.145 0 0);
+    --foreground: oklch(0.985 0 0);
+    --card: oklch(0.19 0 0);
+    --muted: oklch(0.269 0 0);
+    --muted-foreground: oklch(0.74 0 0);
+    --border: oklch(0.3 0 0);
+    --primary: oklch(0.789 0.154 211.5);
+    --dark: 1;
+    --track: var(--primary);
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  line-height: 1.6;
+  text-size-adjust: 100%;
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  margin: 0;
+  overflow-wrap: break-word;
+  container-type: inline-size;
+}
+
+main {
+  flex: 1 0 auto;
+}
+
+h1,
+h2,
+h3,
+p,
+ul,
+ol,
+dl,
+dd,
+figure {
+  margin: 0;
+}
+
+h1,
+h2,
+h3 {
+  line-height: 1.2;
+  letter-spacing: -0.025em;
+  font-weight: 600;
+  text-wrap: balance;
+}
+
+h2 {
+  font-size: clamp(1.5rem, 1.3rem + 0.9vw, 2rem);
+}
+
+h3 {
+  font-size: 1.1875rem;
+  letter-spacing: -0.015em;
+}
+
+p {
+  text-wrap: pretty;
+}
+
+img,
+svg {
+  max-width: 100%;
+  height: auto;
+}
+
+a {
+  color: inherit;
+  text-decoration-line: underline;
+  text-decoration-color: var(--primary);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.25em;
+}
+
+a:hover {
+  text-decoration-color: currentColor;
+}
+
+:focus-visible {
+  outline: 2px solid var(--foreground);
+  outline-offset: 3px;
+  border-radius: 0.25rem;
+}
+
+main:focus {
+  outline: none;
+}
+
+::selection {
+  background: var(--foreground);
+  color: var(--background);
+}
+
+.wrap {
+  width: 100%;
+  max-width: calc(70rem + 2 * var(--gutter));
+  margin-inline: auto;
+  padding-inline: var(--gutter);
+}
+
+.skip {
+  position: absolute;
+  z-index: 10;
+  top: 0.5rem;
+  left: 0.5rem;
+  padding: 0.75rem 1rem;
+  border-radius: var(--radius);
+  background: var(--foreground);
+  color: var(--background);
+  font-weight: 500;
+}
+
+.skip:not(:focus) {
+  transform: translateY(calc(-100% - 1rem));
+}
+
+/* Header */
+
+.site-header {
+  border-bottom: 1px solid var(--border);
+}
+
+/*
+ * In the HTML the controls come first. The reversed row puts them on the right and the menu on the
+ * left; without room for both, the controls keep the first line and the menu takes the next one.
+ */
+.bar {
+  display: flex;
+  flex-flow: row-reverse wrap;
+  align-items: center;
+  column-gap: 1.5rem;
+  padding-block: 0.5rem;
+}
+
+/* Without JavaScript there is no switch, and the chip alone is shorter than its touch area. */
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-height: 2.75rem;
+}
+
+/* The rail is as tall as the one of the switch. The current language fills its own segment. */
+.language {
+  display: flex;
+  align-items: center;
+  height: 1.75rem;
+  border: 1px solid var(--muted-foreground);
+  border-radius: 999px;
+  background: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1;
+}
+
+.language > * {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 2.75rem;
+  height: 100%;
+  padding-inline: 0.625rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.language > [aria-current] {
+  background: var(--foreground);
+  color: var(--background);
+  font-weight: 600;
+}
+
+/* The link has no background: only its touch area goes past the rail. */
+.language > a {
+  flex: none;
+  height: 2.75rem;
+}
+
+/* The look follows the root attributes, set before the first paint, and not the ARIA state. */
+.theme {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--foreground);
+  cursor: pointer;
+}
+
+:root:not([data-scripted]) .theme {
+  display: none;
+}
+
+.track {
+  display: block;
+  width: 3.25rem;
+  height: 1.75rem;
+  padding: 0.125rem;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--track) border-box;
+}
+
+.thumb {
+  display: grid;
+  place-items: center;
+  width: 1.375rem;
+  height: 1.375rem;
+  border-radius: 50%;
+  background: var(--background);
+  color: var(--foreground);
+  transform: translateX(calc(var(--dark) * 1.5rem));
+}
+
+.thumb svg {
+  grid-area: 1 / 1;
+  width: 0.875rem;
+  height: 0.875rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.sun {
+  opacity: calc(1 - var(--dark));
+}
+
+.moon {
+  opacity: var(--dark);
+}
+
+:root[data-switching] *,
+:root[data-switching] *::before,
+:root[data-switching] *::after {
+  transition: none !important;
+}
+
+.site-header nav {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  column-gap: min(1.25rem, 4vw);
+}
+
+.site-header nav a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
+  border-block: 2px solid transparent;
+  color: var(--muted-foreground);
+  font-size: 0.9375rem;
+  text-decoration: none;
+}
+
+.site-header nav a:hover {
+  color: var(--foreground);
+}
+
+.site-header nav a[aria-current="page"] {
+  border-bottom-color: var(--primary);
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+/* Opening */
+
+.hero {
+  padding-top: clamp(2.5rem, 6vw, 5rem);
+}
+
+h1 {
+  max-width: min(45rem, 16.875rem + 36vw);
+  font-size: clamp(2.125rem, 1.5rem + 3.2vw, 4rem);
+  line-height: 1.06;
+  letter-spacing: -0.045em;
+}
+
+.lead {
+  max-width: 42.625rem;
+  margin-top: 1.25rem;
+  color: var(--muted-foreground);
+  font-size: clamp(1.0625rem, 1rem + 0.35vw, 1.25rem);
+}
+
+.hero .cta {
+  margin-top: 1.75rem;
+  margin-right: 0.5rem;
+}
+
+/* Sections */
+
+.section {
+  padding-block: clamp(2.5rem, 5vw, 4.5rem);
+}
+
+.section + .section {
+  border-top: 1px solid var(--border);
+}
+
+.section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem 2rem;
+  margin-bottom: clamp(1.5rem, 3vw, 2.25rem);
+}
+
+.section-head p {
+  flex-basis: 100%;
+  max-width: 34.875rem;
+  color: var(--muted-foreground);
+}
+
+.section > p {
+  max-width: 38.25rem;
+}
+
+.section > p + p,
+.section > p + .cta,
+.section > .grid + .cta,
+.section > .timeline + .cta {
+  margin-top: 1.25rem;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: clamp(1rem, 2vw, 1.5rem);
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+  padding: clamp(1.25rem, 2.5vw, 1.75rem);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+}
+
+.card:hover {
+  border-color: var(--muted-foreground);
+}
+
+.card h2,
+.card h3 {
+  font-size: 1.25rem;
+}
+
+.card p {
+  color: var(--muted-foreground);
+}
+
+.card > .tags {
+  margin-top: auto;
+  padding-top: 0.75rem;
+}
+
+.tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  padding: 0;
+  list-style: none;
+}
+
+.tags > li {
+  max-width: 100%;
+  padding: 0.1875rem 0.5rem;
+  border-radius: 0.375rem;
+  background: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
+
+/* Experience: a line with one point per role. */
+
+.timeline {
+  max-width: 52rem;
+  padding: 0;
+  list-style: none;
+}
+
+.entry {
+  position: relative;
+  padding: 0 0 clamp(2rem, 4vw, 3rem) clamp(1.75rem, 4vw, 2.75rem);
+}
+
+.entry::before {
+  content: "";
+  position: absolute;
+  top: 0.75rem;
+  bottom: -0.75rem;
+  left: 0.375rem;
+  border-left: 2px solid var(--border);
+}
+
+.entry:last-child {
+  padding-bottom: 0;
+}
+
+.entry:last-child::before {
+  display: none;
+}
+
+.entry::after {
+  content: "";
+  position: absolute;
+  top: 0.3125rem;
+  left: 0;
+  width: 0.875rem;
+  height: 0.875rem;
+  border: 2px solid var(--primary);
+  border-radius: 50%;
+  background: var(--background);
+}
+
+.entry:first-child::after {
+  background: var(--primary);
+}
+
+.entry > * + * {
+  margin-top: 0.625rem;
+}
+
+.entry ul:not(.tags) {
+  padding-left: 1.125rem;
+}
+
+.entry li + li {
+  margin-top: 0.375rem;
+}
+
+.entry .tags > li {
+  margin-top: 0;
+}
+
+.entry .tags {
+  margin-top: 1rem;
+}
+
+.period {
+  color: var(--muted-foreground);
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  line-height: 1.5rem;
+}
+
+/* Reading column */
+
+.prose {
+  max-width: 40.5rem;
+  font-size: 1.0625rem;
+  line-height: 1.75;
+}
+
+.prose > * + * {
+  margin-top: 1.25em;
+}
+
+.prose > * + h2 {
+  margin-top: 2em;
+}
+
+.prose > * + h3 {
+  margin-top: 1.75em;
+}
+
+.prose > h2 + *,
+.prose > h3 + * {
+  margin-top: 0.75em;
+}
+
+.prose ul:not(.tags),
+.prose ol {
+  padding-left: 1.25rem;
+}
+
+.prose li::marker {
+  color: var(--muted-foreground);
+}
+
+/* Actions and contact */
+
+a.cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  min-height: 2.75rem;
+  padding: 0.625rem 1.125rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: var(--foreground);
+  color: var(--background);
+  font-weight: 500;
+  line-height: 1.4;
+  text-decoration: none;
+}
+
+a.cta:hover {
+  background: var(--muted-foreground);
+}
+
+/* Contact: the text takes the sky and the landscape closes the page. */
+
+main[data-page="contact"] {
+  display: flex;
+  flex-direction: column;
+}
+
+main[data-page="contact"] + footer {
+  margin-top: 0;
+}
+
+[data-page="contact"] .hero {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  padding-block: clamp(1.75rem, 5vw, 3.5rem) 0;
+}
+
+[data-page="contact"] h1 {
+  max-width: none;
+  font-size: 1.125rem;
+  line-height: 1.5;
+  letter-spacing: -0.015em;
+}
+
+[data-page="contact"] h2 {
+  margin-top: 0.5rem;
+  font-size: clamp(2.125rem, 1.25rem + 4.4vw, 5rem);
+  line-height: 1.04;
+  letter-spacing: -0.045em;
+}
+
+.talk {
+  display: grid;
+  gap: 1.5rem 3rem;
+  margin-block: clamp(1.25rem, 3vw, 2.5rem) clamp(1.5rem, 4vw, 3rem);
+}
+
+.talk > p {
+  max-width: 42.625rem;
+  color: var(--muted-foreground);
+  font-size: clamp(1.0625rem, 1rem + 0.35vw, 1.25rem);
+}
+
+.channels {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0;
+  list-style: none;
+}
+
+.channels a {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.25rem 1rem;
+  height: 100%;
+  min-height: 4.5rem;
+  padding: 0.875rem 1rem;
+  border: 1px solid var(--muted-foreground);
+  border-radius: var(--radius);
+  line-height: 1.4;
+  text-decoration: none;
+}
+
+.channels a:hover {
+  border-color: var(--foreground);
+  background: var(--muted);
+}
+
+.channels li:first-child a {
+  border-color: transparent;
+  background: var(--foreground);
+  color: var(--background);
+}
+
+.channels li:first-child a:hover {
+  background: var(--muted-foreground);
+}
+
+.channels svg {
+  width: 1.5rem;
+  height: 1.5rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.channels strong,
+.channels small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.channels strong {
+  font-size: 1.1875rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.channels small {
+  color: var(--muted-foreground);
+  font-size: 0.875rem;
+}
+
+.channels li:first-child small {
+  color: inherit;
+}
+
+@media (min-width: 40rem) {
+  .channels {
+    grid-template-columns: 3fr 2fr;
+  }
+
+  /* Alone or followed by two others, the first channel takes the whole row. */
+  .channels li:first-child:nth-last-child(odd) {
+    grid-column: 1 / -1;
+  }
+
+  .channels:has(> :nth-child(3)) {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .channels a {
+    grid-template-columns: 1fr auto;
+    align-content: space-between;
+    row-gap: 1.25rem;
+    padding: 1.25rem;
+  }
+
+  .channels a > span {
+    grid-area: 2 / 1 / auto / -1;
+  }
+
+  .channels strong {
+    font-size: 1.5rem;
+  }
+}
+
+@media (min-width: 56rem) {
+  .talk {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  }
+}
+
+/*
+ * The lowest 76 of the 480 units of the drawing are only ground: trimmed, the landscape rests on
+ * the footer. The margin takes the same strip out of the flow.
+ */
+[data-page="contact"] .alpine-scene {
+  flex: none;
+  margin-top: auto;
+  margin-bottom: calc(-76 / var(--alpine-crop-width) * 100cqw);
+  clip-path: inset(0 0 15.833% 0);
+}
+
+@media (min-width: 30rem) {
+  [data-page="contact"] .alpine-scene {
+    width: 100cqw;
+    max-width: none;
+    margin-bottom: calc(-76 / 1440 * 100cqw);
+    margin-left: calc(50% - 50cqw);
+  }
+}
+
+/* Footer */
+
+footer {
+  margin-top: clamp(2rem, 5vw, 4rem);
+  border-top: 1px solid var(--border);
+  color: var(--muted-foreground);
+  font-size: 0.875rem;
+}
+
+footer .wrap {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.5rem 2rem;
+  padding-block: 1.75rem;
+}
+
+footer a:hover {
+  color: var(--foreground);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  a,
+  .card {
+    transition:
+      color 150ms ease,
+      background-color 150ms ease,
+      border-color 150ms ease,
+      text-decoration-color 150ms ease;
+  }
+}
+
+@media (forced-colors: active) {
+  .language > [aria-current] {
+    background: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
+
+  .track {
+    border-color: ButtonText;
+  }
+
+  .thumb {
+    background: ButtonText;
+    color: ButtonFace;
+    forced-color-adjust: none;
+  }
+
+  a.cta {
+    border-color: LinkText;
+  }
+
+  .channels li:first-child a {
+    border: 3px solid LinkText;
+  }
+
+  .site-header nav a[aria-current="page"] {
+    border-bottom-color: Highlight;
+  }
+
+  .site-header nav a:not([aria-current="page"]) {
+    border-color: Canvas;
+  }
+}
+
+@media print {
+  .skip,
+  .theme,
+  .site-header nav {
+    display: none;
+  }
+
+  .card,
+  .entry {
+    break-inside: avoid;
+  }
+}
+
+/* Alpine scenes: one drawing per page, below the opening text. */
+
+.hero {
+  padding-bottom: clamp(1.5rem, 3vw, 2.5rem);
+}
+
+/*
+ * Small screens crop the sides: the box ratio sets the visible width, in viewBox units, and the
+ * offset sets where it starts. The main summits and the reflections stay inside; in Projects, a
+ * smaller summit is left out.
+ */
+
+.alpine-scene {
+  display: block;
+  width: 100cqw;
+  max-width: none;
+  height: auto;
+  margin-top: 1rem;
+  margin-left: calc(50% - 50cqw);
+  aspect-ratio: var(--alpine-crop-width) / 480;
+  pointer-events: none;
+}
+
+.alpine-scene > g {
+  transform: translateX(calc(-1px * var(--alpine-crop-start)));
+}
+
+.alpine-scene[data-scene="home"] {
+  --alpine-crop-start: 10;
+  --alpine-crop-width: 1206;
+}
+
+.alpine-scene[data-scene="about"] {
+  --alpine-crop-start: 226;
+  --alpine-crop-width: 1130;
+}
+
+.alpine-scene[data-scene="experience"] {
+  --alpine-crop-start: 31;
+  --alpine-crop-width: 1095;
+}
+
+.alpine-scene[data-scene="projects"] {
+  --alpine-crop-start: 130;
+  --alpine-crop-width: 1130;
+}
+
+.alpine-scene[data-scene="contact"] {
+  --alpine-crop-start: 74;
+  --alpine-crop-width: 1250;
+}
+
+/* Wider screens show the whole drawing: large on Home, discreet on the inner pages. */
+
+@media (min-width: 30rem) {
+  .alpine-scene {
+    width: 100%;
+    max-width: 40rem;
+    margin-left: auto;
+    aspect-ratio: 3 / 1;
+  }
+
+  .alpine-scene > g {
+    transform: none;
+  }
+
+  .alpine-scene[data-scene="home"] {
+    width: min(100cqw, 1440px);
+    max-width: none;
+    margin-left: calc(50% - min(50cqw, 720px));
+  }
+}
+
+/* Each color is a day and night pair. The active side is `initial`, which selects its fallback. */
+
+.alpine-scene {
+  --alpine-day: initial;
+  --alpine-night: ;
+}
+
+:root[data-theme="dark"] .alpine-scene {
+  --alpine-day: ;
+  --alpine-night: initial;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .alpine-scene {
+    --alpine-day: ;
+    --alpine-night: initial;
+  }
+}
+
+.alpine-scene {
+  --alpine-shared-1: var(--alpine-day, #2a5e87) var(--alpine-night, #1a3561);
+  --alpine-shared-2: var(--alpine-day, #0f3252) var(--alpine-night, #0b1b37);
+  --alpine-shared-3: var(--alpine-day, #1d5074) var(--alpine-night, #123856);
+  --alpine-shared-4: var(--alpine-day, #092641) var(--alpine-night, #07182d);
+  --alpine-shared-5: var(--alpine-day, #143858) var(--alpine-night, #0b203b);
+}
+
+.alpine-scene[data-scene="home"] {
+  --alpine-home-1: var(--alpine-day, #ffbc7a) var(--alpine-night, #f6fdff);
+  --alpine-home-2: var(--alpine-day, #ffd39b) var(--alpine-night, #d9f3ff);
+  --alpine-home-3: var(--alpine-day, #ffedcc) var(--alpine-night, #a3d3ef);
+  --alpine-home-4: var(--alpine-day, #fffdf5) var(--alpine-night, #77aed3);
+  --alpine-home-5: var(--alpine-day, #fff8eb) var(--alpine-night, #84bedc);
+  --alpine-home-6: var(--alpine-day, #fff2d8) var(--alpine-night, #c4e3f8);
+  --alpine-home-7: var(--alpine-day, #fffefa) var(--alpine-night, #86bad5);
+  --alpine-home-8: var(--alpine-day, #ffc99b) var(--alpine-night, #bfddff);
+  --alpine-home-9: var(--alpine-day, #ffedce) var(--alpine-night, #7fb6e2);
+  --alpine-home-10: var(--alpine-day, #e5f4fb) var(--alpine-night, #75acda);
+  --alpine-home-11: var(--alpine-day, #c4e0ef) var(--alpine-night, #457dac);
+  --alpine-home-12: var(--alpine-day, #153e62) var(--alpine-night, #102948);
+  --alpine-home-13: var(--alpine-day, #d5e7f1) var(--alpine-night, #192e51);
+  --alpine-home-14: var(--alpine-day, #a0c6de) var(--alpine-night, #23426a);
+  --alpine-home-15: var(--alpine-day, #93bed7) var(--alpine-night, #30577e);
+  --alpine-home-16: var(--alpine-day, #72a7c7) var(--alpine-night, #3a7194);
+  --alpine-home-17: var(--alpine-day, #568db4) var(--alpine-night, #2b5586);
+  --alpine-home-18: var(--alpine-day, #37729b) var(--alpine-night, #204677);
+  --alpine-home-19: var(--alpine-day, #28618b) var(--alpine-night, #0c2445);
+  --alpine-home-20: var(--alpine-day, #489dc0) var(--alpine-night, #205880);
+  --alpine-home-21: var(--alpine-day, #98dce7) var(--alpine-night, #4c94b3);
+  --alpine-home-22: var(--alpine-day, #cef6fa) var(--alpine-night, #99d7ef);
+  --alpine-home-23: var(--alpine-day, #fff0cb) var(--alpine-night, #bbeaff);
+}
+
+.alpine-scene[data-scene="about"] {
+  --alpine-about-1: var(--alpine-day, #ffe0b2) var(--alpine-night, #f5fdff);
+  --alpine-about-2: var(--alpine-day, #fff1da) var(--alpine-night, #cdedff);
+  --alpine-about-3: var(--alpine-day, #ffffff) var(--alpine-night, #86b8df);
+  --alpine-about-4: var(--alpine-day, #ffecd3) var(--alpine-night, #b4d6f4);
+  --alpine-about-5: var(--alpine-day, #e2eff8) var(--alpine-night, #6fa3d3);
+  --alpine-about-6: var(--alpine-day, #bcdaed) var(--alpine-night, #3d6a98);
+  --alpine-about-7: var(--alpine-day, #4f83ac) var(--alpine-night, #315d88);
+  --alpine-about-8: var(--alpine-day, #2c648f) var(--alpine-night, #1a3d66);
+  --alpine-about-9: var(--alpine-day, #1a4b73) var(--alpine-night, #0e264a);
+  --alpine-about-10: var(--alpine-day, #103754) var(--alpine-night, #0c1c38);
+  --alpine-about-11: var(--alpine-day, #fff6e8) var(--alpine-night, #e0f4ff);
+  --alpine-about-12: var(--alpine-day, #edf6fc) var(--alpine-night, #a9d6f6);
+  --alpine-about-13: var(--alpine-day, #c6dff0) var(--alpine-night, #659bcc);
+  --alpine-about-14: var(--alpine-day, #8cb8d5) var(--alpine-night, #41709f);
+  --alpine-about-15: var(--alpine-day, #c9e1f0) var(--alpine-night, #9ccbee);
+  --alpine-about-16: var(--alpine-day, #92bad8) var(--alpine-night, #5f93c8);
+  --alpine-about-17: var(--alpine-day, #5f95bd) var(--alpine-night, #37699d);
+  --alpine-about-18: var(--alpine-day, #3a6f97) var(--alpine-night, #1f4570);
+  --alpine-about-19: var(--alpine-day, #fff4e0) var(--alpine-night, #8fbfe0);
+  --alpine-about-20: var(--alpine-day, #ffedca) var(--alpine-night, #cdeaff);
+  --alpine-about-21: var(--alpine-day, #fffdf8) var(--alpine-night, #78abd3);
+  --alpine-about-22: var(--alpine-day, #3a86ae) var(--alpine-night, #14375a);
+  --alpine-about-23: var(--alpine-day, #62b4cf) var(--alpine-night, #28658c);
+  --alpine-about-24: var(--alpine-day, #a3e0ea) var(--alpine-night, #559dbb);
+  --alpine-about-25: var(--alpine-day, #d3f7fa) var(--alpine-night, #9cd9f0);
+  --alpine-about-26: var(--alpine-day, #dbe9f3) var(--alpine-night, #1b3157);
+  --alpine-about-27: var(--alpine-day, #abcde2) var(--alpine-night, #244a72);
+  --alpine-about-28: var(--alpine-day, #93bfd9) var(--alpine-night, #305e86);
+  --alpine-about-29: var(--alpine-day, #c5e0f0) var(--alpine-night, #467fb0);
+  --alpine-about-30: var(--alpine-day, #76aaca) var(--alpine-night, #37739a);
+  --alpine-about-31: var(--alpine-day, #a3c8df) var(--alpine-night, #3c6c9a);
+  --alpine-about-32: var(--alpine-day, #578eb5) var(--alpine-night, #2b5586);
+  --alpine-about-33: var(--alpine-day, #38739c) var(--alpine-night, #204677);
+  --alpine-about-34: var(--alpine-day, #fff3d6) var(--alpine-night, #c4ecff);
+}
+
+.alpine-scene[data-scene="experience"] {
+  --alpine-experience-1: var(--alpine-day, #c6e1f2) var(--alpine-night, #f3fdff);
+  --alpine-experience-2: var(--alpine-day, #eff9ff) var(--alpine-night, #c8eaff);
+  --alpine-experience-3: var(--alpine-day, #ffffff) var(--alpine-night, #94c2ee);
+  --alpine-experience-4: var(--alpine-day, #deeffb) var(--alpine-night, #aac9ef);
+  --alpine-experience-5: var(--alpine-day, #cce5f6) var(--alpine-night, #5f90c6);
+  --alpine-experience-6: var(--alpine-day, #b1d6ed) var(--alpine-night, #355886);
+  --alpine-experience-7: var(--alpine-day, #5384ad) var(--alpine-night, #355f8a);
+  --alpine-experience-8: var(--alpine-day, #275f8c) var(--alpine-night, #17375e);
+  --alpine-experience-9: var(--alpine-day, #164971) var(--alpine-night, #0e264c);
+  --alpine-experience-10: var(--alpine-day, #103754) var(--alpine-night, #0c1c38);
+  --alpine-experience-11: var(--alpine-day, #ffffff) var(--alpine-night, #f4fdff);
+  --alpine-experience-12: var(--alpine-day, #f9fdff) var(--alpine-night, #d6f1ff);
+  --alpine-experience-13: var(--alpine-day, #f0f9ff) var(--alpine-night, #a5d7ff);
+  --alpine-experience-14: var(--alpine-day, #daeeff) var(--alpine-night, #82b5e2);
+  --alpine-experience-15: var(--alpine-day, #bddcef) var(--alpine-night, #5894cc);
+  --alpine-experience-16: var(--alpine-day, #87b5d3) var(--alpine-night, #4576ab);
+  --alpine-experience-17: var(--alpine-day, #d5edfa) var(--alpine-night, #c0e8ff);
+  --alpine-experience-18: var(--alpine-day, #a7d1ed) var(--alpine-night, #73ade0);
+  --alpine-experience-19: var(--alpine-day, #85b2d5) var(--alpine-night, #517fbb);
+  --alpine-experience-20: var(--alpine-day, #689dc3) var(--alpine-night, #356ba1);
+  --alpine-experience-21: var(--alpine-day, #4c86b0) var(--alpine-night, #29558d);
+  --alpine-experience-22: var(--alpine-day, #366990) var(--alpine-night, #1e436f);
+  --alpine-experience-23: var(--alpine-day, #e8f5ff) var(--alpine-night, #71a2d4);
+  --alpine-experience-24: var(--alpine-day, #ffffff) var(--alpine-night, #c9edff);
+  --alpine-experience-25: var(--alpine-day, #eaf8ff) var(--alpine-night, #68a0ca);
+  --alpine-experience-26: var(--alpine-day, #d6eafa) var(--alpine-night, #1f3b62);
+  --alpine-experience-27: var(--alpine-day, #a1d2ed) var(--alpine-night, #26557d);
+  --alpine-experience-28: var(--alpine-day, #89bfdc) var(--alpine-night, #32658e);
+  --alpine-experience-29: var(--alpine-day, #c3e1f6) var(--alpine-night, #4c8bbd);
+  --alpine-experience-30: var(--alpine-day, #72aacb) var(--alpine-night, #4181a6);
+  --alpine-experience-31: var(--alpine-day, #588fb6) var(--alpine-night, #2b5586);
+  --alpine-experience-32: var(--alpine-day, #39769d) var(--alpine-night, #204677);
+}
+
+.alpine-scene[data-scene="projects"] {
+  --alpine-projects-1: var(--alpine-day, #b3d2e9) var(--alpine-night, #97b0cc);
+  --alpine-projects-2: var(--alpine-day, #b2cde2) var(--alpine-night, #7698ba);
+  --alpine-projects-3: var(--alpine-day, #a9c2d4) var(--alpine-night, #5c81ac);
+  --alpine-projects-4: var(--alpine-day, #a5c1d9) var(--alpine-night, #6485ac);
+  --alpine-projects-5: var(--alpine-day, #8eb1cd) var(--alpine-night, #39628a);
+  --alpine-projects-6: var(--alpine-day, #749ebd) var(--alpine-night, #224268);
+  --alpine-projects-7: var(--alpine-day, #5983a7) var(--alpine-night, #335b82);
+  --alpine-projects-8: var(--alpine-day, #30618a) var(--alpine-night, #1f3d62);
+  --alpine-projects-9: var(--alpine-day, #174369) var(--alpine-night, #0f274a);
+  --alpine-projects-10: var(--alpine-day, #113553) var(--alpine-night, #0a1b34);
+  --alpine-projects-11: var(--alpine-day, #ffd6ba) var(--alpine-night, #fafbff);
+  --alpine-projects-12: var(--alpine-day, #fce0c1) var(--alpine-night, #dbecff);
+  --alpine-projects-13: var(--alpine-day, #f8ebd3) var(--alpine-night, #abd6ff);
+  --alpine-projects-14: var(--alpine-day, #e8e3e3) var(--alpine-night, #89b6e1);
+  --alpine-projects-15: var(--alpine-day, #bfd1e4) var(--alpine-night, #578abd);
+  --alpine-projects-16: var(--alpine-day, #85aac9) var(--alpine-night, #446b9a);
+  --alpine-projects-17: var(--alpine-day, #ebbeaa) var(--alpine-night, #c3e5ff);
+  --alpine-projects-18: var(--alpine-day, #d5c7b7) var(--alpine-night, #8abcea);
+  --alpine-projects-19: var(--alpine-day, #c4afa7) var(--alpine-night, #628fc5);
+  --alpine-projects-20: var(--alpine-day, #afa0a0) var(--alpine-night, #4671a4);
+  --alpine-projects-21: var(--alpine-day, #848aa2) var(--alpine-night, #2f5485);
+  --alpine-projects-22: var(--alpine-day, #4c759a) var(--alpine-night, #1f426a);
+  --alpine-projects-23: var(--alpine-day, #d4e6f4) var(--alpine-night, #507caa);
+  --alpine-projects-24: var(--alpine-day, #f9efeb) var(--alpine-night, #9bbfe2);
+  --alpine-projects-25: var(--alpine-day, #f5e6d7) var(--alpine-night, #98bce3);
+  --alpine-projects-26: var(--alpine-day, #d4e5f3) var(--alpine-night, #1f355b);
+  --alpine-projects-27: var(--alpine-day, #a2c6e2) var(--alpine-night, #2b4d76);
+  --alpine-projects-28: var(--alpine-day, #8ab3d0) var(--alpine-night, #315682);
+  --alpine-projects-29: var(--alpine-day, #afcee5) var(--alpine-night, #3e6e9f);
+  --alpine-projects-30: var(--alpine-day, #709ec0) var(--alpine-night, #3b6a93);
+  --alpine-projects-31: var(--alpine-day, #4d7ba3) var(--alpine-night, #214674);
+  --alpine-projects-32: var(--alpine-day, #32658d) var(--alpine-night, #193a64);
+  --alpine-projects-33: var(--alpine-day, #0f3252) var(--alpine-night, #0a1932);
+  --alpine-projects-34: var(--alpine-day, #b7cfe1) var(--alpine-night, #5580b0);
+  --alpine-projects-35: var(--alpine-day, #1b486d) var(--alpine-night, #0f2c49);
+  --alpine-projects-36: var(--alpine-day, #143b60) var(--alpine-night, #102948);
+}
+
+.alpine-scene[data-scene="contact"] {
+  --alpine-contact-1: var(--alpine-day, #a2c4e0) var(--alpine-night, #43699c);
+  --alpine-contact-2: var(--alpine-day, #79a5c7) var(--alpine-night, #2a4d7b);
+  --alpine-contact-3: var(--alpine-day, #5989ac) var(--alpine-night, #284570);
+  --alpine-contact-4: var(--alpine-day, #7097b9) var(--alpine-night, #23476f);
+  --alpine-contact-5: var(--alpine-day, #5481a7) var(--alpine-night, #163752);
+  --alpine-contact-6: var(--alpine-day, #3c6b90) var(--alpine-night, #112d4d);
+  --alpine-contact-7: var(--alpine-day, #5f82a2) var(--alpine-night, #32577a);
+  --alpine-contact-8: var(--alpine-day, #396389) var(--alpine-night, #274365);
+  --alpine-contact-9: var(--alpine-day, #183e61) var(--alpine-night, #102848);
+  --alpine-contact-10: var(--alpine-day, #113353) var(--alpine-night, #091b31);
+  --alpine-contact-11: var(--alpine-day, #ffb07a) var(--alpine-night, #fffaff);
+  --alpine-contact-12: var(--alpine-day, #ffc688) var(--alpine-night, #e0e8ff);
+  --alpine-contact-13: var(--alpine-day, #ffdeab) var(--alpine-night, #b1d6ff);
+  --alpine-contact-14: var(--alpine-day, #f5d9c9) var(--alpine-night, #8fb7e0);
+  --alpine-contact-15: var(--alpine-day, #c0c6d9) var(--alpine-night, #5680b0);
+  --alpine-contact-16: var(--alpine-day, #839fc0) var(--alpine-night, #43608a);
+  --alpine-contact-17: var(--alpine-day, #ff9360) var(--alpine-night, #c6e3ff);
+  --alpine-contact-18: var(--alpine-day, #ffbd86) var(--alpine-night, #9fcaf4);
+  --alpine-contact-19: var(--alpine-day, #ffac7c) var(--alpine-night, #729dcf);
+  --alpine-contact-20: var(--alpine-day, #f1a380) var(--alpine-night, #5676a6);
+  --alpine-contact-21: var(--alpine-day, #b78e96) var(--alpine-night, #34537e);
+  --alpine-contact-22: var(--alpine-day, #6181a4) var(--alpine-night, #1f4265);
+  --alpine-contact-23: var(--alpine-day, #c2d8ea) var(--alpine-night, #325984);
+  --alpine-contact-24: var(--alpine-day, #f3e1d8) var(--alpine-night, #7195c7);
+  --alpine-contact-25: var(--alpine-day, #ffd6b3) var(--alpine-night, #c5d5fa);
+  --alpine-contact-26: var(--alpine-day, #d2e0ed) var(--alpine-night, #1f3054);
+  --alpine-contact-27: var(--alpine-day, #a3bbd7) var(--alpine-night, #2f466f);
+  --alpine-contact-28: var(--alpine-day, #8ba7c4) var(--alpine-night, #314976);
+  --alpine-contact-29: var(--alpine-day, #9cbcd6) var(--alpine-night, #315483);
+  --alpine-contact-30: var(--alpine-day, #6e93b5) var(--alpine-night, #355581);
+  --alpine-contact-31: var(--alpine-day, #8cacc9) var(--alpine-night, #385789);
+  --alpine-contact-32: var(--alpine-day, #426991) var(--alpine-night, #183863);
+  --alpine-contact-33: var(--alpine-day, #0f3252) var(--alpine-night, #09172e);
+  --alpine-contact-34: var(--alpine-day, #1a4167) var(--alpine-night, #0d213d);
+  --alpine-contact-35: var(--alpine-day, #2b567e) var(--alpine-night, #132f52);
+  --alpine-contact-36: var(--alpine-day, #183d61) var(--alpine-night, #0c1d38);
+  --alpine-contact-37: var(--alpine-day, #254c79) var(--alpine-night, #101e3b);
+  --alpine-contact-38: var(--alpine-day, #4286a8) var(--alpine-night, #1d466f);
+  --alpine-contact-39: var(--alpine-day, #88c3d5) var(--alpine-night, #427797);
+  --alpine-contact-40: var(--alpine-day, #bfe7f2) var(--alpine-night, #87bcde);
+  --alpine-contact-41: var(--alpine-day, #ffbd94) var(--alpine-night, #99bdff);
+  --alpine-contact-42: var(--alpine-day, #13395e) var(--alpine-night, #102948);
+}
+
+@media print {
+  .alpine-scene {
+    display: none;
+  }
+}

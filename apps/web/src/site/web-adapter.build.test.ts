@@ -9,13 +9,15 @@ import {
   rmSync,
   statSync,
   existsSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, relative, resolve } from "node:path"
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
+
+import { linkPackages } from "../test/app-copy.ts"
+import { astroCacheOf, checkoutBuild } from "../test/checkout-build.ts"
 
 const APP = resolve(import.meta.dirname, "../..")
 const ROOT = resolve(APP, "../..")
@@ -58,9 +60,10 @@ const buildEnv = (extraEnv: Record<string, string>): NodeJS.ProcessEnv => {
 
 const build = (name: string, extraEnv: Record<string, string>, timeout = 30_000): string => {
   const outDir = join(OUT, name)
-  execFileSync("pnpm", ["exec", "astro", "build", "--outDir", outDir], {
+  const own = checkoutBuild(outDir)
+  execFileSync("pnpm", ["exec", "astro", ...own.args], {
     cwd: APP,
-    env: buildEnv(extraEnv),
+    env: buildEnv({ ...extraEnv, ...own.env }),
     stdio: "pipe",
     timeout,
   })
@@ -68,10 +71,11 @@ const build = (name: string, extraEnv: Record<string, string>, timeout = 30_000)
 }
 
 const buildFailure = (name: string, extraEnv: Record<string, string>): string => {
+  const own = checkoutBuild(join(OUT, name))
   try {
-    execFileSync("pnpm", ["exec", "astro", "build", "--outDir", join(OUT, name)], {
+    execFileSync("pnpm", ["exec", "astro", ...own.args], {
       cwd: APP,
-      env: buildEnv(extraEnv),
+      env: buildEnv({ ...extraEnv, ...own.env }),
       stdio: "pipe",
     })
   } catch (error) {
@@ -197,6 +201,12 @@ describe("web build with WEB_ADAPTER=node", () => {
     expect(existsSync(join(staticOut, "server"))).toBe(false)
   })
 
+  it("keeps the cache of Astro next to each output, where no other build replaces it", () => {
+    for (const out of [staticOut, nodeOut]) {
+      expect(existsSync(join(astroCacheOf(out), "vite-sync")), out).toBe(true)
+    }
+  })
+
   it("matches the complete file list and bytes of the static production build", () => {
     const client = join(nodeOut, "client")
     const staticFiles = walk(staticOut)
@@ -274,7 +284,7 @@ describe("web build with WEB_ADAPTER=node", () => {
           return rel === "" || !excluded.has(first)
         },
       })
-      symlinkSync(join(APP, "node_modules"), join(app, "node_modules"))
+      linkPackages(app)
       cpSync(join(ROOT, "package.json"), join(root, "package.json"))
       writeFileSync(join(app, "src", "rum", "css-probe.ts"), `export const probe = "${cssProbe}"\n`)
       mutate(app)
