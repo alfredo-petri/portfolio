@@ -49,6 +49,12 @@ const PATH = "/mcp/portfolio"
 const OTHER_METHODS = "POST, DELETE"
 const PROTOCOL_VERSION = "2025-11-25"
 const REQUEST_MS = Symbol("mcpRequestMs")
+// Lets a route declare it in its typed config.
+declare module "fastify" {
+  interface FastifyContextConfig {
+    [REQUEST_MS]?: number
+  }
+}
 const NODE_HTTP1_DEFAULT_MAX_HEADERS = 2_000
 const MAX_BODY_BYTES = 16_384
 const JSON_MEDIA = "application/json"

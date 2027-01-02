@@ -8,6 +8,7 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { McpServer, WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server"
 import Fastify, {
   LogController,
+  type FastifyBaseLogger,
   type FastifyInstance,
   type FastifyReply,
   type FastifyRequest,
@@ -129,7 +130,7 @@ const start = async (
   timer?: Timer,
   prepare?: (app: FastifyInstance, arrivals: Arrivals) => void,
   marked = true,
-  logger?: Logger
+  logger?: FastifyBaseLogger
 ) => {
   const resolved: Parameters<AuthorizationResolver>[0][] = []
   // Room for every session that a test opens: a full store is only for the test that asks for it.
@@ -626,7 +627,8 @@ describe("MCP path as it was sent (C04)", () => {
   ])("closes %s, which Fastify routes here, before anything else", async (url) => {
     const { app, resolved, opened } = await start()
 
-    for (const headers of [{}, bearer("a"), { origin: ORIGIN }]) {
+    const sent: Record<string, string>[] = [{}, bearer("a"), { origin: ORIGIN }]
+    for (const headers of sent) {
       const response = await postTo(app, url, headers)
 
       expect(response.statusCode).toBe(404)
