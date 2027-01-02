@@ -19,15 +19,15 @@
   "language": {
     "label": "Language",
     "switchTo": "Português",
-    "switchToHome": "Português: página inicial",
-    "switchToBlog": "Português: blog",
+    "switchToHome": "página inicial",
+    "switchToBlog": "blog",
     "untranslated": "This page is not available in Portuguese."
   },
   "theme": {
-    "label": "Theme",
+    "label": "Dark mode",
     "light": "Light",
     "dark": "Dark",
-    "system": "System"
+    "system": "Auto"
   },
   "home": {
     "heading": "Alfredo - Portfolio"
