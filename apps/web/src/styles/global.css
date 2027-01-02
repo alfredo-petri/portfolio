@@ -5,6 +5,8 @@
 @plugin "@tailwindcss/typography";
 
 @source not "../rum";
+@source not "../site";
+@source not "../test";
 @source not "../../CHANGELOG.md";
 @source not "../../content";
 @source not "../../test/content";

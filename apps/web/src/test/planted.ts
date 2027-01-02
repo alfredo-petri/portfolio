@@ -38,6 +38,7 @@ const pagesWith = (said: string): Readonly<Record<string, string>> => ({
   "a script between single quotes": `<script>const a = '${said}'</script>`,
   "a template of a script": `<script>const a = \`${said}\`</script>`,
   "a script that writes a page": `<script>f("<a href=\\"${said}\\">a</a>")</script>`,
+  "a script that writes a page with escapes": `<script>f("<a href=\\"${said.replace("data:", "d\\x61ta:")}\\">a</a>")</script>`,
   "a block of data": `<script type="application/json">{"a":"${said}"}</script>`,
   "the props of an island": `<astro-island props="{&quot;a&quot;:[0,&quot;${said}&quot;]}"></astro-island>`,
 })
@@ -62,6 +63,10 @@ export const plantedTexts = (said: string): Planted[] => {
     "a data URL in the source of a map": mapOf(code),
     "the name of a map": mapOf("", { names: [said] }),
     "the address of a map": mapOf("", { sources: [said] }),
+    "the file of a map": mapOf("", { file: said }),
+    "the root of a map": mapOf("", { sourceRoot: said }),
+    "an unknown field of a map": mapOf("", { other: said }),
+    "the address of a section of a map": JSON.stringify({ version: 3, sections: [{ url: said }] }),
     "a section of a map": JSON.stringify({
       version: 3,
       sections: [{ map: JSON.parse(mapOf(said)) }],
@@ -88,11 +93,15 @@ export const plantedTexts = (said: string): Planted[] => {
     "a script file with escapes": `f("${url.replace("data:", "d\\x61ta:")}")`,
     "a style file": `a{background:url(${url})}`,
     "a style file with escapes": `a{background:url("${url.replace("data:", "\\64 ata:")}")}`,
+    "a script file before its map": `${code}\n//# sourceMappingURL=data:application/json;base64,${base64(mapOf("a()"))}\n`,
+    "the fragment of the URL of a map": `a()\n//# sourceMappingURL=data:application/json;base64,${base64(mapOf("a()"))}#${said}\n`,
     "a drawing file": `<svg xmlns="http://www.w3.org/2000/svg"><image href="${url}"/></svg>`,
   }
-  const inFiles = Object.entries(files).map(
-    ([name, text]): Planted => ({ name, kind: "file", text })
-  )
+  const inFiles: Planted[] = [
+    ...Object.entries(files).map(([name, text]) => ({ name, kind: "file", text }) as const),
+    // Nobody decodes a name of a map, but its file has the whole URL.
+    { name: "a data URL in a file of maps", kind: "map", text: mapOf("", { names: [code] }) },
+  ]
 
   // The same URL again, where its data was already read, and after another one in the same text.
   const [link, paragraph] = [`<a href="${url}">a</a>`, `<p>${url}</p>`]
@@ -108,3 +117,139 @@ export const plantedTexts = (said: string): Planted[] => {
   )
   return [...pages, ...inMaps, ...inFiles, ...repeated]
 }
+
+/** What `spelledTexts` and `escapedTexts` write, and a reader has to find. */
+export const SPELLED = "Invented café that nobody has"
+const byName = (html: string): string => html.replaceAll("é", "&eacute;")
+
+/**
+ * The same text where its bytes do not have it: a letter by a name that only HTML knows, or elements that split it. Only
+ * who reads the page as a browser does finds these.
+ */
+export const spelledTexts = (): Planted[] => {
+  const [start = "", end = ""] = SPELLED.split("café")
+  const named = Object.fromEntries(
+    Object.entries(pagesWith(SPELLED)).filter(
+      // HTML has no names in these: what they write is the text of a script, of a style or of a comment.
+      ([name]) =>
+        !/comment|script$|script (?!s)|style(?! in)|block of data|section|without quotes/.test(name)
+    )
+  )
+  const inPieces = {
+    "a text in pieces": `<p>${start}<b>café</b>${end}</p>`,
+    "a text in pieces of pieces": `<p><i>${start}c<b>a</b></i>fé${end}</p>`,
+    "a text in pieces beside a block": `<div>${start}<b>café</b>${end}<p>a</p></div>`,
+    "a text in pieces after a block": `<div><p>a</p>${start}<b>café</b>${end}</div>`,
+  }
+  const written = (html: string) => `<iframe srcdoc="${byName(inAttribute(html))}"></iframe>`
+  return [
+    ...Object.entries(named).map(([name, html]) => [`${name}, by a name`, byName(html)] as const),
+    ...Object.entries(inPieces),
+    // Here the name is of the attribute, so the page in it has the letter.
+    ...Object.entries(pagesWith(SPELLED)).map(
+      ([name, html]) => [`${name}, in a srcdoc with a name`, written(html)] as const
+    ),
+  ].map(([name, text]) => ({ name, kind: "html", text }))
+}
+
+/** The places that the reader of a map opens: any other field, and the URL around it, is only a text. */
+export const isReadInMaps = (name: string): boolean =>
+  /of a map(?:, in |$)/.test(name) && !/unknown field|fragment/.test(name)
+
+/** With as many levels of escapes as a reader undoes, so that the JSON of a map around it is one too many. */
+export const escapedTexts = (): Planted[] =>
+  plantedTexts(SPELLED.replace("é", String.raw`\x5cx5cxe9`)).filter(({ name }) =>
+    isReadInMaps(name)
+  )
+
+/** With signs that another language would also undo, so only the reading of its own one keeps them. */
+export const LITERAL = "Invented café at 50%41 that nobody has"
+export const REFERENCE = "Invented café with &lt; that nobody has"
+const IN_STYLE = `a::after{content:"${SPELLED.replace("é", String.raw`\e9 `)}"}`
+
+/** What a file can write for a text, each one in the languages of its name. */
+export const writtenTexts = (): { readonly said: string; readonly planted: Planted }[] => {
+  const literals = {
+    HTML: "&#233;",
+    "a script in HTML": "&#92;xe9",
+    "a style in HTML": "&#92;e9 ",
+    "HTML in a script": String.raw`\x26#233;`,
+    "a script in a script": String.raw`\\xe9`,
+    "a style in a script": String.raw`\\e9 `,
+  }
+  const address = (text: string) => `f("https://example.com/?a=${text}")`
+  return [
+    ...Object.entries(literals).map(([name, letter]) => ({
+      ...{ said: LITERAL, name, text: `f("${LITERAL.replace("é", letter)}")` },
+    })),
+    {
+      ...{ said: REFERENCE, name: "an address" },
+      text: address(REFERENCE.replaceAll(" ", "%20").replace("é", "%C3%A9")),
+    },
+    {
+      ...{ said: SPELLED, name: "the query of an address" },
+      text: address(encodeURIComponent(SPELLED).replaceAll("%20", "+")),
+    },
+    { said: SPELLED, name: "a style", text: IN_STYLE },
+    { said: SPELLED, name: "a style in an address", text: address(encodeURIComponent(IN_STYLE)) },
+  ].map(({ said, name, text }) => ({
+    said,
+    planted: { name: `a text as ${name} writes it`, kind: "file", text },
+  }))
+}
+
+/** Base64 outside of any URL, which only the reader of the images opens: as it is, and with escapes in it. */
+export const looseTexts = (): Planted[] => {
+  const loose = base64(SPELLED)
+  const escapes = loose.replaceAll(
+    /(.)(?=(?:.{8})+$)/g,
+    (one) => `\\x${one.charCodeAt(0).toString(16)}`
+  )
+  return [
+    { name: "a Base64 of a script", kind: "file", text: `atob("${loose}")` },
+    { name: "a Base64 with escapes", kind: "file", text: `atob("${escapes}")` },
+  ]
+}
+
+/**
+ * A whole file in the `url()` of a style, whose end depends on who reads it: a quote that CSS escapes, one that an
+ * entity or a script writes, and comments that write another end. Only the right one gives all its bytes.
+ */
+export const styledTexts = (said: string): Planted[] => {
+  const encoded = said.replaceAll(
+    /[%"{}\\]/g,
+    (one) => `%${one.charCodeAt(0).toString(16).padStart(2, "0")}`
+  )
+  const url = `data:application/json,${encoded}`
+  const withoutQuotes = url.replaceAll("'", "%27")
+  const withEscapes = `a{b:url(' ${url.replaceAll("'", "\\'")}') /* end */}`
+  const withComment = `a{b:url("${withoutQuotes}" /* it's " */)}`
+  const withEntity = `<p style="a:url(' ${withoutQuotes}&apos; /* note */) /* rest ') /* end */"></p>`
+  const inScript = `<script>f("a:url(\\" ${withoutQuotes}\\" /* it's */)")</script>`
+  const page = (html: string) => `<!doctype html><html><body>${html}</body></html>`
+  return Object.entries({
+    "a style with a quote of its own": withEscapes,
+    "a style that an entity ends": page(withEntity),
+    "a style that a script writes": page(inScript),
+    "a style in the page of an attribute": page(frame(`<style>${withEscapes}</style>`)),
+    "a style with a comment in a page of a page": page(
+      frame(frame(`<style>${withComment}</style>`))
+    ),
+  }).map(([name, text]) => ({ name, kind: "file", text }))
+}
+
+/** A text of a single word, which is only told when it is a whole value. */
+export const WORD = "Cajuína"
+export const wordTexts = (): Planted[] => [
+  // It has no delimiter there.
+  {
+    name: "a line of robots.txt",
+    kind: "file",
+    text: `User-agent: *\nAllow: /\nSitemap: ${WORD}\nHost: a\n`,
+  },
+  {
+    name: "a word in pieces after a block",
+    kind: "html",
+    text: "<div><p>a</p>Caju<b>ína</b></div>",
+  },
+]
