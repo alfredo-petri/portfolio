@@ -433,11 +433,12 @@ test("paints with the Geist of its own origin, without moving the text (RF1)", a
     expect(await layoutShifts(page), route).toBe(0)
   }
 
-  // The reading column has a fixed width, whatever the font.
+  // The reading column has a fixed width, whatever the font. Tailwind scans this file, so naming the
+  // class of the column here would add its rules to the Astro stylesheet.
   await page.setViewportSize({ width: 1280, height: 800 })
   for (const locale of LOCALES) {
     await open(routeOf("about", locale))
-    const { width } = await boxOf(page.locator(".prose"))
+    const { width } = await boxOf(page.locator("main > div > p").first())
     expect(Math.abs(width - 648), `reading column in ${locale}`).toBeLessThanOrEqual(1)
   }
 })
