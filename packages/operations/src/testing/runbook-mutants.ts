@@ -477,7 +477,7 @@ export const EXCUSES: readonly Excuse[] = [
       'loss_plan: after the next: absent "$DONE" || refuse "a restauração $ID já foi liberada: não há perda a declarar" || return 1 ↓ is_current && reserved=$(sed -n 2p "$MARK") && at=$(sed -n 3p "$MARK") || return 1',
       'origin_gone: after the next: [ -z "$now" ] || refuse "um contêiner ainda usa a origem" || return 1 ↓ absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1',
       `loss_plan: after the next: origin_is_active && disk=$(origin_gone) || return 1 ↓ IFS=$' \\t\\n' read -r host _ at <<<"$at"`,
-      'release: after the next: chosen manifest >/dev/null && is_current && reserved_here || return 1 ↓ exists "$DONE" || state=$?',
+      'release: after the next: chosen manifest >/dev/null && is_current && reserved_here && start_confirmed || return 1 ↓ exists "$DONE" || state=$?',
       'release: after the next: [ "$state" != 2 ] || return 1 ↓ mine volume || refuse "não há volume $NEW desta restauração" || return 1',
       'origin_gone: after the next: absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1 ↓ now=$(disk_of "${at%/volumes/"$OLD"/*}") || return 1',
       'declare_loss: after the next: if [ "$reserved" = "$OLD yes lost" ]; then ↓ is_current || return 1',
@@ -491,6 +491,8 @@ export const EXCUSES: readonly Excuse[] = [
       'job: after the next: keys_in_ram && unverify || return 1 ↓ set -- "$image" "$@"',
       `read_release: after the next: done ↓ layout=$'^[{]\\n  "schemaVersion": 1,\\n  "kind": "final",\\n  "sealed": true,\\n  "descriptorSha256": '$digest`,
       `read_release: after the next: layout+=$',\\n  "ciRunRef": "[^"]+",\\n  "images": [{]\\n'$images$'  },\\n  "evidence": [[]\\n(.+)\\n  []]\\n[}]\\n[.]$' ↓ (`,
+      // Docker gives --env its place over every --env-file, in any order, and only_here leaves one of them.
+      'job: after the next: set -- --env-file "$KEYS/$name.env" "$@" ↓ [ "$name" != restore ] || set -- --env "PORTFOLIO_EXPECTED_MIGRATIONS_HASH=$hash" "$@"',
       "job: after the next: shift 4 ↓ keys_in_ram && unverify || return 1",
       'job: after the next: work) set -- --mount "type=bind,src=$WORK,dst=/restore" "$@" ;; ↓ state | recompose) set -- --mount "type=bind,src=$WORK/$name,dst=/restore/$name" "$@" ;;',
       'origin: after the next: [ "$verb" != discard ] || access=rw ↓ set -- "$image" dist/cli/isolated-origin.js "$verb" "$@" --origin-id "$ORIGIN_ID"',

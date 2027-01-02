@@ -575,7 +575,7 @@ O host simulado precisa ter cache de imagens, registrar tentativa de download e 
 
 #### B2: prazo de partida e marcador de tentativa
 
-**Requisito aprovado pelo proprietário em 2027-01-01, em implementação na branch.** F1 a F5 estão no código, com a evidência da CI pendente; faltam as fatias seguintes, e nada está instalado nem ativo em host. Autoriza implementar e testar no repositório e na CI. Não autoriza instalar, ativar nem ensaiar na VPS. A liberação em produção continua a exigir também o M2, o T0 e autorização própria.
+**Requisito aprovado pelo proprietário em 2027-01-01, em implementação na branch.** F1 a F6 estão no código, com a evidência da CI pendente; falta a F7, e nada está instalado nem ativo em host. Autoriza implementar e testar no repositório e na CI. Não autoriza instalar, ativar nem ensaiar na VPS. A liberação em produção continua a exigir também o M2, o T0 e autorização própria.
 
 **Garantia.** Antes do primeiro pedido que possa ter efeito no Docker, a guarda grava em disco um marcador. Enquanto ele existir, nenhuma nova entrada de `release-images.sh up` prossegue: nem `start`, nem `reload`, nem boot, nem ativação por outra unidade, como o `Requires=portfolio.service` do encaminhador da UI. Ele só sai de três formas: a própria guarda confirma o sucesso; a guarda, ainda viva, não emitiu nenhum pedido e o retira (passo 3 da sequência); ou o operador reconcilia.
 
@@ -819,17 +819,17 @@ Os valores são os iniciais da implementação. Partem dos 90 s que a CI já exi
 
 O `boot_id` não muda ao reiniciar um contêiner. Nos ensaios em contêiner, uma montagem própria o substitui; a troca real é provada nos dois reinícios do T44, em VM.
 
-**Primeiros testes a falhar,** nesta ordem:
+**Primeiros testes de cada fatia,** que falharam antes do código, nesta ordem:
 
-- **F1, só leitura e `status`,** em `start-guard.test.mts`. Hoje o comando não existe:
+- **F1, só leitura e `status`,** em `start-guard.test.mts`. O comando não existia:
   1. Marcador válido: 76, com `attempt` e `stage`.
   2. Marcador truncado, e depois cada outra forma ilegível: 76, sem mostrar o conteúdo.
   3. Diretório vazio: 0. Diretório ausente ou com modo errado: 1.
   4. Trava ocupada por outro processo: 75.
 - **F4, pelo `up`,** em `release-render.test.mts`, que tem o dublê fechado. `product-up.test.mts` usa o Compose real e fica com o caminho de sucesso:
-  1. Com marcador válido, sai com 76 e o dublê não recebe chamada; idem com um truncado. Hoje o stack sobe.
-  2. Na chamada da sonda, o dublê encontra o marcador completo em `probe`. Hoje ele não existe.
-  3. `SIGKILL` durante o `up`; a segunda entrada recusa. Hoje repete.
+  1. Com marcador válido, sai com 76 e o dublê não recebe chamada; idem com um truncado. Antes, o stack subia.
+  2. Na chamada da sonda, o dublê encontra o marcador completo em `probe`. Antes, ele não existia.
+  3. `SIGKILL` durante o `up`; a segunda entrada recusa. Antes, repetia.
   4. Partida completa termina sem marcador, e a seguinte sobe.
 
 **Fatias.** Cada uma começa pelo teste que falha, e nada é instalado em host.
@@ -844,19 +844,19 @@ O `boot_id` não muda ao reiniciar um contêiner. Nos ensaios em contêiner, uma
 | F6 | Unidade, inventário, guia de operação e roteiro | `infra/systemd/portfolio.service`, `validate.mts` e `units.test.mts`; `deployment-inventory.test.mts`; `aicontext/infraestrutura.md`, `decisoes.md` e `testes.md`; testes do roteiro em `packages/operations/src`; Changeset |
 | F7 | Provas reais novas na CI e calibração dos cortes | `systemd` e `postgres-volume.integration.test.mts`; `start-guard.py`; `aicontext/testes.md` |
 
-**CI verde já na F4.** A ligação com `up` muda ensaios reais que existem hoje, e eles são adaptados na mesma fatia:
+**CI verde já na F4.** A ligação com `up` mudou ensaios reais que já existiam, adaptados na mesma fatia:
 
 - `postgres-volume.integration.test.mts` passa a instalar `start-guard.py` e a esperar o `up` sem `--wait`. Onde recarrega depois de uma falha de propósito, reconcilia antes:
   - **Sonda recusada** (volumes vazio e de outra versão, em sequência, e sonda que falha depois de responder): a etapa é `ended`, e o `reconcile` no mesmo boot basta.
   - **`up` que falha:** a etapa é `start`. O ensaio monta outro `boot_id` só durante o `reconcile`, porque o contêiner não troca o do kernel.
 - `systemd.integration.test.mts` copia a pasta inteira e já leva o script. O dublê de Docker dele passa a responder ao endereço, à sonda com `--cidfile` e à saúde, e a lista exata de chamadas da recusa por imagem omitida é revista.
 
-**Pendências da F1 e da F2 para as fatias seguintes:**
+**O que cada fatia acrescentou ao texto acima:**
 
 - **F3, implementado, evidência da CI pendente:** `KeyboardInterrupt` e os outros sinais em `status` e `reconcile` têm saída fixa, sem caminho, com o código do sinal. Vale também para `create_record`, quando chamada pelo supervisor: um sinal depois do `rename` e antes do primeiro pedido espera a gravação terminar e então tenta retirar o marcador. Resta o instante em que o Python ainda carrega o script, antes de instalar os tratadores: ali um `Ctrl-C` ainda mostra o rastro dele, sem ter mudado nada.
 - **F4, implementado, evidência da CI pendente:** `answered()` diz só que houve resposta terminal, e aceita código diferente de zero. O `up` exige também código zero. A sonda recusada só chega a `ended` com o ID do `--cidfile` e a ausência confirmada desse contêiner. `ended` exige ainda `all_answered()`.
 - **F5, implementado, evidência da CI pendente:** `postgres-volume.sh` só lista e valida, nos modos `all` e `running`; `start-guard.py` emite cada parada com o próprio limite. A tolerância vem de uma leitura de `StopTimeout`, na fase da lista inicial. Sem essa resposta, valem 10 s para um intruso e 30 s para o `postgres`, o `stop_grace_period` do Compose; valor negativo é espera sem fim e nunca cabe. Um alvo que não cabe não impede a vez dos seguintes, e a soma nunca passa dos 238 s. A parada que não recebeu resposta positiva deixa `protection`; o alvo sem vez, não.
-- **F6, no guia:** um diretório no lugar de `reconciled-<attempt>.json` faz `reconcile` sair com 1, e repetir não resolve: o operador chama o responsável. Os registros de auditoria não têm limpeza automática.
+- **F6, implementado, evidência da CI pendente:** a unidade mantém os dois prazos, exige a montagem do diretório do marcador, e o validador recusa nela o que encerraria a guarda antes, aceitaria a recusa como sucesso ou repetiria a partida (`Restart`, `SuccessExitStatus`, `KillMode` e semelhantes). As três funções do roteiro passam por uma só, `start_confirmed`, que não distingue os códigos: só 0 segue. Um diretório no lugar de `reconciled-<attempt>.json` faz `reconcile` sair com 1, e repetir não resolve: o operador chama o responsável. Os registros de auditoria não têm limpeza automática.
 
 F4 e F5 só contam como B2 juntas. Até a F7 verde no SHA, a evidência T45 de B2 fica pendente. A instalação troca unidade, scripts, `tmpfiles.d` e roteiro juntos, sem marcador pendente; voltar a uma guarda anterior com marcador pendente é proibido, porque ela o ignoraria. O T0 confirma que o diretório está em disco persistente, o socket é local e os tempos cabem no host. Prova também, executando no Python do host e com processos próprios, a adoção de um descendente órfão por `prctl` e o sinal por `pidfd`: a presença dos nomes na biblioteca não basta.
 

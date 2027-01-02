@@ -403,8 +403,8 @@ Os arquivos versionados da P3m ficam em [`infra/compose`](../infra/compose), [`i
 - **Produção (`infra/compose/compose.production.yml`):** sem `build` e sem nenhuma porta TCP publicada (nem em loopback), com imagens do manifesto fixadas por `@sha256` via variáveis obrigatórias (`PORTFOLIO_*_IMAGE`, `SIGNOZ_*_IMAGE`, `PORTFOLIO_OPERATIONS_IMAGE`, `SIGNOZ_CLICKHOUSE_USER`, `SIGNOZ_CLICKHOUSE_PASSWORD`, `SERVICE_VERSION`, `SERVICE_COMMIT_SHA`). O `ClickHouse` exige `CLICKHOUSE_USER`/`CLICKHOUSE_PASSWORD` na renderização (sem credencial o `docker compose config` falha) e cada serviço declara `deploy.resources.limits` de CPU/memória (valores conservadores provisórios: 0,25–1 CPU e 128 MiB–1 GiB por serviço; o T0 revisa dentro do orçamento do host). Segredos e URLs de banco entram por arquivos do host fora do Git (`/etc/portfolio/{api,worker,web,rum,migration,local-retention,backup,local-backup,pre-migration-backup,erasure-export,config-upload,backup-verify,heartbeat,alerts,signoz}.env`), com `env_file` opcional para permitir a renderização da topologia nos testes. Slots `a`/`b` de API, web e gateway RUM montam `/run/portfolio/{api,web,rum}` e usam `API_SOCKET_PATH`, `WEB_SOCKET_PATH` ou `RUM_GATEWAY_SOCKET_PATH`; web usa `network_mode: none` (sem rede de backend). Worker escuta saúde em `127.0.0.1` interno; API/worker/RUM exportam OTLP ao coletor interno; serviços de release/jobs usam UIDs `10001`–`10005` (e o encaminhador `10006`), rootfs somente leitura, `cap_drop: ALL`, `no-new-privileges`, `init: true`, tmpfs `/tmp`, healthcheck, `stop_grace_period` acima do teto de encerramento e logs `json-file` 10 MB × 5. Na P3q o serviço `backup` executa o backup externo para R2 (`dist/cli/external-backup.js`) com `PORTFOLIO_TEMP_DIRECTORY=/var/lib/portfolio/backups/.tmp` e o timer/serviço o descrevem como backup externo R2; os backups locais têm jobs próprios (`local-backup` e `pre-migration-backup`) e são removidos pelo `local-retention` após 7 dias. Todos os serviços, inclusive `postgres`, usam `no-new-privileges`. A composição SigNoz (UI, coletor, Keeper, banco de metadados, ClickHouse e encaminhador mínimo da UI) fica só em `net-signoz`/redes internas e sem portas publicadas.
 - **Redes e firewall:** redes internas por função (`net-api-pg`, `net-worker-pg`, `net-migration-pg`, `net-gateway-collector`, `net-signoz`) usam `internal: true`, `com.docker.network.bridge.gateway_mode_ipv4=isolated`, IPv6 desligado e rótulos `io.portfolio.network.class=internal`/`io.portfolio.network.function`; as redes de saída próprias (`net-egress-api`, `net-egress-alerts`, `net-egress-r2`, `net-egress-heartbeat`) não são `internal: true` e levam `io.portfolio.network.class=egress`/`io.portfolio.network.destination`. Cada rede usa sub-rede fixa `172.30.*` para o firewall versionado [`infra/firewall/portfolio.nft`](../infra/firewall/portfolio.nft), carregado por `portfolio-firewall.service` antes do stack e do Nginx: `output` bloqueia o host para qualquer IP de contêiner; `forward` aceita só o mesmo sub-rede, bloqueia API→SigNoz administrativo e tráfego entre redes de serviço/saída, e restringe cada rede de saída ao seu destino/porta (GitHub OAuth 443, R2 Cloudflare 443, heartbeat configurável 443 e SMTP/relay 25/465/587). O arquivo aplica substituição atômica (`add table inet portfolio` + `delete table inet portfolio` + `table inet portfolio` no mesmo batch), de modo que recarregar remove destinos retirados e não duplica regras; `portfolio-firewall.service` usa `AssertPathExists` (sem `ConditionPathExists`, que pularia a unidade e deixaria o stack subir sem filtro). A validação estática compara as listas exatas e ordenadas das chains `input`/`output`/`forward` (recusando accept antes do drop e `return`), cobre as cinco mutações e o job `compose` executa `nft -c`, carrega/recarrega o ruleset e atravessa pacotes reais em um netns descartável (host↔contêiner negados, mesma sub-rede/GitHub permitidos, cruzada/API-admin/externo negados). O teste de `CONNECT` sem privilégio no host e a coleta de firewall ficam no T44; os conjuntos de GitHub/Cloudflare/Healthchecks e o relay SMTP são atualizados no T0 quando mudarem. **DNS (pré-requisito T0/T44):** o ruleset não cria exceção de DNS e o resolvedor do host precisa ficar em loopback (`systemd-resolved` em `127.0.0.53`). No Docker 28/29 o DNS embutido resolve consultas de contêineres no processo do host, então um resolvedor não-loopback é consultado a partir do host (fora das regras `forward` dos contêineres) e contornaria o allowlist de saída e a política de privacidade; no Docker 27 ou anterior, as consultas de contêiner atravessam `forward` e um resolvedor não-loopback seria bloqueado por lá — uma indisponibilidade de DNS, não um bypass. O T0 verifica a versão do Docker e o resolvedor e o T44 coleta a configuração, bloqueando o corte até tratar DNS não-loopback.
 - **Desenvolvimento (`infra/compose/compose.development.yml`):** PostgreSQL 18 fixado em porta `127.0.0.1` e volume nomeado `postgres-dev-data`, `init` one-shot que provisiona os papéis e aplica `db:migrate`, e serviços `api`, `worker` e `web` no estágio `dev` do Dockerfile com `develop.watch` (sync para `pnpm --watch`/Astro dev); somente API/web publicam portas em loopback e `worker` não publica porta. Credenciais do arquivo são sintéticas e exclusivas de desenvolvimento; subir de novo reutiliza o volume e não recria o schema. Alternativa nativa com pnpm continua suportada.
-- **tmpfiles.d e sockets:** [`infra/tmpfiles.d/portfolio.conf`](../infra/tmpfiles.d/portfolio.conf) (instalado em `/etc/tmpfiles.d/portfolio.conf`) cria `/run/portfolio` `root:root` `0755` e `web`/`api`/`rum` `0750` com os UIDs/GIDs dos serviços; ACL de acesso `g:www-data:--x` (travessia única para o worker do Nginx, mantendo o modo 0750 pela mask `r-x`) e ACL padrão `d:u::rw-,d:g::---,d:o::---,d:g:www-data:rw-,d:m::rw-`. O binário já faz `chmod 0660` após o bind; o teste de tmpfiles prova o modo, as ACLs e a herança no socket com systemd-tmpfiles real. Em rootless, os UIDs/GIDs do host são os mapeados em `/etc/subuid`/`/etc/subgid` declarados no T0 (o arquivo versionado usa a referência rootful 10001/10002/10004). `/run/portfolio/log` e `/var/log/portfolio` pertencem a `www-data` para o sanitizador; `/run/portfolio/signoz-ui` usa o grupo `sudo` como operador padrão no ACL do socket do encaminhador. O arquivo também cria `/var/lib/portfolio` (`root` `0755`), `/var/lib/portfolio/backups` e `/var/lib/portfolio/erasures` (`0700`, `10005:10005`), então o job de retenção conclui numa árvore limpa após apenas `systemd-tmpfiles --create`. `/var/lib/portfolio/restoration` e `/var/lib/portfolio/origins` (`0700`, `root`) guardam o trabalho das restaurações e o estado de cada origem isolada; o operador cria dentro deles um diretório por tentativa, com o dono dos jobs. As chaves em claro não têm diretório versionado, porque ficam em memória sem swap só durante a restauração.
-- **systemd e jobs:** [`portfolio-firewall.service`](../infra/systemd/portfolio-firewall.service) usa `AssertPathExists` do `.nft` e antecede Docker, stack e Nginx. Ele inicia depois de `systemd-tmpfiles-setup.service`, que esvazia `/tmp` no boot enquanto o systemd prepara ali o `/dev` privado da unidade; em paralelo, o firewall falhava e o stack não subia. [`portfolio.service`](../infra/systemd/portfolio.service) sobe só o produto (`up -d --pull never --remove-orphans` com os serviços nomeados), depois de [conferir as imagens](#imagens-antes-de-iniciar-ou-recarregar-p4r), e a guarda espera os oito serviços ficarem saudáveis, e [`portfolio-telemetry.service`](../infra/systemd/portfolio-telemetry.service) sobe o SigNoz depois, sem que sua falha afete o produto. O drop-in [`nginx.service.d/portfolio.conf`](../infra/systemd/nginx.service.d/portfolio.conf) mantém o Nginx compartilhado independente do stack. [`portfolio-nginx-error-sanitizer.service`](../infra/systemd/portfolio-nginx-error-sanitizer.service) roda o sanitizador como `www-data`; [`portfolio-signoz-ui-forwarder.service`](../infra/systemd/portfolio-signoz-ui-forwarder.service) mantém o encaminhador do socket da UI e acompanha a parada e o início da telemetria.
+- **tmpfiles.d e sockets:** [`infra/tmpfiles.d/portfolio.conf`](../infra/tmpfiles.d/portfolio.conf) (instalado em `/etc/tmpfiles.d/portfolio.conf`) cria `/run/portfolio` `root:root` `0755` e `web`/`api`/`rum` `0750` com os UIDs/GIDs dos serviços; ACL de acesso `g:www-data:--x` (travessia única para o worker do Nginx, mantendo o modo 0750 pela mask `r-x`) e ACL padrão `d:u::rw-,d:g::---,d:o::---,d:g:www-data:rw-,d:m::rw-`. O binário já faz `chmod 0660` após o bind; o teste de tmpfiles prova o modo, as ACLs e a herança no socket com systemd-tmpfiles real. Em rootless, os UIDs/GIDs do host são os mapeados em `/etc/subuid`/`/etc/subgid` declarados no T0 (o arquivo versionado usa a referência rootful 10001/10002/10004). `/run/portfolio/log` e `/var/log/portfolio` pertencem a `www-data` para o sanitizador; `/run/portfolio/signoz-ui` usa o grupo `sudo` como operador padrão no ACL do socket do encaminhador. O arquivo também cria `/var/lib/portfolio` (`root` `0755`), `/var/lib/portfolio/backups` e `/var/lib/portfolio/erasures` (`0700`, `10005:10005`), então o job de retenção conclui numa árvore limpa após apenas `systemd-tmpfiles --create`. `/var/lib/portfolio/restoration` e `/var/lib/portfolio/origins` (`0700`, `root`) guardam o trabalho das restaurações e o estado de cada origem isolada; `/var/lib/portfolio/start-guard` (`0700`, `root`) guarda o [marcador de partida](#partida-sem-confirmação-b2), e nenhuma linha do arquivo o limpa; o operador cria dentro deles um diretório por tentativa, com o dono dos jobs. As chaves em claro não têm diretório versionado, porque ficam em memória sem swap só durante a restauração.
+- **systemd e jobs:** [`portfolio-firewall.service`](../infra/systemd/portfolio-firewall.service) usa `AssertPathExists` do `.nft` e antecede Docker, stack e Nginx. Ele inicia depois de `systemd-tmpfiles-setup.service`, que esvazia `/tmp` no boot enquanto o systemd prepara ali o `/dev` privado da unidade; em paralelo, o firewall falhava e o stack não subia. [`portfolio.service`](../infra/systemd/portfolio.service) sobe só o produto (`up -d --pull never --remove-orphans` com os serviços nomeados), depois de [conferir as imagens](#imagens-antes-de-iniciar-ou-recarregar-p4r), e a guarda espera os oito serviços ficarem saudáveis. Ela termina antes dos 300 s de `TimeoutStartSec`, a unidade exige a montagem do [diretório do marcador](#partida-sem-confirmação-b2), e nada a reinicia sozinho. [`portfolio-telemetry.service`](../infra/systemd/portfolio-telemetry.service) sobe o SigNoz depois, sem que sua falha afete o produto. O drop-in [`nginx.service.d/portfolio.conf`](../infra/systemd/nginx.service.d/portfolio.conf) mantém o Nginx compartilhado independente do stack. [`portfolio-nginx-error-sanitizer.service`](../infra/systemd/portfolio-nginx-error-sanitizer.service) roda o sanitizador como `www-data`; [`portfolio-signoz-ui-forwarder.service`](../infra/systemd/portfolio-signoz-ui-forwarder.service) mantém o encaminhador do socket da UI e acompanha a parada e o início da telemetria.
   - **Timers, todos habilitados:** `portfolio-backup` (backup externo no R2, 03:00 UTC), `portfolio-local-retention` (04:00 UTC), `portfolio-backup-verify` (04:30 UTC), `portfolio-erasure-export` (15 min), `portfolio-heartbeat` (5 min) e `portfolio-alerting` (1 min). Nenhum tem `Requires=portfolio.service`, então parar o stack não os desliga.
   - **Jobs:** os serviços one-shot usam `Requisite=portfolio.service` + `After=portfolio.service`, sem `Requires`/`Wants`/`BindsTo`: com o stack parado, falham sem iniciá-lo. Eles rodam em contêiner (`docker compose ... --profile jobs run --rm --no-deps <job>`), nunca com Node no host. `backup`, `backup-verify` e `erasure-export` passam por `evaluator.py run <job> --`, que registra o resultado usado pelos alertas e pelo heartbeat. `config-upload` é executado pelo operador a cada mudança de configuração ou segredo. A avaliação dos alertas é a exceção: roda no host em Python, para funcionar com o Docker ou o SigNoz parados ([observabilidade](observabilidade.md#quem-avalia-cada-alerta)).
   - **Imagem de operações:** os jobs usam o alvo derivado `runtime-operations` do `docker/Dockerfile`, quinta imagem `operations` do descritor/manifesto/OCI/SBOM/varredura, promovida para `PORTFOLIO_OPERATIONS_IMAGE`. Ela carrega os CLIs de `@portfolio/operations` e `pg_dump`/`pg_restore` do PostgreSQL 18 de `postgres:18-bookworm@sha256:...`, sem montar código do host. O `backup` produz manifesto assinado verificável; o `local-retention` grava em `/var/lib/portfolio/backups` só pela rede `net-migration-pg`, com o `PostgresClock` (D-059).
@@ -558,18 +558,90 @@ O preparo confere o nome efetivo do volume no projeto capturado antes de inspeci
 
 ### Partida sem confirmação (B2)
 
-**Implementado na branch, com evidência da CI pendente e fora de produção**, como o resto da guarda. Regras e prazos na [spec 004, 8.5](../specs/004-infraestrutura.md#b2-prazo-de-partida-e-marcador-de-tentativa).
+**Implementado na branch, com evidência da CI pendente. Nada disto está instalado nem ativo em host**, e a unidade continua [bloqueada em produção](#imagens-antes-de-iniciar-ou-recarregar-p4r). Regras, prazos e mensagens na [spec 004, 8.5](../specs/004-infraestrutura.md#b2-prazo-de-partida-e-marcador-de-tentativa).
 
-Antes do primeiro pedido que pode mudar algo no Docker, a sonda do volume, `start-guard.py` grava `/var/lib/portfolio/start-guard/attempt.json`. Só o sucesso confirmado o remove. Enquanto ele existir, `start`, `reload`, boot e ativação por outra unidade recusam com `a previous start was not confirmed (attempt <id>, stage <etapa>)`, sem chamar o Docker. `systemctl stop` de uma unidade `active` continua a funcionar; não use `restart`.
+Antes do primeiro pedido que pode mudar algo no Docker, a sonda do volume, a guarda grava `/var/lib/portfolio/start-guard/attempt.json`. Só o sucesso confirmado o remove. Enquanto ele existir, `start`, `reload`, boot e ativação por outra unidade recusam com `a previous start was not confirmed (attempt <id>, stage <etapa>)`, sem chamar o Docker. `systemctl stop` de uma unidade `active` continua a funcionar. Cada `start` ou `reload` termina sozinho em até 290 s, antes dos 300 s do systemd.
 
-Como root, no host:
+#### Consultar e reconciliar
 
-1. Leia o `attempt` com `/usr/bin/python3 -I -B /opt/portfolio/infra/compose/start-guard.py status`.
-2. Corrija a causa, que está em `journalctl -u portfolio.service`, e confira os contêineres.
-3. Rode o mesmo script com `reconcile <attempt>`. Em `ended`, ele aceita no mesmo boot. Nas outras etapas ainda pode haver um pedido no Docker, e só um novo boot o encerra: o reinício da máquina é planejado, porque afeta os outros projetos.
-4. Peça a partida de novo. `reconcile` não inicia nada.
+Como root, no host. A consulta só lê:
 
-Um volume sem banco legível já deixa o marcador em `ended`, porque a sonda é um contêiner. Nunca apague o arquivo à mão. Se `status` disser que o marcador não pode ser lido, `reconcile unreadable` o troca por um válido, que espera um novo boot.
+```sh
+/usr/bin/python3 -I -B /opt/portfolio/infra/compose/start-guard.py status
+```
+
+1. Anote `attempt` e `stage`, e veja o que fazer na [etapa](#o-que-fazer-em-cada-etapa).
+2. Corrija a causa, que está em `journalctl -u portfolio.service`, e confira os contêineres com `docker ps -a --filter label=com.docker.compose.project=portfolio`.
+3. Com a prova que a etapa pede, reconcilie a tentativa que você leu. O comando recusa outra:
+
+   ```sh
+   /usr/bin/python3 -I -B /opt/portfolio/infra/compose/start-guard.py reconcile <attempt>
+   ```
+
+4. Peça a partida de novo, se ela estiver autorizada: `reload` com a unidade `active`, `start` com ela parada ou em falha. `reconcile` não inicia nada nem diz que o stack está saudável.
+
+- **Nunca apague o marcador à mão**, nem o diretório dele. Não há opção de forçar.
+- **Marcador ilegível:** `reconcile unreadable` o troca por um válido, em `unknown`, e continua a recusar até um novo boot. Se houver um diretório no lugar do marcador, ele recusa: chame o responsável pela máquina.
+- **`reconcile` saiu com 1:** a remoção pode não estar em disco. Confira o disco e repita o mesmo comando. Se houver um diretório no lugar de `reconciled-<attempt>.json`, repetir não resolve: chame o responsável e não mexa nele.
+- **Registros:** cada reconciliação deixa um `reconciled-<attempt>.json`, que é a auditoria da sua decisão. Não há limpeza automática, e nenhum deles libera uma partida.
+
+#### O que a consulta responde
+
+| Código | Significado | O que fazer |
+| --- | --- | --- |
+| `0` | `no pending start`: a última partida foi confirmada ou reconciliada | Seguir |
+| `76` | Há marcador, válido ou ilegível | Reconciliar, como acima |
+| `75` | Uma partida ou reconciliação está em curso | Esperar que termine e consultar de novo. Nunca encerrar o processo para passar |
+| `1` | O diretório falta ou não é seguro, ou não deu para saber | Conferir a instalação do `tmpfiles.d` e o disco. Não criar o diretório à mão |
+
+Outro código, ou o comando ausente, também é dúvida: não peça partida.
+
+#### O que fazer em cada etapa
+
+| Etapa | O que pode estar pendente | O que fazer |
+| --- | --- | --- |
+| `probe` | A sonda do volume. Não houve `up` | Reinício planejado da máquina e `reconcile`. O produto está como antes do comando |
+| `start` | O próprio `up`: um contêiner ainda pode aparecer, parar ou ser trocado | Conferir os contêineres. Se não der para esperar, [parada manual](#parada-manual). Depois, reinício planejado e `reconcile` |
+| `protection` | Uma parada pedida para proteger o volume, ou o fim da conferência | Conferir quem usa o volume e se o PostgreSQL está no ar. Depois, reinício planejado e `reconcile` |
+| `ended` | Nada: todo pedido teve resposta. O stack ainda pode estar errado | Corrigir a causa e `reconcile`, no mesmo boot |
+| `unknown` | Não se sabe: o marcador estava ilegível | Reinício planejado e `reconcile` |
+
+O reinício é planejado e autorizado, porque afeta os outros projetos da máquina. Reiniciar só o Docker, esperar ou ver tudo saudável não prova nada, e o comando recusa. Um volume sem banco legível já deixa `ended`.
+
+#### Enquanto houver marcador
+
+- **Não use `restart`:** ele para o stack e depois recusa a partida.
+- **Antes de reiniciar a máquina:** com a unidade `active`, o desligamento derruba o stack, e o boot seguinte fica sem o produto até você reconciliar e pedir a partida. Com ela em falha, o Docker pode religar sozinho os contêineres que já existiam.
+- **Produto no ar com a unidade em falha é urgente.** A API volta a aceitar pedidos de eliminação, mas exportação, backup e heartbeat não rodam, porque exigem a unidade. Reconcilie e parta logo ou, se não puder, faça a parada manual. O alerta de unidade inativa cobre esse caso; num `reload` recusado, a unidade segue `active`, e o aviso é só o erro do comando.
+- **`systemctl stop` durante uma partida** dá 90 s à guarda, menos do que a proteção do volume pode precisar. O marcador fica: confira os contêineres depois.
+
+#### Parada manual
+
+Depois de um `start` que falhou, `systemctl stop` não derruba o que o `up` deixou. Com a função `compose` e o `context` do [preparo](#imagens-antes-de-iniciar-ou-recarregar-p4r), pare os oito serviços e confira que nenhum aparece:
+
+```sh
+compose stop postgres api-a api-b worker web-a web-b rum-a rum-b
+docker --context "$context" ps --filter label=com.docker.compose.project=portfolio
+```
+
+Contêiner parado assim não volta sozinho no boot. A parada não passa pela guarda, não muda o marcador e não prova nada: um efeito tardio do `up` ainda pode religar algo. Confira outra vez depois do novo boot.
+
+#### Instalar ou trocar a guarda
+
+**A unidade com esta guarda não está liberada para produção:** faltam o M2, o T0 e a autorização. Quando houver, a troca é de tudo junto, sem restauração em andamento e sem partida em curso:
+
+1. Confirme que não há marcador: `/usr/bin/python3 -I -B /opt/portfolio/infra/compose/start-guard.py status` precisa sair com 0. Com qualquer outra resposta, resolva antes com a guarda que está lá. Só na primeira instalação, sem a guarda nem o diretório dela, não há o que consultar.
+2. Copie, da mesma versão do repositório:
+   - os scripts `/opt/portfolio/infra/compose/release-images.sh`, `/opt/portfolio/infra/compose/start-guard.py`, `/opt/portfolio/infra/compose/frozen-config.py`, `/opt/portfolio/infra/compose/postgres-volume.sh` e `/opt/portfolio/infra/compose/postgres-lock.sh`;
+   - a unidade, `/etc/systemd/system/portfolio.service`;
+   - o `/etc/tmpfiles.d/portfolio.conf`.
+3. Crie o diretório e releia a unidade: `systemd-tmpfiles --create /etc/tmpfiles.d/portfolio.conf` e `systemctl daemon-reload`.
+4. Consulte de novo: precisa responder `no pending start`.
+5. O roteiro de restauração é desta mesma versão do guia: `~/portfolio-restore.sh` nasce dele a cada restauração. Um script anterior não consulta a guarda e não pode fechar nem abrir o stack. O de uma restauração já no ar serve só para [registrar e descartar a origem](#9-registrar-a-origem) dela.
+
+Nada disso inicia ou recarrega o stack.
+
+**É proibido voltar a uma guarda anterior com marcador pendente**, válido ou ilegível: ela não o lê e repetiria uma partida em dúvida. Reconcilie primeiro com a guarda atual, confirme a resposta 0 e só então volte o conjunto inteiro. O diretório e os registros ficam.
 
 ### Volume ativo do PostgreSQL
 
@@ -1289,9 +1361,13 @@ database_on_origin() { # o banco no ar, se houver, usa OLD, e não outro volume
   all=$(service postgres) && own=$(service postgres --filter "volume=$OLD") || return 1
   [ "$all" = "$own" ] || refuse "o contêiner do banco não usa $OLD: portfolio.env mudou sem recarregar?"
 }
+start_confirmed() { # qualquer resposta que não seja zero recusa: marcador, trava, diretório ou guarda ausente
+  /usr/bin/python3 -I -B /opt/portfolio/infra/compose/start-guard.py status ||
+    refuse "a última partida do stack não tem confirmação: veja Partida sem confirmação no guia antes de repetir"
+}
 close_stack() { # nenhuma unidade sobe o stack, no boot ou por dependência; pode repetir
   local state
-  before_switch && database_on_origin && state=$(systemctl show -p LoadState --value portfolio.service) || return 1
+  before_switch && start_confirmed && database_on_origin && state=$(systemctl show -p LoadState --value portfolio.service) || return 1
   [ "$state" != masked ] || return 0
   # O systemd não mascara uma unidade instalada em /etc: ela sai do lugar primeiro.
   if [ ! -L "$UNIT" ] && ! absent "$UNIT"; then
@@ -1390,7 +1466,7 @@ can_unseal() { # a origem está aberta, ou foi esta restauração que a fechou
 back_to_origin() { # confere tudo antes de apagar o banco novo e de devolver a leitura
   local opening=$OLD
   [ "$LOST" = no ] || refuse "em perda total não há origem para onde voltar" || return 1
-  unreleased && stack_uses "$OLD" && take_host && can_unseal || return 1
+  unreleased && start_confirmed && stack_uses "$OLD" && take_host && can_unseal || return 1
   # Com a origem de novo em uso, o banco novo não teria as eliminações seguintes: ele sai antes.
   # O host é devolvido antes da subida: uma origem que não sobe não impede outra restauração.
   drop_restored && unseal_origin && leave_host && open_stack "$OLD"
@@ -1560,7 +1636,7 @@ free_restored() { # tira o avulso do volume novo, que fica
 }
 release() { # grava o instante da troca e sobe o stack sobre o banco novo; pode repetir
   local state=0 opening=$NEW
-  chosen manifest >/dev/null && is_current && reserved_here || return 1
+  chosen manifest >/dev/null && is_current && reserved_here && start_confirmed || return 1
   exists "$DONE" || state=$?
   [ "$state" != 2 ] || return 1
   mine volume || refuse "não há volume $NEW desta restauração" || return 1
@@ -1774,6 +1850,8 @@ stop_services api-a api-b worker
 date -u +%FT%TZ # no host do banco: é o mesmo relógio
 )
 ```
+
+O bloco pergunta antes à guarda se a última partida do stack foi confirmada, e mostra `no pending start`. Sem essa resposta, nada é mascarado nem parado: siga [Partida sem confirmação](#partida-sem-confirmação-b2) e repita o bloco. `release` e a volta à origem perguntam o mesmo antes do primeiro efeito, também ao repetir, e nenhum deles reconcilia por você.
 
 Com a unidade mascarada, os timers do Portfolio falham de propósito até a liberação. Não inicie o stack nem reinstale as unidades enquanto isso.
 
@@ -2102,7 +2180,7 @@ echo "stack no ar com o banco novo"
 )
 ```
 
-Só siga com `stack no ar com o banco novo`: o PostgreSQL está saudável sobre o volume novo, e a API, o worker, a web e o gateway também. Senão, corrija o que a mensagem ou `journalctl -u portfolio.service` disser e repita o bloco. As mensagens da guarda indicam a categoria da recusa e omitem a saída bruta do cliente. Se o banco novo não servir, a saída é outra restauração, com outro `ID`, nunca a origem. Confira também um cookie antigo (`401`) e o login do owner.
+Só siga com `stack no ar com o banco novo`: o PostgreSQL está saudável sobre o volume novo, e a API, o worker, a web e o gateway também. Senão, corrija o que a mensagem ou `journalctl -u portfolio.service` disser. Se a unidade chegou a pedir a subida, ficou um marcador: [reconcilie](#partida-sem-confirmação-b2) antes de repetir o bloco, que até lá recusa sem efeito. A troca e o instante dela ficam como estão. Se a etapa pedir um reinício da máquina, ele apaga os segredos de `KEYS`. As mensagens da guarda indicam a categoria da recusa e omitem a saída bruta do cliente. Se o banco novo não servir, a saída é outra restauração, com outro `ID`, nunca a origem. Confira também um cookie antigo (`401`) e o login do owner.
 
 **Faça um backup do banco novo no mesmo dia.** Os dois blocos recusam se esta restauração não for a vigente ou se o PostgreSQL no ar não estiver sobre `NEW`. O backup externo é um por dia UTC. Se o de hoje já existe, ele é do banco antigo, e o job só o confere:
 
@@ -2353,7 +2431,7 @@ Vale até o bloco de `release` gravar a troca (`DONE`), mesmo que o stack não t
 
 **Não disponível para uso em produção.** O bloco ainda apaga o banco novo sem conferir se as [imagens da origem](#imagens-locais-em-toda-a-restauração) estão no host.
 
-Se já tinha mudado `portfolio.env` no passo 8, desfaça antes tudo o que mudou: o volume, a senha administrativa e, se trocou de release, as cinco `PORTFOLIO_*_IMAGE`, `SERVICE_VERSION` e `SERVICE_COMMIT_SHA`. O bloco só confere o volume: com as imagens da outra release, a origem subiria na versão errada sem aviso. Se a origem ainda serve, traga o stack de volta com o volume antigo, que não foi alterado. O bloco não depende da release: funciona com a reserva danificada ou de um roteiro anterior. Ele exige o que o abandono usa, e recusa na dúvida: o Docker da reserva, a mesma origem, o rótulo de `NEW` e a falta de `DONE`. Só então apaga o banco novo e devolve a leitura ao volume. O banco novo não pode ficar: ele não teria as eliminações que a origem fizer daqui em diante. O bloco pode ser repetido, mesmo depois de uma queda. Ele também devolve o host: a restauração anterior, se houver, volta a ser a vigente, e outra pode começar, mesmo que a origem não suba:
+Se já tinha mudado `portfolio.env` no passo 8, desfaça antes tudo o que mudou: o volume, a senha administrativa e, se trocou de release, as cinco `PORTFOLIO_*_IMAGE`, `SERVICE_VERSION` e `SERVICE_COMMIT_SHA`. O bloco só confere o volume: com as imagens da outra release, a origem subiria na versão errada sem aviso. Se a origem ainda serve, traga o stack de volta com o volume antigo, que não foi alterado. O bloco não depende da release: funciona com a reserva danificada ou de um roteiro anterior. Ele exige o que o abandono usa, e recusa na dúvida: o Docker da reserva, a mesma origem, o rótulo de `NEW` e a falta de `DONE`. Só então apaga o banco novo e devolve a leitura ao volume. O banco novo não pode ficar: ele não teria as eliminações que a origem fizer daqui em diante. O bloco pode ser repetido, mesmo depois de uma queda; se a origem não subiu, [reconcilie](#partida-sem-confirmação-b2) antes. Ele também devolve o host: a restauração anterior, se houver, volta a ser a vigente, e outra pode começar, mesmo que a origem não suba:
 
 ```sh
 (
@@ -2433,6 +2511,7 @@ A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 | `é outro Docker, e não o da reserva` ou `não disse onde atende` | `CTX` aponta para outro Docker, ou ele não respondeu. Nada foi feito. Volte ao contexto do passo 1. Se `CTX` é o de sempre, a linha do Docker em `MARK` está danificada: não a edite e leve ao proprietário |
 | `nada prova em que Docker a restauração ... ficou` | Perda total cuja reserva não diz o Docker, como a de um roteiro anterior, sem nada com o rótulo dela neste aqui. Nada foi feito. Leve ao proprietário |
 | `o stack só abre por release ... ou por back_to_origin` | `open_stack` foi chamada sozinha, e nada mudou. Use o bloco de `release` ou o de "Abandonar", que conferem o volume antes |
+| `a última partida do stack não tem confirmação` | A guarda tem um marcador pendente, está ocupada, falta ou não respondeu. Nada foi feito. A linha acima da mensagem diz qual é o caso: siga [Partida sem confirmação](#partida-sem-confirmação-b2) e repita o mesmo bloco |
 | `não há reserva de ..., ou este bloco não conferiu a versão dela` | Falta o passo 1, ou o bloco foi carregado com `abandon` ou `keys` e tentou prosseguir. Use o bloco como está no guia |
 | `... é um link` ou `não é memória` | `KEYS` não é a montagem que o passo 1 fez, e nada foi desmontado. Descubra o que é antes de mexer |
 | `a reserva de ... não fixou uma versão` | A reserva é de um roteiro anterior. Veja [Qual release volta ao ar](#qual-release-volta-ao-ar) |

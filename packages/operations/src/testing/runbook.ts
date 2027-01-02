@@ -88,6 +88,8 @@ const HOST_PATHS = {
   "/dev/disk/by-uuid": "$RUNBOOK_ROOT/disks",
   "/var/lib/portfolio/erasures": "$RUNBOOK_ROOT/host-erasures",
   "/opt/portfolio/infra/compose/release-images.sh": "$RUNBOOK_ROOT/release-images.sh",
+  // Runs the guard of the start, which here is only the answer that the test gives.
+  "/usr/bin/python3": "$RUNBOOK_ROOT/bin/python3",
 }
 
 // Stands for Docker, systemd, the mounts and the guard of the project, and writes down every call. It
@@ -191,6 +193,9 @@ volumes:
     elif has leaks; then why="Compose warned about the configuration, and nothing goes on with a warning: a variable is missing, or a value has a \\$ outside single quotes"
     elif [ "$volume" != "$(named)" ]; then why="the volume of the project is not the one that portfolio.env names"; fi
     [ -z "$why" ] || { echo "release images: $why" >&2; exit 1; } ;;
+  python3)
+    ! has start-status || { echo "stage: start"; exit "$(get start-status)"; }
+    echo "no pending start" ;;
   "docker compose")
     # A job has the project that the guard gave, to the last byte.
     IFS= read -r -d '' given 2>/dev/null < "$state/project" || :
@@ -337,6 +342,7 @@ const STUBBED = [
   "mount",
   "umount",
   "chown",
+  "python3",
   // Not a command of the host: only the file that stands for the guard calls it.
   "release-images.sh",
 ]
@@ -402,13 +408,14 @@ const lateTool = (
   tool: string,
   real: string,
   args: string,
-  use: Late["use"]
+  use: Late["use"],
+  status: number
 ): string => `#!/usr/bin/env bash
 "${real}" "$@" || exit
 [[ " $* " == *"${args}"* ]] || exit 0
 echo >> "$RUNBOOK_ROOT/state/late-${tool}"
 ${use === "every" ? "" : `[[ " ${[use].flat().join(" ")} " == *" $(wc -l < "$RUNBOOK_ROOT/state/late-${tool}") "* ]] || exit 0`}
-echo "${tool}: failed after its answer" >&2; exit 1
+echo "${tool}: failed after its answer" >&2; exit ${status}
 `
 
 export type Call = { block: number; name: string; args: string[]; env: Record<string, string> }
@@ -596,6 +603,10 @@ const lossOf = (path: string): string => {
   const [, owner, code] = /^proprietário: (\S+), código: (\S+)$/.exec(by) ?? []
   return `${owner} ${code} ${plan.length}`
 }
+// What the host has beside them, and what the run itself writes. Anything else in the directory of the
+// operator is of the guide, also what a mistake makes of a word.
+const OF_THE_HOST =
+  /^(?:bin|home|etc|units|disks|host-erasures|backups|state|calls|tools|tools-bin|functions|release-images\.sh)$/
 // Files and directories that the guide creates, with their permission.
 const treeOf = (root: string, cycle: Cycle): Record<string, string> => {
   const tree: Record<string, string> = {}
@@ -616,7 +627,7 @@ const treeOf = (root: string, cycle: Cycle): Record<string, string> => {
   }
   add(join(root, "home/portfolio-restore.sh"))
   for (const name of readdirSync(root)) {
-    if (/^(?:restoration|origins|keys-.*)$/.test(name)) add(join(root, name))
+    if (!OF_THE_HOST.test(name)) add(join(root, name))
   }
   return tree
 }
@@ -1138,14 +1149,14 @@ const applyDifference = (
   } else if ("env" in difference) write(at("etc/portfolio.env"), difference.env)
   else if ("file" in difference) write(at(difference.file), "")
   else if ("late" in difference) {
-    const { late: tool, args, use } = difference
+    const { late: tool, args, use, status = 1 } = difference
     let real = `/usr/bin/${tool}`
     if (STUBBED.includes(tool)) {
       real = `$RUNBOOK_ROOT/bin/late/${tool}`
       mkdirSync(at("bin/late"))
       renameSync(at(`bin/${tool}`), at(`bin/late/${tool}`))
     }
-    writeFileSync(at(`bin/${tool}`), lateTool(tool, real, args, use), { mode: 0o700 })
+    writeFileSync(at(`bin/${tool}`), lateTool(tool, real, args, use, status), { mode: 0o700 })
   } else if ("holder" in difference) {
     const [, ...earlier] = readFileSync(at(CURRENT), "utf8").split("\n")
     if (earlier.join("") === "") rmSync(at(CURRENT))

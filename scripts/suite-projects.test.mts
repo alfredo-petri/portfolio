@@ -196,14 +196,14 @@ describe("test projects of the repository", () => {
     assert.equal(new Set(jobs.map(({ name }) => slug(name))).size, jobs.length)
   })
 
-  it("keeps compose and deploy in five parts and infra in two", () => {
+  it("keeps compose and deploy in five parts and infra in three", () => {
     const total = (name: string): number | undefined => {
       const division = PROJECTS.find((item) => item.name === name)?.division
       return division && division.kind !== "variants" ? division.total : undefined
     }
     assert.equal(total("compose"), 5)
     assert.equal(total("deploy"), 5)
-    assert.equal(total("infra"), 2)
+    assert.equal(total("infra"), 3)
   })
 
   it("measures only files that exist", () => {

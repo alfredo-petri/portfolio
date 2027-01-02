@@ -113,6 +113,70 @@ describe("preparation of the images in the infrastructure guide (CA-40)", () => 
   })
 })
 
+describe("a start that waits for the operator, in the infrastructure guide (B2)", () => {
+  const section = /^### Partida sem confirmação \(B2\).*?(?=^### )/ms.exec(GUIDE)?.[0] ?? ""
+  const guard = "/usr/bin/python3 -I -B /opt/portfolio/infra/compose/start-guard.py"
+  const part = (title: string): string =>
+    new RegExp(`^#### ${title}\n.*?(?=^#{3,4} |(?![^]))`, "ms").exec(section)?.[0] ?? ""
+  const shell = [...section.matchAll(/```sh\n([^]*?)```/g)].map(([, code = ""]) => code).join("")
+
+  it("says that none of it is in production", () => {
+    assert.match(section, /nada disto está instalado nem ativo em host/i)
+    assert.match(section, /evidência da CI pendente/)
+  })
+
+  it("uses only the two commands of the guard, and never removes its record by hand", () => {
+    const calls = [...section.matchAll(/start-guard\.py (\w+)/g)].map(([, verb]) => verb)
+    assert.deepEqual([...new Set(calls)].sort(), ["reconcile", "status"])
+    assert.ok(shell.includes(`${guard} status\n`))
+    assert.ok(shell.includes(`${guard} reconcile <attempt>\n`))
+    assert.doesNotMatch(shell, /\b(?:rm|mv|truncate|restart)\b|start-guard\//)
+    assert.match(section, /Nunca apague[^.]*à mão/)
+  })
+
+  it("tells what to do in each stage and with each answer that the guard has", () => {
+    const source = readFileSync(join(ROOT, "infra/compose/start-guard.py"), "utf8")
+    const rows = (title: string) =>
+      [...part(title).matchAll(/^\| `(\w+)` \|/gm)].map(([, name = ""]) => name)
+    const stages = /^STAGES = [({]([^)}]*)[)}]/m.exec(source)?.[1]?.match(/\w+/g) ?? []
+    assert.ok(stages.length === 5, "the stages of the guard")
+    assert.deepEqual(rows("O que fazer em cada etapa").sort(), [...stages].sort())
+    assert.deepEqual(rows("O que a consulta responde"), ["0", "76", "75", "1"])
+  })
+
+  it("installs the unit, the scripts, tmpfiles.d and the runbook together, without a record", () => {
+    const text = part("Instalar ou trocar a guarda")
+    const files = [...text.matchAll(/`(\/[^`]+|~\/[^`]+)`/g)].map(([, file]) => file)
+    for (const file of [
+      ...["release-images.sh", "start-guard.py", "frozen-config.py", "postgres-volume.sh"].map(
+        (name) => `/opt/portfolio/infra/compose/${name}`
+      ),
+      ...["/etc/systemd/system/portfolio.service", "/etc/tmpfiles.d/portfolio.conf"],
+      "~/portfolio-restore.sh",
+    ]) {
+      assert.ok(files.includes(file), file)
+    }
+    assert.match(text, /não está liberada para produção/)
+    assert.match(text, /sem restauração em andamento/)
+    assert.match(text, /É proibido voltar a uma guarda anterior com marcador pendente/)
+    const order = [
+      ...[`${guard} status`, "systemd-tmpfiles --create /etc/tmpfiles.d/portfolio.conf"],
+      "systemctl daemon-reload",
+    ].map((command) => text.indexOf(command))
+    assert.ok(
+      order.every((at, index) => at > (order[index - 1] ?? 0)),
+      order.join()
+    )
+    assert.doesNotMatch(text, /systemctl (?:start|reload|restart|enable)\b/)
+  })
+
+  it("stops by hand the eight services that a failed start left, and looks again after the boot", () => {
+    const text = part("Parada manual")
+    assert.ok(text.includes(`compose stop ${PRODUCT_SERVICES.join(" ")}\n`))
+    assert.match(text, /depois do novo boot/)
+  })
+})
+
 describe("deployment inventory of the infrastructure guide (T44)", () => {
   const entries = readInventory(GUIDE)
 

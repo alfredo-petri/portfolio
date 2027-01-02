@@ -1197,6 +1197,16 @@
         "runner": "node",
         "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
       }
+    },
+    {
+      "file": "scripts/suite-projects.test.mts",
+      "groups": ["test projects of the repository"],
+      "title": "keeps compose and deploy in five parts and infra in two",
+      "reason": "Renamed: infra has three parts now, because one of two took 565 of its 600 seconds in the CI.",
+      "context": {
+        "runner": "node",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
     }
   ],
   "support": [

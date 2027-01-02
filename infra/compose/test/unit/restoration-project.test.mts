@@ -38,6 +38,7 @@ const HEADER = VARS.split("\n").filter((line) => /^PROJECT(?:_VOLUME)?=(?:\s+#.*
 // What stands for the rest of the script. Each one writes down its call, and says this.
 const NEIGHBORS: Record<string, string> = {
   ...{ chosen: "echo chosen", is_current: "", reserved_here: "", mine: "", claimed: "" },
+  start_confirmed: "",
   ...{ origin_gone: "echo gone", new_volume_free: "", verified: "", open_stack: "" },
   ...{ unreleased: "", take_host: "", can_unseal: "", drop_restored: "", unseal_origin: "" },
   ...{ leave_host: "", healthy: "echo id-postgres" },
@@ -508,7 +509,7 @@ describe("the project in the restoration runbook (Spec 004, 8.5)", () => {
   })
 
   it("releases only after the owner and the volume, in this order", () => {
-    const first = [...MANIFEST, "reserved_here", "mine volume", "guard"]
+    const first = [...MANIFEST, "reserved_here", "start_confirmed", "mine volume", "guard"]
     const opens = (root: string) => [`sync ${root}`, `open_stack ${NEW}`, `cat ${root}/done`]
     const again = run("release")
     assert.deepEqual([again.status, again.calls], [0, [...first, ...opens(again.root)]])
@@ -519,9 +520,10 @@ describe("the project in the restoration runbook (Spec 004, 8.5)", () => {
     ]
     assert.deepEqual(fresh.calls, [...first, ...writes(fresh.root), ...opens(fresh.root)])
     for (const [name, scene, count] of [
-      ["another owner", { fails: ["mine"] }, 4],
-      ["the guard", { status: 1 }, 5],
-      ["another volume", { volume: OLD }, 5],
+      ["a start in doubt", { fails: ["start_confirmed"] }, 4],
+      ["another owner", { fails: ["mine"] }, 5],
+      ["the guard", { status: 1 }, 6],
+      ["another volume", { volume: OLD }, 6],
     ] as const) {
       for (const released of [true, false]) {
         const { status, calls } = run("release", { ...scene, released })
@@ -532,14 +534,22 @@ describe("the project in the restoration runbook (Spec 004, 8.5)", () => {
   })
 
   it("goes back to the origin only after its volume, and deletes nothing before that", () => {
-    const whole = ["unreleased", "guard", "take_host", "can_unseal", "drop_restored"]
+    const whole = [
+      "unreleased",
+      "start_confirmed",
+      "guard",
+      "take_host",
+      "can_unseal",
+      "drop_restored",
+    ]
     const { status, calls } = run("back_to_origin", { volume: OLD })
     const rest = ["unseal_origin", "leave_host", `open_stack ${OLD}`]
     assert.deepEqual([status, calls], [0, [...whole, ...rest]])
     for (const [name, scene, count] of [
       ["the phase", { volume: OLD, fails: ["unreleased"] }, 1],
-      ["the guard", { volume: OLD, status: 1 }, 2],
-      ["another volume", { volume: NEW }, 2],
+      ["a start in doubt", { volume: OLD, fails: ["start_confirmed"] }, 2],
+      ["the guard", { volume: OLD, status: 1 }, 3],
+      ["another volume", { volume: NEW }, 3],
     ] as const) {
       const refused = run("back_to_origin", scene)
       assert.notEqual(refused.status, 0, name)

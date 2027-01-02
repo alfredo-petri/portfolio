@@ -512,6 +512,63 @@ describe("systemd alerting, telemetry and heartbeat (P3s)", () => {
     }
   })
 
+  it("gives a start its whole time, the disk of its record, and no second try by itself (B2)", () => {
+    const unit = "portfolio.service"
+    const set = (key: string, value: string) => (text: string) =>
+      text.replace(new RegExp(`^${key}=.*$`, "m"), `${key}=${value}`)
+    const add = (line: string) => (text: string) =>
+      text.replace("[Service]\n", `[Service]\n${line}\n`)
+    for (const [key, right] of [
+      ["TimeoutStartSec", "300"],
+      ["TimeoutStopSec", "90"],
+    ] as const) {
+      const problem = new RegExp(`must keep ${key}=${right}`)
+      for (const value of ["", "60", "299", "301", "infinity", "5min"]) {
+        refused(unit, set(key, value), problem)
+      }
+      refused(unit, (text) => text.replace(new RegExp(`^${key}=.*\\n`, "m"), ""), problem)
+      // systemd takes the last one.
+      refused(unit, (text) => text.replace(/^TimeoutStopSec=.*$/m, `$&\n${key}=600`), problem)
+    }
+    // Each one would end the guard before its time, leave its clients, or start again by itself.
+    for (const line of [
+      ...[
+        "TimeoutSec=600",
+        "RuntimeMaxSec=60",
+        "TimeoutAbortSec=5",
+        "TimeoutStartFailureMode=kill",
+      ],
+      ...["KillMode=process", "KillSignal=SIGKILL", "SendSIGKILL=no", "Restart=on-failure"],
+      ...["SuccessExitStatus=76", "SuccessExitStatus=75", "RestartForceExitStatus=1"],
+    ]) {
+      const key = line.slice(0, line.indexOf("="))
+      refused(unit, add(line), new RegExp(`must not set ${key}:`))
+    }
+    const mounts = /must need the mount of \/var\/lib\/portfolio\/start-guard/
+    refused(unit, (text) => text.replace(" /var/lib/portfolio/start-guard", ""), mounts)
+    refused(
+      unit,
+      (text) => text.replace("/portfolio/start-guard", "/portfolio/start-guardian"),
+      mounts
+    )
+    refused(unit, (text) => text.replace(/^RequiresMountsFor=/m, "WantsMountsFor="), mounts)
+  })
+
+  it("stops the stack without the guard, also while a start waits for the operator (B2)", () => {
+    const problem = /must stop the stack without the guard/
+    const command = "/opt/portfolio/infra/compose/release-images.sh up "
+    refused(
+      "portfolio.service",
+      (text) => text.replace(/^ExecStop=/m, `$&/bin/sh ${command}`),
+      problem
+    )
+    refused(
+      "portfolio.service",
+      (text) => text.replace(/^ExecStop=.*$/m, "$&\nExecStopPost=/usr/bin/python3 start-guard.py"),
+      problem
+    )
+  })
+
   it("restarts the UI forwarder with the telemetry", () => {
     const forwarder = "portfolio-signoz-ui-forwarder.service"
     refused(

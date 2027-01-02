@@ -59,6 +59,21 @@
 
 # Decisões de engenharia
 
+## 2027-01-02 — Prazo de partida e marcador de tentativa (Spec 004, 8.5, B2)
+
+Requisito aprovado pelo proprietário em 2027-01-01. As regras estão na [spec](../specs/004-infraestrutura.md#b2-prazo-de-partida-e-marcador-de-tentativa), e o que o operador faz, no [guia](infraestrutura.md#partida-sem-confirmação-b2). Está na branch, com evidência da CI pendente; nada foi instalado.
+
+| Decisão | Alternativa avaliada | Motivo |
+| --- | --- | --- |
+| Um marcador em disco suspende toda partida até o sucesso ou a reconciliação | Repetir a partida, ou confiar no estado dos contêineres | Um `up` cortado ainda pode agir no Docker depois. **Consequência:** uma queda durante a partida suspende também a retomada legítima |
+| Só um novo boot, ou a resposta a todos os pedidos, permite reconciliar. Não há como forçar | Aceitar tempo decorrido, lista limpa ou a palavra do operador | Nada disso prova que nenhum pedido antigo ainda age. **Consequência:** um `up` com erro pede um reinício planejado, que afeta os outros projetos |
+| Supervisor em Python 3 do host | Continuar em `sh` | Em `sh`, um descendente segura a espera, e um sinal pode ir a um PID reutilizado |
+| Cada parada que protege o volume só começa se couber inteira, com o tempo do banco reservado | Dividir o tempo que sobrar | Um intruso lento gastava o tempo da parada do PostgreSQL |
+| Os prazos ficam na guarda, e a unidade só os limita. O validador recusa na unidade o que encerraria a guarda antes, aceitaria a recusa como sucesso ou repetiria a partida | Conferir só `TimeoutStartSec` | `Restart=`, `SuccessExitStatus=` e `KillMode=` desfariam a garantia sem mudar os prazos |
+| `close_stack`, `release` e `back_to_origin` perguntam à guarda e só aceitam 0 | Ler o marcador no roteiro, ou distinguir cada código | O roteiro repetiria as regras da guarda. Guarda ausente, trava ocupada e código desconhecido também são dúvida |
+| O roteiro nunca reconcilia | Chamar `reconcile` ao repetir o passo | É decisão do operador, com auditoria |
+| A instalação troca unidade, scripts, `tmpfiles.d` e roteiro juntos, sem marcador pendente, e não se volta a uma guarda anterior com um | Trocar por partes | A guarda anterior ignora o marcador e repetiria a partida em dúvida |
+
 ## 2027-01-01 — Projeto capturado uma vez nas guardas de partida (Spec 004, 8.5, M1)
 
 Primeira parte das [guardas aprovadas](../specs/004-infraestrutura.md#85-guardas-de-partida-imagens-locais-e-entrega-da-restauração). A restauração segue indisponível em produção, e a unidade nova não vai a produção antes do M2.

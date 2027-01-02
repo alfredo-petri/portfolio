@@ -1,5 +1,14 @@
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -601,7 +610,8 @@ exit $?
         ...{ host: [{ mark: "fail-at", value: "5" }], succeeds: false },
         calls: new RegExp(`^${options} run -T --rm --no-deps erasure-export$`),
       }
-      const limit = "run_job: maximum function nesting level exceeded (20)"
+      // The last run_job that fits still asks for the project, and that is one level more.
+      const limit = "read_project: maximum function nesting level exceeded (20)"
       expect(await rehearsal.check({}, third.step, third)).toEqual([])
       expect(await rehearsal.check(change, third.step, third)).toEqual([
         expect.stringContaining(limit),
@@ -628,6 +638,91 @@ exit $?
     TIMEOUT
   )
 
+  // The three functions that close or open the stack, with each answer of the guard of the start: a
+  // record, a lock, an unsafe directory, a command that is not there and a number that nobody knows.
+  it.each([1, 2, 75, 76, 127, 255])(
+    "changes nothing in the stack when the guard of the start answers %i",
+    async (status) => {
+      for (const cycle of CYCLES) {
+        const released = `restoration/${cycle.id}.released`
+        const NEW = `portfolio-restored-${cycle.id}`
+        const env = `PORTFOLIO_POSTGRES_VOLUME=${NEW}\n`
+        const isFirst = cycle === CYCLES[0]
+        const volumes = {
+          ...(isFirst ? {} : { [CYCLES[0]!.old]: "0:database" as const }),
+          ...{ [cycle.old]: "0:database" as const, [NEW]: "1777:database" as const },
+        }
+        for (const [after, step, unitFile, host] of [
+          ["files of the owner", "close the stack", "file", []],
+          // Also when it was closed before.
+          ["close the stack", "close the stack", "masked", []],
+          ["free the new volume", "release", "masked", [{ env }]],
+          ["free the new volume", "release", "masked", [{ env }, { file: released }]],
+          ["release", "release", "file", []],
+          ["load", "back to the origin", "masked", []],
+        ] as const) {
+          const hazard: Hazard = {
+            ...{ id: "a start in doubt", after, step, unitFile, succeeds: false },
+            host: [...host, { mark: "start-status", value: String(status) }],
+            // Nor does the script reconcile by itself, or go on to what follows the function.
+            ...{ without: EFFECT, prints: "a última partida do stack", lacks: "no pending start" },
+            ...(step === "close the stack" ? {} : { volumes }),
+          }
+          expect(await rehearsal.check({}, step, hazard, cycle), `${after}: ${step}`).toEqual([])
+          const asked = { ...hazard, calls: /start-guard\.py (?!status$)/ }
+          expect(await rehearsal.check({}, step, asked, cycle)).toEqual([
+            `does not call ${asked.calls}`,
+          ])
+        }
+      }
+    },
+    TIMEOUT
+  )
+
+  // The unit refuses by its guard after the switch. The step says so once, and the next one waits.
+  it(
+    "tells the failure of the unit, and does not ask for another start while it is in doubt",
+    async () => {
+      const step = "release"
+      const text = readRunbook(guide).sh[blockOf(step)]!
+      for (const cycle of CYCLES) {
+        const env = `PORTFOLIO_POSTGRES_VOLUME=portfolio-restored-${cycle.id}\n`
+        const pending = 'echo 76 > "$RUNBOOK_ROOT/state/start-status"\n'
+        const marked =
+          'echo 2026-01-01T00:00:00Z > "$RUNBOOK_ROOT/restoration/2026-12-25.released"\n'
+        const same = 'cat "$RUNBOOK_ROOT/restoration/2026-12-25.released"\n'
+        const hazard: Hazard = {
+          ...{ id: "again", after: "free the new volume", step, succeeds: false },
+          host: [{ env }, { mark: "start-fails" }],
+          ...{ lacks: "stack no ar", prints: "a última partida do stack" },
+          files: { "WORK.released": "600" },
+        }
+        const block = `${text}${pending}${marked}${text}[ $? != 0 ] || exit 0\n${same}exit 1\n`
+        expect(await rehearsal.check({ block }, step, hazard, cycle)).toEqual([])
+        expect(
+          await rehearsal.check(
+            { block },
+            step,
+            { ...hazard, prints: "2026-01-01T00:00:00Z" },
+            cycle
+          )
+        ).toEqual([])
+        // Only the first one got to the unit.
+        const asks = /^systemctl reload-or-restart /
+        const once = `${pending}${text}exit $?\n`
+        expect(
+          await rehearsal.check(
+            { block: once },
+            step,
+            { ...hazard, files: {}, without: asks },
+            cycle
+          )
+        ).toEqual([])
+      }
+    },
+    TIMEOUT
+  )
+
   // portfolio.env may change after the block asked which volume is active. What counts is the project that
   // the guard captured, and the job gets that one. The whole block runs, with only that write in it.
   it(
@@ -638,7 +733,7 @@ exit $?
       const ASKED = "before_switch\n"
       const CHECKED = 'stack_uses "$OLD"\n'
       const writesAfter = (line: string, volume: string): string => {
-        const write = `echo "PORTFOLIO_POSTGRES_VOLUME=${volume}" > "$RUNBOOK_ROOT/etc/portfolio.env"\n`
+        const write = `echo "PORTFOLIO_POSTGRES_VOLUME=${volume}" > /etc/portfolio/portfolio.env\n`
         const block = right.replace(line, () => `${line}${write}`)
         expect(block).not.toBe(right)
         return block
@@ -855,6 +950,56 @@ exit $?
     if (!found) throw new Error(`the guide has no function ${name}`)
     return found[0]
   }
+
+  // The real guard of the start, with its directory in another place.
+  it("goes on only when the real guard of the start has no record", () => {
+    const root = mkdtempSync(join(tmpdir(), "portfolio-confirmed-"))
+    try {
+      const directory = join(root, "start-guard")
+      const script = join(root, "start-guard.py")
+      const source = readFileSync(join(repo, "infra/compose/start-guard.py"), "utf8")
+      const moved = source.replace("/var/lib/portfolio/start-guard", directory)
+      expect(moved).not.toBe(source)
+      const text = `${functionOf("refuse")}\n${functionOf("start_confirmed")}\nstart_confirmed && echo went on`
+      const ask = (changed = text) => {
+        const { status, stdout, stderr } = spawnSync(
+          "bash",
+          ["-c", changed.replace("/opt/portfolio/infra/compose/start-guard.py", script)],
+          { encoding: "utf8", timeout: 10_000, env: { PATH: "/usr/bin:/bin" } }
+        )
+        return {
+          status,
+          goesOn: stdout.includes("went on"),
+          refuses: stderr.includes("a última partida"),
+        }
+      }
+      const GOES_ON = { status: 0, goesOn: true, refuses: false }
+      const REFUSES = { status: 1, goesOn: false, refuses: true }
+      expect(ask(), "no guard").toEqual(REFUSES)
+      writeFileSync(script, moved)
+      expect(ask(), "no directory").toEqual(REFUSES)
+      mkdirSync(directory, { mode: 0o755 })
+      chmodSync(directory, 0o755)
+      expect(ask(), "a directory of anyone").toEqual(REFUSES)
+      chmodSync(directory, 0o700)
+      expect(ask()).toEqual(GOES_ON)
+      expect(ask(text.replace("/usr/bin/python3", "/nonexistent/python3"))).toEqual(REFUSES)
+      const record = join(directory, "attempt.json")
+      const attempt = {
+        ...{ version: 1, attempt: "0a".repeat(16), boot: "0a1b2c3d-0000-4000-8000-00000000000a" },
+        ...{ invocation: null, createdAt: "2026-01-01T00:00:00Z", stage: "ended" },
+      }
+      for (const content of ["", JSON.stringify(attempt)]) {
+        writeFileSync(record, content, { mode: 0o600 })
+        expect(ask(), content).toEqual(REFUSES)
+        expect(readFileSync(record, "utf8")).toBe(content)
+      }
+      rmSync(record)
+      expect(ask()).toEqual(GOES_ON)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 
   it("accepts for a volume the names that the unit accepts, and no other", () => {
     const accepts = (name: string): boolean =>

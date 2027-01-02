@@ -221,7 +221,7 @@ const METADATA_PROJECTS: readonly Project[] = [
     runner: "node",
     summary: "Compose, systemd, firewall, Nginx and slot rules, with fakes and models",
     include: ["infra/*/test/unit/*.test.mts"],
-    division: { kind: "shards", total: 2 },
+    division: { kind: "shards", total: 3 },
     concurrency: 1,
     needs: { install: true },
     timeout: 10,

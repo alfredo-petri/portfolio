@@ -99,6 +99,9 @@ const keys = (...names: string[]): Record<string, string> =>
 const PROJECT = call(
   "release-images.sh project docker --host unix:///run/docker.sock compose --project-name portfolio --project-directory /opt/portfolio --env-file etc/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml -- erasure-export backup local-backup"
 )
+// Whether the last start of the stack is confirmed. It comes before the first effect, also in a repetition.
+const CONFIRMED = call("python3 -I -B /opt/portfolio/infra/compose/start-guard.py status")
+const NO_PENDING = "no pending start"
 // The job has that project on its input, and Compose opens no file of the host.
 const composed = (service: string): Step =>
   call(
@@ -431,14 +434,14 @@ const stepsOfRunbook = (cycle: Cycle): ExpectedStep[] => {
     {
       id: "close the stack",
       calls: [
-        ...[reserved, ...use.databaseOnOrigin],
+        ...[reserved, CONFIRMED, ...use.databaseOnOrigin],
         call("systemctl show -p LoadState --value portfolio.service"),
         call("systemctl mask portfolio.service"),
         ...["api-a", "api-b", "worker"].flatMap(stopService),
         // The instant of the stop is after the last one stopped.
         call("date -u +%FT%TZ"),
       ],
-      prints: ["<now>"],
+      prints: [NO_PENDING, "<now>"],
       leaves: { unit: "masked", enabled: "no" },
     },
     { id: "final export", calls: [reserved, PROJECT, composed("erasure-export")] },
@@ -598,12 +601,12 @@ const stepsOfRunbook = (cycle: Cycle): ExpectedStep[] => {
       writes: ["portfolio.env"],
       // The switch is on disk before anything can write to the new database.
       calls: [
-        ...[...mine("volume"), PROJECT, reserved],
+        ...[CONFIRMED, ...mine("volume"), PROJECT, reserved],
         ...[call(`docker ps -aq --filter volume=${NEW}`), created],
         ...[call("date -u +%FT%TZ"), ...openStack(NEW)],
       ],
       syncs: ["sync RESTORATIONS", "sync WORK.released.new", "sync RESTORATIONS"],
-      prints: ["<now>", "stack no ar com o banco novo"],
+      prints: [NO_PENDING, "<now>", "stack no ar com o banco novo"],
       files: { "WORK.released": "600" },
       leaves: { unit: "loaded", enabled: "yes", "service-postgres": NEW },
     },
@@ -668,11 +671,11 @@ const stepsOfRunbook = (cycle: Cycle): ExpectedStep[] => {
       after: "load",
       calls: [
         // Once the origin receives data again, the new database lacks the erasures that follow.
-        ...[reserved, PROJECT, use.originMode(""), ...use.dropRestored],
+        ...[reserved, CONFIRMED, PROJECT, use.originMode(""), ...use.dropRestored],
         ...[reserved, use.originMode(""), use.originMode("1777")],
         ...openStack(OLD),
       ],
-      prints: ["origem de volta"],
+      prints: [NO_PENDING, "origem de volta"],
       files: { [SEAL]: null, ...holders(...earlier) },
       // This restoration has the host, its proof is forgotten, and then it leaves the host.
       syncs: [
@@ -737,8 +740,14 @@ const stepsOfRunbook = (cycle: Cycle): ExpectedStep[] => {
   ]
 }
 
-// The uses of a tool, among the ones with these arguments, that fail after they did their work.
-export type Late = { late: string; args: string; use: number | readonly number[] | "every" }
+// The uses of a tool, among the ones with these arguments, that fail after they did their work, with 1
+// or with another status.
+export type Late = {
+  late: string
+  args: string
+  use: number | readonly number[] | "every"
+  status?: number
+}
 // What a step must refuse, or finish, when the host is not as expected.
 type Difference =
   // A mark of the simulated host, set or cleared.
@@ -1059,7 +1068,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
           [{ mark: "blind", value: `${id}.released` }],
           "não deu para conferir",
         ],
-        ["Docker does not answer", [failsAt("release", 1)], ""],
+        ["Docker does not answer", [failsAt("release", 2)], ""],
       ] as const
     ).map(
       ([what, differences, prints]): Hazard => ({
@@ -1269,7 +1278,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
             ...{ host: [], prints: "o Compose não usa o volume" },
             typed: [
               "before_switch\n",
-              `before_switch\necho "PORTFOLIO_POSTGRES_VOLUME=${NEW}" > "$RUNBOOK_ROOT/etc/portfolio.env"\n`,
+              `before_switch\necho "PORTFOLIO_POSTGRES_VOLUME=${NEW}" > /etc/portfolio/portfolio.env\n`,
             ] as const,
             calls: /^release-images\.sh project /,
           },
@@ -2933,6 +2942,56 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       ...{ after: "close the origin", step: "keys in memory", succeeds: true },
       host: [{ clear: `../keys-${id}` }],
     },
+    // --- what the first sweep of the CI with twelve parts found that nothing told
+    ...(isFirst
+      ? ([
+          // Whoever goes on without them makes the directories of a restoration that reserved nothing.
+          ["the secret of the reservation", "cat", "/proc/sys/kernel/random/uuid"],
+          ["who has the name of the container", "docker", "container ls --quiet --filter name=^"],
+          ["who has the name of the volume", "docker", "volume ls --quiet --filter name=^"],
+        ] as const)
+      : []
+    ).map(
+      ([what, late, args]): Hazard => ({
+        id: `nothing is reserved nor made when reading ${what} fails after the right answer`,
+        ...{ after: "script", step: "keys in memory", ...refused, prints: afterAnswer(late) },
+        host: [{ late, args, use: 1 }],
+      })
+    ),
+    ...(isFirst
+      ? [
+          {
+            id: "a job tells which file it could not search for the hash of the migrations",
+            ...{ after: "simulate the load", step: "load", succeeds: false },
+            host: [
+              {
+                mark: `../keys-${id}/restore.env`,
+                value: `PORTFOLIO_EXPECTED_MIGRATIONS_HASH=${"0".repeat(32)}`,
+              },
+              // What grep did not find is 1, so only another status is a failure.
+              { late: "grep", args: "^PORTFOLIO_EXPECTED_MIGRATIONS_HASH=", use: 1, status: 2 },
+            ],
+            ...{ prints: "não deu para ler KEYS/restore.env", without: /restore-backup/ },
+          } satisfies Hazard,
+        ]
+      : []),
+    // --- a start that was not confirmed. The other answers of the guard are in runbook.test.ts, out of
+    // the sweep: nothing in the script tells one from another.
+    ...(isFirst
+      ? ([
+          ["files of the owner", "close the stack", [], "file"],
+          ["free the new volume", "release", [{ env: envOf(NEW) }], "masked"],
+          ["register", "release", [], "file"],
+          ["load", "back to the origin", [], "masked"],
+        ] as const)
+      : []
+    ).map(
+      ([after, step, host, unitFile]): Hazard => ({
+        id: `"${step}" after "${after}" changes nothing while a start waits for the operator`,
+        ...{ after, step, ...refused, unitFile, prints: "a última partida do stack" },
+        host: [...host, { mark: "start-status", value: "76" }],
+      })
+    ),
     // --- closing the stack and the origin
     {
       id: "the crash before the mask is completed by the same step",

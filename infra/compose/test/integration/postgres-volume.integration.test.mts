@@ -158,6 +158,22 @@ docker push ${reference}:pushed`)
     return `/v2/${repository}/manifests/${reference.slice(reference.indexOf("@") + 1)}`
   }
 
+  // The paths of the requests in the log of the registry, which stays in the machine: with every push of
+  // the fixture, it is long. `seen` tells its size and the form of its last line, and none of its words.
+  private registryLog(): { paths: string[]; seen: string } {
+    const [size = "", form = "", ...requests] = this.run(
+      `
+docker logs registry > /root/registry.log 2>&1
+wc -lc < /root/registry.log
+printf '<%s>\\n' "$(tail -n 1 /root/registry.log | sed -E 's/[[:alpha:]]+/a/g; s/[0-9]+/9/g' | cut -c 1-200)"
+grep -aoE '"[A-Z]+ /v2[^ "]* HTTP/[0-9.]+"' /root/registry.log || :`
+    ).stdout.split("\n")
+    return {
+      paths: requests.map((request) => decodeURIComponent(request.split(" ")[1] ?? "")),
+      seen: `${size.trim().replace(/\s+/, " lines and ")} bytes, ${requests.length} requests, the last line like ${form}`,
+    }
+  }
+
   async registryRequests(use: () => void): Promise<string[]> {
     // Bracket the test with real requests to the same server so startup traffic is excluded and
     // broken access logging cannot make a negative assertion pass.
@@ -166,17 +182,18 @@ docker push ${reference}:pushed`)
       this.run(
         `node -e 'fetch("http://${REGISTRY}${marker}").then(r => { if (r.status !== 404) process.exitCode = 1 })'`
       )
+      let seen = "no reading that ended"
       const requests = await waitFor(
         () => {
-          const log = this.run("docker logs registry 2>&1").stdout
-          const paths = [...log.matchAll(/"[A-Z]+ (\/v2(?:\/[^ ]*)?) HTTP\/[0-9.]+"/g)].map(
-            ([, path = ""]) => decodeURIComponent(path)
-          )
-          return paths.includes(marker) ? paths : undefined
+          const log = this.registryLog()
+          seen = log.seen
+          return log.paths.includes(marker) ? log.paths : undefined
         },
         10_000,
         `registry access log for ${marker}`
-      )
+      ).catch((error: unknown) => {
+        throw new Error(`${(error as Error).message}, which has ${seen}`)
+      })
       return { marker, requests }
     }
     const { marker: before } = await checkpoint()
@@ -241,6 +258,15 @@ SQL`).stdout
     return this.run(`docker inspect --format '${format}' ${container}`).stdout
   }
 
+  // Each service of the product with its state.
+  product(): string[] {
+    return this.run(
+      `docker ps --all --filter label=com.docker.compose.project=portfolio --format '{{.Label "com.docker.compose.service"}} {{.State}}'`
+    )
+      .stdout.split("\n")
+      .sort()
+  }
+
   volumes(): string {
     return this.run("docker volume ls --quiet | sort").stdout
   }
@@ -295,6 +321,7 @@ rm /root/boot_id
   }
 }
 
+const ALL_RUNNING = PRODUCT_SERVICES.map((service) => `${service} running`).sort()
 const NODE_IMAGE = String(productionCompose().services["signoz-retention"]?.image)
 const POSTGRES_SOURCE = String(productionCompose().services.postgres?.image)
 
@@ -327,7 +354,14 @@ docker compose version --short
       host.run("journalctl --rotate --vacuum-time=1s >/dev/null 2>&1")
       assert.notEqual(host.run(`systemctl ${action} portfolio.service`, true).status, 0)
       const journal = host.run("journalctl --no-pager --output cat --unit portfolio.service").stdout
-      assert.ok(reason.test(journal), `the journal has the refusal ${reason.source}`)
+      // What the guards said in its place, which never has a secret nor the words of a client.
+      const said = journal
+        .split("\n")
+        .filter((line) => /^(?:start guard|release images|postgres volume): /.test(line))
+      assert.ok(
+        reason.test(journal),
+        `the journal has the refusal ${reason.source}, and not ${JSON.stringify(said)}`
+      )
       assert.equal(host.volumes(), before, "no volume is created")
     }
 
@@ -576,6 +610,8 @@ project=$(${releaseImages} project /usr/bin/docker --host unix:///var/run/docker
     await t.test(
       "uses bracketed registry references as scalars from real Compose in all four modes",
       () => {
+        // The start of this test is a stand-in, so what the guard finds healthy is already there.
+        assert.deepEqual(host.product(), ALL_RUNNING)
         const digest = `sha256:${"f".repeat(64)}`
         const image = `[2001:db8::1]:5000/portfolio/web:Release_2@${digest}`
         const job = "[2001:db8::1]:5000/portfolio/jobs:Jobs_1"
@@ -629,7 +665,9 @@ printf '%s\\n' "$project" | tail -n +2 > ${handed}`)
       async () => {
         const file = "/opt/portfolio/infra/compose/compose.production.yml"
         const before = { containers: host.containers(), volumes: host.volumes() }
-        const configured = () => host.run(`${compose} --profile '*' config --images`).stdout
+        // Compose gives them in any order.
+        const configured = () =>
+          host.run(`${compose} --profile '*' config --images`).stdout.split("\n").sort()
         const images = configured()
         host.run(`cp ${file} ${file}.original`)
         try {
@@ -637,7 +675,7 @@ printf '%s\\n' "$project" | tail -n +2 > ${handed}`)
           host.run(
             String.raw`sed -i 's|^      - postgres-data:/var/lib/postgresql$|      - postgres-data:/checked\n      - signoz-metadata-data:/var/lib/postgresql|' ${file}`
           )
-          assert.equal(configured(), images)
+          assert.deepEqual(configured(), images)
           const traffic = await host.registryRequests(() => {
             const result = host.run(prepare, true)
             assert.deepEqual(
@@ -686,13 +724,7 @@ printf '%s\\n' "$project" | tail -n +2 > ${handed}`)
       "the unit refuses a lost prepared image without a pull or a stack change (T45 B1)",
       async () => {
         const missing = host.reference(PREPARED)
-        const product = host.run(
-          `docker ps --all --filter label=com.docker.compose.project=portfolio --format '{{.Label "com.docker.compose.service"}} {{.State}}'`
-        ).stdout
-        assert.deepEqual(
-          product.split("\n").sort(),
-          PRODUCT_SERVICES.map((service) => `${service} running`).sort()
-        )
+        assert.deepEqual(host.product(), ALL_RUNNING)
         const before = { containers: host.containers(), volumes: host.volumes() }
         host.configure({ PORTFOLIO_RUM_GATEWAY_IMAGE: missing })
         try {
