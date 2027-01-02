@@ -18,7 +18,7 @@ import { describe, it } from "node:test"
 
 import { goodParts, handOver } from "./measurement-fixture.mts"
 import { ADOPTION_GUARD_FILES, ADOPTION_REFERENCE, BOOTSTRAP_BASE_SHA } from "./suite-baseline.mts"
-import { compileInventory, type JobReport } from "./suite-report.mts"
+import { compileInventory, type FileReport, type JobReport } from "./suite-report.mts"
 import { ROOT } from "./suite-projects.mts"
 
 const cleanGitEnvironment = (): NodeJS.ProcessEnv =>
@@ -107,7 +107,9 @@ const reportsScript = [
   "  const files = []",
   "  const common = { project: unit.project, part: unit.part, exitCode: 0, durationMs: 1, context }",
   "  const slice = project.division.kind === 'slices'",
-  "  const distributedTitle = slice ? 'synthetic distributed' : 'synthetic ' + unit.part",
+  // A new file can move the others to another shard, as in the CI, and the name of a test does not follow it.
+  "  const isShard = project.division.kind === 'shards'",
+  "  const distributedTitle = slice ? 'synthetic distributed' : isShard ? 'synthetic' : 'synthetic ' + unit.part",
   "  const exclusiveOutcomes = (file, outcomeContext) => slice ? (project.exclusive ?? []).filter((rule) => !rule.file || rule.file === file).map((rule) => ({ file, groups: [...rule.groups], title: rule.title, context: outcomeContext, status: rule.parts.includes(unit.part) ? 'passed' : 'skipped' })) : []",
   "  if (project.runner === 'vitest') {",
   "    const setup = []",
@@ -608,6 +610,9 @@ describe("CLI verify inventory provenance and recovery flows", () => {
           ["experience", `[{ "${secret}": "${secret}`],
           ["projects", undefined],
           ["site", `${secret}\n::notice::${secret}`],
+          // Only the last one of a repeated key would decide the pages.
+          ["profile", `{ "en": "${secret}", "en": null, "pt-BR": null }`],
+          ["site", `{ "channels": { "en": "${secret}", "\\u0065n": null } }`],
         ] as const) {
           const { status, has } = verify(`${folder}/${name}.json`, text)
           const label = `${source} ${name}`
@@ -630,6 +635,86 @@ describe("CLI verify inventory provenance and recovery flows", () => {
       assert.deepEqual(other.has(unknown), every)
       for (const part of [secret, "ENOTDIR", "scandir", MEASUREMENTS]) {
         assert.deepEqual(other.has(part), [], "another error repeats a part of it")
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("says no text of the pages of the reports that it reads, and still what the jobs and measurements have", () => {
+    const root = copyRepository()
+    try {
+      const base = commit(root, "base")
+      const [report] = generateReports(root)
+      assert.ok(report)
+      const inventory = compileInventory([report], {
+        repository: REPO,
+        commit: base,
+        tree: git(root, "rev-parse", "HEAD^{tree}").trim(),
+      })
+      const fake = fakeGh(root)
+      installArtifact(fake, { artifactId: 10, runId: 20, sha: base, inventory })
+      git(root, "commit", "--allow-empty", "--quiet", "-m", "successor")
+      const needs = JSON.parse(readFileSync(join(root, "needs.json"), "utf8")) as object
+      writeFileSync(
+        join(root, "needs.json"),
+        JSON.stringify({ ...needs, static: { result: "failure" } })
+      )
+      const summary = join(root, ".git/summary.md")
+      const every = ["stdout", "stderr", "summary"]
+      const titles = ["apps/web/seo", "apps/web/test/seo"].map((folder) => {
+        const text = readFileSync(join(root, folder, "en.json"), "utf8")
+        return (JSON.parse(text) as { home: { title: string } }).home.title
+      })
+      for (const [index, text] of titles.entries()) {
+        const verify = (change: (file: FileReport) => void) => {
+          const changed = structuredClone(report)
+          const file = changed.units.find(({ project }) => project === "tooling")?.files[0]
+          assert.ok(file)
+          change(file)
+          writeJobReport(root, changed)
+          writeFileSync(summary, "")
+          const { status, stdout, stderr } = runVerify(root, fake, {
+            GITHUB_ACTIONS: "true",
+            GITHUB_STEP_SUMMARY: summary,
+          })
+          const outputs = { stdout, stderr, summary: readFileSync(summary, "utf8") }
+          const has = (part: string) =>
+            Object.entries(outputs).flatMap(([name, said]) => (said.includes(part) ? [name] : []))
+          assert.equal(status, 1)
+          assert.deepEqual(has(text), [], `says the title ${index + 1}`)
+          // What does not depend on the refused report is said all the same.
+          assert.deepEqual(has("the job static ended as failure"), every)
+          assert.deepEqual(has("## RF1: 18 samples"), ["stdout", "summary"])
+          assert.equal(existsSync(join(root, "test-inventory")), false)
+          return { file: file.file, has }
+        }
+
+        const quoted = verify((file) => {
+          const [outcome] = file.outcomes
+          assert.ok(outcome)
+          outcome.status = "failed"
+          const message = `expected '${text}' to be 'a'\n    at a safe place`
+          file.failures = [{ name: outcome.title, message }]
+        })
+        assert.deepEqual(quoted.has(`${quoted.file} failed`), every)
+        assert.deepEqual(quoted.has("at a safe place"), ["stdout", "summary"])
+        assert.deepEqual(quoted.has("was left out"), ["stdout", "summary"])
+
+        for (const change of [
+          (file: FileReport) => {
+            for (const outcome of file.outcomes) outcome.title = `shows ${text}`
+          },
+          (file: FileReport) => {
+            for (const outcome of file.outcomes) outcome.groups = [text]
+          },
+        ]) {
+          const named = verify(change)
+          const said = `the name of a test in ${named.file} has a text of the pages`
+          assert.deepEqual(named.has(said), every)
+          assert.deepEqual(named.has(`::error::${said}`), ["stderr"])
+          assert.deepEqual(named.has("did not run"), [])
+        }
       }
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -718,25 +803,55 @@ require("node:module").syncBuiltinESMExports()
       )
 
       const every = ["stdout", "stderr", "summary"]
-      for (const [locale, name, text, said] of [
+      const home = '{ "heading": "x", "title": "x", "description": "x" }'
+      for (const [locale, name, folder, text, said] of [
         ...(["en", "pt-BR"] as const).flatMap((one) => {
           const unread = `the messages in ${one} cannot be read to plan the pages`
+          const messages = "src/i18n/messages"
           return [
-            [one, "another token", `{ "${secret}": ${secret} }`, unread],
-            [one, "truncated with a command", `{ "${secret}\n::notice::${secret}`, unread],
-            [one, "absent", undefined, unread],
+            [one, "another token", messages, `{ "${secret}": ${secret} }`, unread],
+            [
+              one,
+              "truncated with a command",
+              messages,
+              `{ "${secret}\n::notice::${secret}`,
+              unread,
+            ],
+            [one, "absent", messages, undefined, unread],
           ] as const
         }),
-        ["en", "without a text", `{ "home": "${secret}" }`, "no message metadata.title in en"],
+        // The texts of the site and the invented ones, each with one language and some of its mistakes.
+        ...(
+          [
+            ["real", "seo", "en"],
+            ["test", "test/seo", "pt-BR"],
+          ] as const
+        ).flatMap(([source, texts, one]) => {
+          const unread = `the ${source} SEO texts in ${one} cannot be read to plan the pages`
+          const repeated = `{ "locale": "${secret}", "\\u006cocale": "${one}", "home": ${home} }`
+          return [
+            [
+              one,
+              `${source} SEO with a command`,
+              texts,
+              `{ "${secret}\n::notice::${secret}`,
+              unread,
+            ],
+            [one, `${source} SEO without a text`, texts, `{ "home": "${secret}" }`, unread],
+            [one, `${source} SEO with a repeated key`, texts, repeated, unread],
+            [one, `${source} SEO absent`, texts, undefined, unread],
+          ] as const
+        }),
         [
-          "pt-BR",
-          "with another value",
-          `{ "metadata": { "title": "x", "description": "x" }, "home": { "heading": ["${secret}"] } }`,
-          "no message home.heading in pt-BR",
+          "en",
+          "invented SEO that is not the recorded one",
+          "test/seo",
+          `{ "locale": "en", "home": { "heading": "${secret}", "title": "x", "description": "x" } }`,
+          "the test SEO texts in en are not of that content",
         ],
       ] as const) {
         const label = `${locale} ${name}`
-        const path = join(root, `apps/web/src/i18n/messages/${locale}.json`)
+        const path = join(root, `apps/web/${folder}/${locale}.json`)
         const before = readFileSync(path)
         const spoil = () => {
           if (text === undefined) rmSync(path)

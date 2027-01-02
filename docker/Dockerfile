@@ -72,25 +72,34 @@ RUN node scripts/release-descriptor.mts verify-build \
     --descriptor-sha256 "$DESCRIPTOR_SHA256"
 
 FROM verified AS build
-# The content of the commit, taken before the context was copied: the web build refuses any other.
+# The content of the commit and its SEO texts, taken before the context was copied: the web build refuses
+# any other.
 ARG WEB_CONTENT_SHA256
 RUN test -n "$WEB_CONTENT_SHA256"
+ARG WEB_SEO_SHA256
+RUN test -n "$WEB_SEO_SHA256"
 # Vercel variables are deliberately absent; only descriptor metadata reaches the web build.
 RUN WEB_ADAPTER=node \
     WEB_RUM=true \
     WEB_CONTENT_SHA256="$WEB_CONTENT_SHA256" \
+    WEB_SEO_SHA256="$WEB_SEO_SHA256" \
     PUBLIC_ORIGIN="$PUBLIC_ORIGIN" \
     SERVICE_VERSION="$SERVICE_VERSION" \
     SERVICE_COMMIT_SHA="$SERVICE_COMMIT_SHA" \
     pnpm -r --if-present run build
 
-# The image with test content is never released (Spec 005, CA-40). Its files are not in the context of
-# the releases: only this build receives them, by the named context `web-test-content`, that takes the
-# place of this empty stage. Without it the build stops, and no registry is asked for the name.
+# The image with test content is never released (Spec 005, CA-40 and CA-48). Its files are not in the
+# context of the releases: only this build receives them, by the named contexts `web-test-content` and
+# `web-test-seo`, that take the place of these empty stages. Without any of the two the build stops, and no
+# registry is asked for the name.
 FROM scratch AS web-test-content
+FROM scratch AS web-test-seo
 
 FROM verified AS build-web-test-content
+# Never given. It is declared for the web build to see it and stop: Docker would only warn and go on.
+ARG WEB_SEO_SHA256
 RUN --mount=type=bind,from=web-test-content,target=/src/apps/web/content \
+    --mount=type=bind,from=web-test-seo,target=/src/apps/web/seo \
     WEB_CONTENT=test \
     WEB_ADAPTER=node \
     WEB_RUM=true \

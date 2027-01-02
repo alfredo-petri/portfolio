@@ -16,32 +16,39 @@ const reference = referencePath
     >)
   : {}
 
+/** Whether each thing holds. A failure only says which one does not, and never writes an answer (CA-48). */
+const expectAll = (checks: Readonly<Record<string, boolean>>) =>
+  expect(Object.keys(checks).filter((name) => !checks[name])).toEqual([])
+
 const expectHtml = async (
   request: import("@playwright/test").APIRequestContext,
   path: string
-): Promise<Buffer> => {
+): Promise<void> => {
   const response = await request.get(path)
   const expectedStatus = path === "/missing-page" ? 404 : 200
   expect(response.status(), path).toBe(expectedStatus)
-  const body = await response.body()
+  const answered = await response.body()
   const expected = reference[path]
   if (!expected) throw new Error(`missing reference HTML for ${path}`)
   expect(expected.status, path).toBe(expectedStatus)
-  expect(Buffer.compare(body, Buffer.from(expected.bodyBase64, "base64")), `${path} bytes`).toBe(0)
-  const html = body.toString("utf8")
-  expect(html).not.toContain('content="127.0.0.1"')
-  if (path === "/" || path === "/pt-br") {
-    expect(html).toContain(`<meta name="version" content="${VERSION}+${COMMIT}"`)
-    expect(html).toMatch(
-      new RegExp(`<link rel="canonical" href="${CANONICAL}${path === "/" ? "/" : "/pt-br"}`)
-    )
-    expect(html).not.toContain('name="robots"')
-    expect(response.headers()["x-robots-tag"]).toBe(MODE === "production" ? undefined : "noindex")
-  } else {
-    expect(html).toContain('<meta name="robots" content="noindex">')
-    expect(response.headers()["x-robots-tag"]).toBe(MODE === "production" ? undefined : "noindex")
-  }
-  return body
+  expect(response.headers()["x-robots-tag"], path).toBe(
+    MODE === "production" ? undefined : "noindex"
+  )
+  const has = (part: string) => answered.includes(part)
+  const home = path === "/" || path === "/pt-br"
+  expectAll({
+    [`${path}: the bytes of the reference`]: answered.equals(
+      Buffer.from(expected.bodyBase64, "base64")
+    ),
+    [`${path}: no address of the test`]: !has('content="127.0.0.1"'),
+    ...(home
+      ? {
+          [`${path}: the version`]: has(`<meta name="version" content="${VERSION}+${COMMIT}"`),
+          [`${path}: the canonical`]: has(`<link rel="canonical" href="${CANONICAL}${path}"`),
+          [`${path}: no meta robots`]: !has('name="robots"'),
+        }
+      : { [`${path}: the meta robots`]: has('<meta name="robots" content="noindex">') }),
+  })
 }
 
 test("serves the same release digest HTML with the mode indexing contract (T33)", async ({
@@ -54,23 +61,27 @@ test("serves the same release digest HTML with the mode indexing contract (T33)"
   }
   const robots = await request.get("/robots.txt")
   expect(robots.status()).toBe(200)
-  const robotsBody = await robots.text()
+  const rules = await robots.body()
   if (production) {
-    expect(robotsBody).toContain("Allow: /")
-    expect(robotsBody).toContain(`Sitemap: ${CANONICAL}/sitemap-index.xml`)
     expect(robots.headers()["x-robots-tag"]).toBeUndefined()
-    const sitemapIndex = await request.get("/sitemap-index.xml")
-    expect(sitemapIndex.status()).toBe(200)
-    expect(await sitemapIndex.text()).toContain(`${CANONICAL}/sitemap-0.xml`)
+    const index = await request.get("/sitemap-index.xml")
+    expect(index.status()).toBe(200)
     const sitemap = await request.get("/sitemap-0.xml")
     expect(sitemap.status()).toBe(200)
-    const sitemapBody = await sitemap.text()
-    expect(sitemapBody).toContain(`<loc>${CANONICAL}/</loc>`)
-    expect(sitemapBody).toContain(`<loc>${CANONICAL}/pt-br</loc>`)
-    expect(sitemapBody).toContain(`hreflang="pt-BR" href="${CANONICAL}/pt-br"`)
-    expect(sitemapBody).not.toContain("404")
+    const [indexed, listed] = [await index.body(), await sitemap.body()]
+    expectAll({
+      "robots.txt: the rule": rules.includes("Allow: /"),
+      "robots.txt: the sitemap": rules.includes(`Sitemap: ${CANONICAL}/sitemap-index.xml`),
+      "sitemap-index.xml: the sitemap": indexed.includes(`${CANONICAL}/sitemap-0.xml`),
+      "sitemap-0.xml: the English home": listed.includes(`<loc>${CANONICAL}/</loc>`),
+      "sitemap-0.xml: the Portuguese home": listed.includes(`<loc>${CANONICAL}/pt-br</loc>`),
+      "sitemap-0.xml: the alternate": listed.includes(`hreflang="pt-BR" href="${CANONICAL}/pt-br"`),
+      "sitemap-0.xml: no page of an error": !listed.includes("404"),
+    })
   } else {
-    expect(robotsBody).toBe("User-agent: *\nDisallow: /\n")
+    expectAll({
+      "robots.txt: the rule": rules.equals(Buffer.from("User-agent: *\nDisallow: /\n")),
+    })
     expect(robots.headers()["x-robots-tag"]).toBe("noindex")
     expect((await request.get("/sitemap-index.xml")).status()).toBe(404)
     expect((await request.get("/sitemap-0.xml")).status()).toBe(404)

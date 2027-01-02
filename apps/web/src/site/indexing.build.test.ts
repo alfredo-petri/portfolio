@@ -1,9 +1,10 @@
-import { execFileSync } from "node:child_process"
+import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { join, resolve } from "node:path"
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
+import { astroEnvironment, exitStatusOf } from "../test/app-copy.ts"
 import { checkoutBuild } from "../test/checkout-build.ts"
 
 const APP = resolve(import.meta.dirname, "../..")
@@ -15,17 +16,18 @@ const OUT = mkdtempSync(join(CACHE, "web-indexing-"))
 /** Real static builds, as Vercel runs them, with and without VERCEL_ENV=production (CA-07). */
 const build = (name: string, env: Record<string, string>) => {
   const outDir = join(OUT, name)
-  const base = Object.fromEntries(
-    Object.entries(process.env).filter(
-      ([key]) => key !== "VERCEL_ENV" && key !== "NODE_ENV" && key !== "WEB_RUM"
-    )
-  )
   const own = checkoutBuild(outDir)
-  execFileSync("pnpm", ["exec", "astro", ...own.args], {
+  // The command itself, and not pnpm, so that the limit ends the build.
+  const result = spawnSync(join(APP, "node_modules/.bin/astro"), own.args, {
     cwd: APP,
-    env: { ...base, ASTRO_TELEMETRY_DISABLED: "1", ...env, ...own.env },
-    stdio: "pipe",
+    env: astroEnvironment({ ...env, ...own.env }),
+    encoding: "utf8",
+    timeout: 50_000,
+    killSignal: "SIGKILL",
   })
+  const status = exitStatusOf(result)
+  // The output may quote the site, so a failure does not show it.
+  if (status !== 0) throw new Error(`the ${name} build failed (exit ${status})`)
   return (file: string) => readFileSync(join(outDir, file), "utf8")
 }
 
@@ -45,7 +47,8 @@ describe("indexing in real builds (CA-07)", () => {
       "User-agent: *\nAllow: /\n\nSitemap: https://alfredopetri.dev.br/sitemap-index.xml\n"
     )
     for (const page of ["index.html", "pt-br/index.html"]) {
-      expect(production(page)).not.toContain('name="robots"')
+      // Only whether the page has it: a failure does not write the page.
+      expect(production(page).includes('name="robots"'), page).toBe(false)
     }
   })
 
@@ -62,7 +65,7 @@ describe("indexing in real builds (CA-07)", () => {
   it("blocks crawling and marks every page noindex outside production", () => {
     expect(preview("robots.txt")).toBe("User-agent: *\nDisallow: /\n")
     for (const page of ["index.html", "pt-br/index.html", "404.html"]) {
-      expect(preview(page)).toContain('<meta name="robots" content="noindex">')
+      expect(preview(page).includes('<meta name="robots" content="noindex">'), page).toBe(true)
     }
   })
 })

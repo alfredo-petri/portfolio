@@ -20,7 +20,6 @@ import {
   buildArgsFromDescriptor,
   createReleaseDescriptor,
   descriptorDigest,
-  escapeRegExp,
   readReleaseDescriptor,
   resolveReleaseIdentity,
   serializeReleaseDescriptor,
@@ -42,7 +41,8 @@ import {
 } from "../../../../scripts/release-manifest.mts"
 import { TEST_CONTENT_SENTINEL } from "../../../../apps/web/src/content/origin.ts"
 import { TEST_CONTENT_MARK } from "../../../../apps/web/src/server/content-mark.ts"
-import { checkoutContentSha256 } from "../../../../scripts/release-content.mts"
+import { TEST_SEO_SENTINEL } from "../../../../apps/web/src/site/seo-origin.ts"
+import { checkoutContentSha256, checkoutSeoSha256 } from "../../../../scripts/release-content.mts"
 import { releaseImageProblem } from "../../../deploy/image-content.mts"
 import { runReleaseCleanup } from "../../../../scripts/release-cleanup.mts"
 import { scanImage } from "../../../../scripts/release-scan.mts"
@@ -70,11 +70,30 @@ import {
   spawnDocker,
   startRegistry,
   uniqueName,
-  unixRequestScript,
   waitFor,
   type Registry,
 } from "../helpers/containers.mts"
 import { blobsWithText } from "../helpers/layers.mts"
+import {
+  type Answer,
+  askDestinations,
+  askWeb,
+  copyBuild,
+  layerDigests,
+  logsOf,
+  saveImage,
+  waitForWeb,
+} from "../helpers/web-answer.mts"
+import {
+  answerProblems,
+  buildProblems,
+  expectedOf,
+  pathsOfPages,
+  type Route,
+  ROUTES,
+} from "../helpers/web-build.mts"
+import { imageTextProblems, installedPackages } from "../helpers/web-layers.mts"
+import { commonTexts, placesIn, readOrigin } from "../helpers/web-texts.mts"
 
 const SERVICES: readonly ReleaseService[] = ["web", "api", "worker", "rum-gateway", "operations"]
 const TARGETS: Record<ReleaseService, string> = {
@@ -205,31 +224,6 @@ const admissionProblem = (
     labels: image.Config.Labels ?? {},
   })
 
-const fetchWebSocket = (
-  container: string,
-  path: string,
-  method = "GET"
-): { status: number; headers: Record<string, string>; body: Buffer } => {
-  const result = docker([
-    "exec",
-    container,
-    "node",
-    "--input-type=module",
-    "-e",
-    unixRequestScript(method, path),
-  ])
-  const parsed = JSON.parse(result.stdout) as {
-    status: number
-    headers: Record<string, string>
-    bodyBase64: string
-  }
-  return {
-    status: parsed.status,
-    headers: parsed.headers,
-    body: Buffer.from(parsed.bodyBase64, "base64"),
-  }
-}
-
 const startWeb = (
   ref: string,
   mode: "production" | "preview" | "isolated" | "development",
@@ -276,23 +270,6 @@ const stopContainer = (name: string): number => {
   const index = CONTAINERS.indexOf(name)
   if (index >= 0) CONTAINERS.splice(index, 1)
   return Number(code)
-}
-
-const waitForWebReady = async (container: string) => {
-  await waitFor(
-    async () => {
-      const running = docker(["inspect", "-f", "{{.State.Running}}", container]).stdout.trim()
-      if (running !== "true") {
-        throw fatalProbeError(
-          `web container exited early: ${docker(["logs", container], { allowFailure: true }).stdout}${docker(["logs", container], { allowFailure: true }).stderr}`
-        )
-      }
-      const response = fetchWebSocket(container, "/health/ready")
-      return response.status === 200 ? response : undefined
-    },
-    15_000,
-    "web readiness"
-  )
 }
 
 const packageInventoryScript = `
@@ -343,6 +320,21 @@ describe(
     let previousImages: ReleaseImages
     const built = {} as Record<ReleaseService, BuiltImage>
     const previousBuilt = {} as Record<ReleaseService, BuiltImage>
+
+    // What the image of the web delivers and has to say, read once for the tests that need it.
+    let webFiles: { dist: string; expected: ReturnType<typeof expectedOf> } | undefined
+    const filesOfWeb = () => {
+      webFiles ??= {
+        dist: copyBuild(built.web.ref, sandbox),
+        expected: expectedOf(
+          readOrigin(ROOT, "site"),
+          readOrigin(ROOT, "test"),
+          commonTexts(ROOT),
+          CANONICAL
+        ),
+      }
+      return webFiles
+    }
 
     before(async () => {
       previousDescriptor = existsSync(buildDescriptorPath)
@@ -443,13 +435,17 @@ describe(
             `DESCRIPTOR_SHA256=${releaseDescriptorSha256}`,
             "--build-arg",
             `WEB_CONTENT_SHA256=${checkoutContentSha256(ROOT)}`,
+            "--build-arg",
+            `WEB_SEO_SHA256=${checkoutSeoSha256(ROOT)}`,
             "-f",
             join(ROOT, "docker/Dockerfile"),
             ROOT,
           ])
           extractOciArchive(ociArchive, layout)
-          // CA-40: the mark of the test files is in no layer, not even hidden by a later one.
-          assert.deepEqual(blobsWithText(layout, TEST_CONTENT_SENTINEL), [], service)
+          // CA-40, CA-48: the marks of the test files are in no layer, not even hidden by a later one.
+          for (const mark of [TEST_CONTENT_SENTINEL, TEST_SEO_SENTINEL]) {
+            assert.deepEqual(blobsWithText(layout, mark), [], `${service} ${mark}`)
+          }
           assert.notDeepEqual(
             blobsWithText(layout, "etc/debian_version"),
             [],
@@ -908,7 +904,8 @@ describe(
           "--rm",
           "--read-only",
           // The same search finds them where they are.
-          ...["-v", `${join(ROOT, "apps/web/test/content")}:/control:ro`],
+          ...["-v", `${join(ROOT, "apps/web/test/content")}:/control/content:ro`],
+          ...["-v", `${join(ROOT, "apps/web/test/seo")}:/control/seo:ro`],
           "--entrypoint",
           "sh",
           ref,
@@ -923,9 +920,9 @@ describe(
             service === "web"
               ? "test -f /app/dist/client/index.html && test -f /app/dist/server/main.js && test -f /app/dist/server/entry.mjs && echo web-build"
               : "echo web-build-na",
-            // CA-40: no mark of the test content in any file of the image.
-            `if test -e /app/dist/server/${TEST_CONTENT_MARK} || grep -RlaF -e '${TEST_CONTENT_SENTINEL}' -e '<meta name="content-source"' /app; then echo test-content; else echo own-content; fi`,
-            `test "$(grep -lF '${TEST_CONTENT_SENTINEL}' /control/*.json | wc -l)" -eq 4 && echo control-found`,
+            // CA-40, CA-48: no mark of the test content or of its SEO texts in any file of the image.
+            `if test -e /app/dist/server/${TEST_CONTENT_MARK} || grep -RlaF -e '${TEST_CONTENT_SENTINEL}' -e '${TEST_SEO_SENTINEL}' -e '<meta name="content-source"' /app; then echo test-content; else echo own-content; fi`,
+            `test "$(grep -lF '${TEST_CONTENT_SENTINEL}' /control/content/*.json | wc -l)" -eq 4 && test "$(grep -lF '${TEST_SEO_SENTINEL}' /control/seo/*.json | wc -l)" -eq 2 && echo control-found`,
           ].join("; "),
         ]).stdout
         assert.match(listing, /no-src/)
@@ -942,7 +939,7 @@ describe(
           assert.match(listing, /migrations/)
         }
         if (service === "web") {
-          // CA-17/RX3: the server reads the list written by the build; the image has no content/.
+          // CA-17/RX3: the server reads the list written by the build; the image has no content/ or seo/.
           // Without -L, find also reports a link with that name, even a broken one.
           const pages = docker([
             "run",
@@ -953,7 +950,7 @@ describe(
             ref,
             "-ec",
             [
-              "for root in /app /src; do if [ -e $root ]; then find $root -name node_modules -prune -o -name content -print; fi; done",
+              "for root in /app /src; do if [ -e $root ]; then find $root -name node_modules -prune -o \\( -name content -o -name seo \\) -print; fi; done",
               "test -f /app/dist/server/pages.json",
               "test ! -L /app/dist/server/pages.json",
               "cat /app/dist/server/pages.json",
@@ -1079,73 +1076,83 @@ describe(
       }
     })
 
+    it("has every SEO text of the site in its place and none of the invented ones, in its files, layers and configuration (CA-48)", () => {
+      const { dist, expected } = filesOfWeb()
+      assert.deepEqual(buildProblems(dist, expected), [])
+      const { Id } = first(dockerJson<{ Id: string }[]>(["image", "inspect", built.web.ref]))
+      const saved = saveImage(Id, sandbox)
+      try {
+        // Only the bytes of the pinned base and of the installed packages are known.
+        pullPinned(NODE_IMAGE)
+        const originals = { base: layerDigests(NODE_IMAGE), candidates: installedPackages(ROOT) }
+        assert.deepEqual(imageTextProblems(saved, Id, expected, originals), [])
+      } finally {
+        rmSync(saved, { recursive: true, force: true })
+      }
+    })
+
     it("T33: serves byte-identical HTML in four runtime modes with runtime indexing, canonical metadata and rejected production mismatches", async () => {
-      const responses: Record<
-        string,
-        Record<string, { status: number; headers: Record<string, string>; body: Buffer }>
-      > = {}
+      const { dist, expected } = filesOfWeb()
+      const wrong: string[] = []
       for (const mode of ["production", "preview", "isolated", "development"] as const) {
+        const production = mode === "production"
         const container = startWeb(built.web.ref, mode, descriptor)
-        await waitForWebReady(container)
-        responses[mode] = {
-          home: fetchWebSocket(container, "/"),
-          pt: fetchWebSocket(container, "/pt-br"),
-          notFound: fetchWebSocket(container, "/missing"),
-          robots: fetchWebSocket(container, "/robots.txt"),
-          sitemap: fetchWebSocket(container, "/sitemap-0.xml"),
-          health: fetchWebSocket(container, "/health/ready"),
-        }
+        await waitForWeb(container, mode)
+        const answers = Object.fromEntries(
+          ROUTES.map((route) => [route, askWeb(container, route)])
+        ) as Record<Route, Answer>
+        const robots = askWeb(container, "/robots.txt")
+        const sitemap = askWeb(container, "/sitemap-0.xml")
+        // The files and what the process writes are the same in every mode.
+        const once = production
+          ? [
+              ...askDestinations(container, pathsOfPages(dist, CANONICAL)),
+              ...placesIn(logsOf(container), expected.sought).map(
+                (place) => `${place}, in the log`
+              ),
+            ]
+          : []
         const started = Date.now()
         docker(["kill", "-s", "SIGTERM", container])
         docker(["kill", "-s", "SIGINT", container], { allowFailure: true })
         const exitCode = stopContainer(container)
         assert.equal(exitCode, 0)
         assert.ok(Date.now() - started < 4_000)
-      }
 
-      const production = must(responses.production)
-      for (const key of ["home", "pt", "notFound"] as const) {
-        assert.equal(production[key]?.status, key === "notFound" ? 404 : 200)
-      }
-      assert.equal(production.home?.headers["x-robots-tag"], undefined)
-      assert.equal(production.robots?.status, 200)
-      assert.match(production.robots?.body.toString("utf8") ?? "", /Allow: \//)
-      assert.match(
-        production.robots?.body.toString("utf8") ?? "",
-        /Sitemap: https:\/\/alfredopetri\.dev\.br\/sitemap-index\.xml/
-      )
-      assert.equal(production.sitemap?.status, 200)
-      for (const [key, response] of Object.entries(production)) {
-        if (key === "home" || key === "pt") {
-          const html = response.body.toString("utf8")
-          assert.match(
-            html,
-            new RegExp(`<meta name="version" content="${escapeRegExp(webMetaVersion(descriptor))}"`)
-          )
-          assert.match(html, /<link rel="canonical" href="https:\/\/alfredopetri\.dev\.br/)
-          assert.doesNotMatch(html, /name="robots"/)
+        // Each page is, byte by byte, the one of the image, and so the same one in the four modes. What is
+        // wrong is only told by its place (CA-48).
+        const { version } = descriptor
+        const has = ({ body }: Answer, text: string) => body.includes(text)
+        const meta = `<meta name="version" content="${webMetaVersion(descriptor)}"`
+        const checks: Record<string, boolean> = {
+          "/: the version": has(answers["/"], meta),
+          "/pt-br: the version": has(answers["/pt-br"], meta),
+          "/: the canonical": has(answers["/"], `<link rel="canonical" href="${CANONICAL}/"`),
+          "/pt-br: the canonical": has(
+            answers["/pt-br"],
+            `<link rel="canonical" href="${CANONICAL}/pt-br"`
+          ),
+          "/: a meta robots": !has(answers["/"], 'name="robots"'),
+          "/pt-br: a meta robots": !has(answers["/pt-br"], 'name="robots"'),
+          "/missing: no meta robots": has(
+            answers["/missing"],
+            '<meta name="robots" content="noindex">'
+          ),
+          "robots.txt: its status": robots.status === 200,
+          "robots.txt: its rule": has(robots, production ? "Allow: /" : "Disallow: /"),
+          "robots.txt: its sitemap": production
+            ? has(robots, `Sitemap: ${CANONICAL}/sitemap-index.xml`)
+            : !has(robots, "Sitemap:"),
+          "sitemap-0.xml: its status": sitemap.status === (production ? 200 : 404),
         }
-        if (key === "notFound") {
-          assert.match(response.body.toString("utf8"), /<meta name="robots" content="noindex">/)
-        }
+        const problems = [
+          ...answerProblems(answers, dist, expected, { version, indexed: production }),
+          ...once,
+          ...Object.entries(checks).flatMap(([name, holds]) => (holds ? [] : [name])),
+        ]
+        wrong.push(...problems.map((problem) => `${mode} ${problem}`))
       }
-      assert.deepEqual(JSON.parse(production.health?.body.toString("utf8") ?? ""), {
-        status: "ok",
-        version: descriptor.version,
-      })
-
-      for (const mode of ["preview", "isolated", "development"] as const) {
-        const other = must(responses[mode])
-        for (const key of ["home", "pt", "notFound"] as const) {
-          assert.equal(other[key]?.status, production[key]?.status)
-          assert.deepEqual(other[key]?.body, production[key]?.body, `${mode} ${key} HTML`)
-          assert.equal(other[key]?.headers["x-robots-tag"], "noindex")
-        }
-        assert.equal(other.robots?.status, 200)
-        assert.match(other.robots?.body.toString("utf8") ?? "", /Disallow: \//)
-        assert.doesNotMatch(other.robots?.body.toString("utf8") ?? "", /Sitemap:/)
-        assert.equal(other.sitemap?.status, 404)
-      }
+      assert.deepEqual(wrong, [])
 
       const invalidCases: [Record<string, string | undefined>, RegExp][] = [
         [

@@ -13,7 +13,7 @@
     "test": "NODE_OPTIONS=--conditions=development vitest run",
     "test:watch": "NODE_OPTIONS=--conditions=development vitest",
     "smoke:redirects": "node scripts/smoke-redirects.ts",
-    "test:e2e": "playwright test",
+    "test:e2e": "node ../../scripts/suite-playwright-direct.mts",
     "measure": "node measure/main.ts",
     "vercel:config": "node scripts/vercel-config.ts",
     "test-content:digests": "node scripts/test-content-digests.ts"
@@ -50,6 +50,7 @@
     "happy-dom": "^21.0.4",
     "lighthouse": "12.8.2",
     "lucide-react": "^1.17.0",
+    "parse5": "8.0.1",
     "radix-ui": "^1.4.3",
     "react": "19.2.4",
     "react-dom": "19.2.4",

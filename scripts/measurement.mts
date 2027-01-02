@@ -10,9 +10,9 @@ import { currentPlan } from "../apps/web/measure/current-plan.ts"
 import {
   type Environment,
   isBuild,
+  knownRf1,
+  knownRf2,
   publicEnvironment,
-  publicRf1,
-  publicRf2,
   publicRum,
 } from "../apps/web/measure/evidence.ts"
 import { failureOf, MeasurementError } from "../apps/web/measure/failures.ts"
@@ -26,6 +26,7 @@ import {
 } from "../apps/web/measure/plan.ts"
 import { reportOf } from "../apps/web/measure/report.ts"
 import type { Rf1Sample, Rf2Sample, RumProof } from "../apps/web/measure/samples.ts"
+import { repeatedKeyPositions } from "../apps/web/src/content/repeated-keys.ts"
 import { sha256Digest, SHA256_PATTERN } from "./release-descriptor.mts"
 
 const ROOT = resolve(import.meta.dirname, "..")
@@ -56,7 +57,7 @@ export type Subject =
     }
 
 export type MeasurementPart = {
-  version: 12
+  version: 13
   subject: Subject
   producer: Producer
   base: string
@@ -139,18 +140,22 @@ const samplesOf = <T extends { id: string }>(
 }
 
 const parseJson = (text: string): unknown => {
+  let value: unknown
   try {
-    return JSON.parse(text) as unknown
+    value = JSON.parse(text)
   } catch {
     // The parser would repeat a part of it.
     throw new MeasurementError("is not JSON")
   }
+  // Only the last one would be judged, and the file could have any text in the others.
+  if (repeatedKeyPositions(text).length > 0) throw new MeasurementError("has a repeated key")
+  return value
 }
 
 const parsePart = (text: string, surface: Surface, plan: Plan): MeasurementPart => {
   const value = parseJson(text)
   const keys = ["version", "subject", "producer", "base", "environment", "rf1", "rf2", "rum"]
-  if (!isRecord(value) || !sameKeys(value, keys) || value.version !== 12) {
+  if (!isRecord(value) || !sameKeys(value, keys) || value.version !== 13) {
     throw new MeasurementError("is not a measurement")
   }
   const { subject, producer, base, environment, rf1, rf2, rum } = value
@@ -179,8 +184,8 @@ const parsePart = (text: string, surface: Surface, plan: Plan): MeasurementPart 
   const own = surfacePlan(plan, surface)
   return {
     ...(value as MeasurementPart),
-    rf1: samplesOf<Rf1Sample>(rf1, own.rf1, base, publicRf1),
-    rf2: samplesOf<Rf2Sample>(rf2, own.rf2, base, publicRf2),
+    rf1: samplesOf<Rf1Sample>(rf1, own.rf1, base, knownRf1),
+    rf2: samplesOf<Rf2Sample>(rf2, own.rf2, base, knownRf2),
     rum: samplesOf<RumProof>(rum, rumScenarios(own), base, publicRum),
   }
 }

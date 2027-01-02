@@ -1,10 +1,12 @@
 import { expect, test } from "./playwright-test"
 
 import {
+  BUILD_HOOK_TIMEOUT_MS,
   buildNodeWeb,
   startCollector,
   startGatewayProcess,
   startOriginHttpServer,
+  startTogether,
   startWebProcess,
   tempSocket,
   type WebBuild,
@@ -28,10 +30,47 @@ const attrString = (attrs: Attr[], key: string): string | undefined => {
   return typeof attr?.value.stringValue === "string" ? attr.value.stringValue : undefined
 }
 
-let build: WebBuild | undefined
+const startEnvironment = (browserName: string, build: WebBuild) =>
+  startTogether(async (defer) => {
+    const collector = await startCollector()
+    defer(collector.close)
+    const webTemp = tempSocket(`web-${browserName}-`)
+    defer(webTemp.cleanup)
+    const gatewayTemp = tempSocket(`rum-${browserName}-`)
+    defer(gatewayTemp.cleanup)
+    const server = await startOriginHttpServer({
+      webSocket: webTemp.socket,
+      gatewaySocket: gatewayTemp.socket,
+    })
+    defer(server.close)
+    const web = await startWebProcess({
+      mode: "development",
+      socket: webTemp.socket,
+      build,
+      deploymentEnvironment: "development",
+    })
+    defer(web.stop)
+    const gateway = await startGatewayProcess({
+      mode: "development",
+      socket: gatewayTemp.socket,
+      collectorUrl: collector.url,
+      webOrigins: [server.origin],
+      deploymentEnvironment: "development",
+    })
+    defer(gateway.stop)
+    return { server }
+  })
 
-test.beforeAll(() => {
-  build = buildNodeWeb()
+let build: WebBuild | undefined
+let environment: Awaited<ReturnType<typeof startEnvironment>> | undefined
+
+test.beforeAll(async () => {
+  test.setTimeout(BUILD_HOOK_TIMEOUT_MS)
+  build = await buildNodeWeb()
+})
+
+test.afterEach(async () => {
+  await environment?.close()
 })
 
 test.afterAll(() => {
@@ -45,26 +84,8 @@ test("sends the RUM POST with the real page Origin and without cookie or referer
 }) => {
   test.setTimeout(60_000)
   if (!build) throw new Error("RUM build is not available")
-  const collector = await startCollector()
-  const webTemp = tempSocket(`web-${browserName}-`)
-  const gatewayTemp = tempSocket(`rum-${browserName}-`)
-  const server = await startOriginHttpServer({
-    webSocket: webTemp.socket,
-    gatewaySocket: gatewayTemp.socket,
-  })
-  const web = await startWebProcess({
-    mode: "development",
-    socket: webTemp.socket,
-    build,
-    deploymentEnvironment: "development",
-  })
-  const gateway = await startGatewayProcess({
-    mode: "development",
-    socket: gatewayTemp.socket,
-    collectorUrl: collector.url,
-    webOrigins: [server.origin],
-    deploymentEnvironment: "development",
-  })
+  environment = await startEnvironment(browserName, build)
+  const { server } = environment
   const parseSpans = (text: string): Span[] =>
     (JSON.parse(text) as Payload).resourceSpans.flatMap((resourceSpan) =>
       resourceSpan.scopeSpans.flatMap((scopeSpan) => scopeSpan.spans)
@@ -128,11 +149,5 @@ test("sends the RUM POST with the real page Origin and without cookie or referer
     expect(allSpans.some((span) => span.name === "js_error")).toBe(true)
   } finally {
     await context.close()
-    await gateway.stop()
-    await web.stop()
-    await server.close()
-    await collector.close()
-    gatewayTemp.cleanup()
-    webTemp.cleanup()
   }
 })

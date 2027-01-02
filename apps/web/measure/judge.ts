@@ -1,7 +1,8 @@
 import { parseBuildMeta, routeForPath } from "../src/rum/contract.ts"
+import type { PageEvidence } from "./evidence.ts"
 import { runProblems } from "./page-runs.ts"
-import type { PageState } from "./page-state.ts"
 import { type Plan, rumScenarios, RUNS, type Scenario, type Surface } from "./plan.ts"
+import { isProof } from "./proofs.ts"
 import {
   type AddedScript,
   type ArrivedFile,
@@ -14,6 +15,7 @@ import {
   RF2_BUDGETS,
   type Rf1Sample,
   type Rf2Sample,
+  type Rf2Scripts,
   type RumProof,
   type ScriptAddress,
   type ScriptBytes,
@@ -41,7 +43,7 @@ const same = (left: readonly unknown[], right: readonly unknown[]): boolean =>
 
 /** An answer of 200 proves nothing by itself: the page has to be the planned one, and ready. */
 const pageProblems = (
-  page: PageState | null,
+  page: PageEvidence | null,
   scenario: Scenario,
   url: string,
   builds: Builds
@@ -78,6 +80,10 @@ const pageProblems = (
     ...texts
       .filter(([, actual, wanted]) => !same([actual], [wanted]))
       .map(([name]) => `the ${name} not the expected one${name.endsWith("are") ? "s" : ""}`),
+    // No page but the home passes by its heading alone, also if a plan says so.
+    ...((scenario.route === "home" || isProof(expected.body)) && same([page.body], [expected.body])
+      ? []
+      : ["the body is not the expected one"]),
   ]
 }
 
@@ -128,11 +134,11 @@ const rf1Problems = (
   ]
 }
 
-export const addedIn = ({ documents }: Rf2Sample): AddedScript[] =>
+export const addedIn = ({ documents }: Pick<Rf2Scripts, "documents">): AddedScript[] =>
   documents.flatMap(({ added }) => added)
 
-export const gzipTotal = ({ external, inline, ...sample }: Rf2Sample): number =>
-  [...inline, ...addedIn({ external, inline, ...sample })].reduce(
+export const gzipTotal = ({ external, inline, documents }: Rf2Scripts): number =>
+  [...inline, ...addedIn({ documents })].reduce(
     (total, { gzip }) => total + gzip,
     external.reduce((total, { gzip, received }) => total + gzip * received, 0)
   )

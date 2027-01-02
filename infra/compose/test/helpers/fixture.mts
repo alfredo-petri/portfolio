@@ -5,8 +5,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 
-import { readReleaseDescriptor } from "../../../../scripts/release-descriptor.mts"
-import { checkoutContentSha256 } from "../../../../scripts/release-content.mts"
+import {
+  readReleaseDescriptor,
+  type ReleaseDescriptor,
+} from "../../../../scripts/release-descriptor.mts"
+import { checkoutContentSha256, checkoutSeoSha256 } from "../../../../scripts/release-content.mts"
 import { TEST_CONTENT_IMAGE } from "../../../deploy/image-content.mts"
 
 export const dockerContext = (): string => {
@@ -154,13 +157,70 @@ const FIXTURE_COMMIT = "a".repeat(40)
 const FIXTURE_CREATED_AT = "2026-12-24T12:00:00Z"
 const FIXTURE_CI_RUN_REF = "github-actions:alfredo-petri/portfolio:local:attempt-1"
 
+/** The folders that only the image with test content is built from, each by a context of its own. */
+type TestFiles = { testContent?: string; testSeo?: string }
+/** `args` takes the place of the ones of the build, for what has to refuse them. */
+type BakeOptions = TestFiles & { args?: Record<string, string> }
+type BakeTarget = {
+  context: string
+  dockerfile: string
+  target: string
+  tags: string[]
+  contexts?: Record<string, string>
+  args: Record<string, string>
+}
+
+// What Bake receives, by target and tag: one build of all of them, so that they share the common stages
+// and run side by side, and the folders that it may read. A context that is not given is not replaced by
+// anything: the build has to stop. The hashes of the checkout are only for the images of a release. The
+// one with test content has no use for the ones of the content, and refuses the ones of the SEO texts.
+export const bakeRequest = (
+  images: Record<string, string>,
+  { descriptor, digest }: { descriptor: ReleaseDescriptor; digest: string },
+  { testContent, testSeo, args = {} }: BakeOptions = {},
+  checkout: () => Record<string, string> = () => ({
+    WEB_CONTENT_SHA256: checkoutContentSha256(ROOT),
+    WEB_SEO_SHA256: checkoutSeoSha256(ROOT),
+  })
+): { definition: { target: Record<string, BakeTarget> }; reads: string[] } => {
+  const contexts = {
+    ...(testContent ? { "web-test-content": testContent } : {}),
+    ...(testSeo ? { "web-test-seo": testSeo } : {}),
+  }
+  const folders = Object.values(contexts)
+  const target = (name: string, tag: string): BakeTarget => ({
+    context: ROOT,
+    dockerfile: join(ROOT, "docker/Dockerfile"),
+    target: name,
+    tags: [tag],
+    ...(name === TEST_CONTENT_IMAGE && folders.length > 0 ? { contexts } : {}),
+    args: {
+      SERVICE_VERSION: descriptor.version,
+      SERVICE_COMMIT_SHA: descriptor.commit,
+      PUBLIC_ORIGIN: descriptor.publicOrigin,
+      DEPLOYMENT_ENVIRONMENT: descriptor.deploymentEnvironment,
+      CREATED_AT: descriptor.createdAt,
+      MIGRATIONS_HASH: descriptor.migrationsHash,
+      CI_RUN_REF: descriptor.ciRunRef,
+      DESCRIPTOR_SHA256: digest,
+      ...(name === TEST_CONTENT_IMAGE ? {} : checkout()),
+      ...args,
+    },
+  })
+  const targets = Object.entries(images).map(([name, tag]) => [name, target(name, tag)] as const)
+  return {
+    definition: { target: Object.fromEntries(targets) },
+    reads: [ROOT, ...folders],
+  }
+}
+
 // Builds targets of the versioned Dockerfile with a fixture descriptor, by target and tag; the
 // descriptor file is restored/removed after the build. Only the target with test content takes the
-// context of its files, and none does without `testContent`. `descriptorText` gives them the descriptor
+// contexts of its files, each one only when it is given. `descriptorText` gives them the descriptor
 // of other images, so that all of them say the same release.
 export const buildReleaseImages = (
   images: Record<string, string>,
-  { testContent, descriptorText: given }: { testContent?: string; descriptorText?: string } = {}
+  { descriptorText: given, ...options }: BakeOptions & { descriptorText?: string } = {}
 ): void => {
   const temporary = sandbox("descriptor")
   const descriptorPath = join(temporary, "release-descriptor.json")
@@ -190,35 +250,13 @@ export const buildReleaseImages = (
     } else writeFileSync(descriptorPath, given)
     const { descriptor, text: descriptorText, digest } = readReleaseDescriptor(descriptorPath)
     writeFileSync(buildDescriptorPath, descriptorText)
-    // One build of all targets, so that they share the common stages and run side by side.
-    const target = (name: string, tag: string) => ({
-      context: ROOT,
-      dockerfile: join(ROOT, "docker/Dockerfile"),
-      target: name,
-      tags: [tag],
-      ...(name === TEST_CONTENT_IMAGE && testContent
-        ? { contexts: { "web-test-content": testContent } }
-        : {}),
-      args: {
-        SERVICE_VERSION: descriptor.version,
-        SERVICE_COMMIT_SHA: descriptor.commit,
-        PUBLIC_ORIGIN: descriptor.publicOrigin,
-        DEPLOYMENT_ENVIRONMENT: descriptor.deploymentEnvironment,
-        CREATED_AT: descriptor.createdAt,
-        MIGRATIONS_HASH: descriptor.migrationsHash,
-        CI_RUN_REF: descriptor.ciRunRef,
-        DESCRIPTOR_SHA256: digest,
-        // The target with test content has no use for it, and Docker would warn.
-        ...(name === TEST_CONTENT_IMAGE ? {} : { WEB_CONTENT_SHA256: checkoutContentSha256(ROOT) }),
-      },
-    })
-    const targets = Object.entries(images).map(([name, tag]) => [name, target(name, tag)] as const)
+    const { definition, reads } = bakeRequest(images, { descriptor, digest }, options)
     const bakeFile = join(temporary, "docker-bake.json")
-    writeFileSync(bakeFile, JSON.stringify({ target: Object.fromEntries(targets) }))
+    writeFileSync(bakeFile, JSON.stringify(definition))
     docker(
       [
-        ...["buildx", "bake", "--allow", `fs.read=${ROOT}`, "--load", "--file", bakeFile],
-        ...(testContent ? ["--allow", `fs.read=${testContent}`] : []),
+        ...["buildx", "bake", "--load", "--file", bakeFile],
+        ...reads.flatMap((path) => ["--allow", `fs.read=${path}`]),
         ...Object.keys(images),
       ],
       { timeout: 900_000 }

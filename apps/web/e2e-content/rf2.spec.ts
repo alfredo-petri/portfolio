@@ -12,8 +12,10 @@ import { expect, test } from "../e2e/playwright-test"
 import { collectRf2 } from "../measure/collect-rf2"
 import { currentPlan } from "../measure/current-plan"
 import { addedIn, gzipTotal, problemsOf } from "../measure/judge"
-import { publicRf2 } from "../measure/evidence"
-import type { Modes, Rf2Sample, ScriptAddress } from "../measure/samples"
+import { publicPage, publicRf2 } from "../measure/evidence"
+import { readPageState } from "../measure/page-state"
+import type { Scenario } from "../measure/plan"
+import type { Modes, Rf2Capture, Rf2Sample, Rf2Scripts, ScriptAddress } from "../measure/samples"
 import { addressOf } from "../measure/script-names"
 import { runsAs } from "../measure/scripts"
 
@@ -43,14 +45,14 @@ const is = (path: string) => (entry: { readonly address: ScriptAddress }) =>
 const told = (paths: readonly string[]) => paths.map(own).toSorted(bySha256)
 const bySha256 = (left: ScriptAddress, right: ScriptAddress) =>
   String(left.sha256).localeCompare(String(right.sha256))
-const filesOf = ({ external }: Rf2Sample) =>
+const filesOf = ({ external }: Rf2Scripts) =>
   external.map(({ address }) => address).toSorted(bySha256)
-const missingOf = ({ missing }: Rf2Sample) => missing.toSorted(bySha256)
+const missingOf = ({ missing }: Rf2Scripts) => missing.toSorted(bySha256)
 /** How many times the page itself ran a file, by any of its addresses. */
-const timesOf = (sample: Rf2Sample, path: string) =>
+const timesOf = (sample: Rf2Scripts, path: string) =>
   runsOf(sample, path).reduce((total, { classic, module }) => total + classic + module, 0)
 /** What the page itself ran of a file, for each address that the file had there. */
-const runsOf = ({ documents }: Rf2Sample, path: string): Modes[] =>
+const runsOf = ({ documents }: Rf2Scripts, path: string): Modes[] =>
   documents
     .filter(({ frame }) => frame === null)
     .flatMap(({ files }) => files)
@@ -60,6 +62,15 @@ const [CLASSIC, MODULE]: [Modes, Modes] = [
   { classic: 1, module: 0 },
   { classic: 0, module: 1 },
 ]
+
+/**
+ * What the judge takes: the page as it leaves the measurement. The scripts stay as they were read, also the
+ * ones that evidence.ts would refuse, because the judge has to refuse them too.
+ */
+const evidenceOf = (sample: Rf2Capture, scenario: Scenario, origin: string): Rf2Sample => ({
+  ...sample,
+  page: sample.page && publicPage(sample.page, scenario, `${origin}/`),
+})
 
 const page = (body: string) =>
   `<!doctype html><html lang="en"><body><main><h1>Page</h1></main>${body}</body></html>`
@@ -160,7 +171,10 @@ test("refuses a script that runs only in one of the images, whatever its type", 
       bases: { static: "", real: real.origin, test: test.origin },
       builds: { static: "", real: "", test: "" },
       rf1: [],
-      rf2: [real.sample, test.sample],
+      rf2: [
+        evidenceOf(real.sample, scenario, real.origin),
+        evidenceOf(test.sample, scenario, test.origin),
+      ],
       rum: [],
     }).filter((problem) => /only in|budget/.test(problem))
   }
@@ -395,7 +409,10 @@ test("counts a script that the page adds while it starts, even if it leaves at o
       bases: { static: "", real: real.origin, test: other.origin },
       builds: { static: "", real: "", test: "" },
       rf1: [],
-      rf2: [real.sample, other.sample],
+      rf2: [
+        evidenceOf(real.sample, scenario, real.origin),
+        evidenceOf(other.sample, scenario, other.origin),
+      ],
       rum: [],
     }).filter((problem) => /only in|budget/.test(problem))
   }
@@ -558,13 +575,15 @@ const compare = async (
     measure("real home en light", sides[0], 0),
     measure("test home en light", sides[1], 1),
   ])
-  const judge = (samples: readonly Rf2Sample[]) =>
+  const judge = (samples: readonly Rf2Capture[]) =>
     problemsOf({
       plan: { rf1: [], rf2, absences: [] },
       bases: { static: "", real: real.origin, test: other.origin },
       builds: { static: "", real: "", test: "" },
       rf1: [],
-      rf2: samples,
+      rf2: samples.map((sample) =>
+        evidenceOf(sample, scenario, sample.id.startsWith("real ") ? real.origin : other.origin)
+      ),
       rum: [],
     })
   const every = judge([real.sample, other.sample])
@@ -2348,7 +2367,7 @@ test("does not guess which of two files with the same code ran", async ({ browse
       "/fresh-end.js": { turns: [turns, turns] },
     })
   }
-  const endsOf = ({ external }: Rf2Sample) => external.filter(is("/fresh-end.js"))
+  const endsOf = ({ external }: Rf2Scripts) => external.filter(is("/fresh-end.js"))
   const marked = `\uFEFF${TOLD}`
   const accent = `${TOLD} /*é*/`
   const [utf, latin] = ["utf-8", "windows-1252"].map((charset) => (text: string) => ({
@@ -2392,7 +2411,7 @@ test("does not guess which of two files with the same code ran", async ({ browse
     }
     // If a collector had chosen any of them, in both images and without a word, the judge still asks.
     for (const from of ["/a.js", "/b.js"]) {
-      const chosen = samples.map((sample): Rf2Sample => {
+      const chosen = samples.map((sample): Rf2Capture => {
         const end = endsOf(sample).find((one) => one.from.some((address) => is(from)({ address })))
         const [page, ...frames] = sample.documents
         if (!end || !page) throw new Error("no file")
@@ -2619,4 +2638,32 @@ test("knows the way of each document, and not only the one that it says", async 
     }
     expect(JSON.stringify([samples, every])).not.toMatch(/frame-|mod\.js/)
   }
+})
+
+// The texts of these pages are invented, so a failure may write them.
+test("tells a heading only when the browser shows all that it was built with", async ({
+  browser,
+}) => {
+  // A page of its own, which has no address: nothing here opens the image.
+  const page = await browser.newPage()
+  const headings = async (inside: string, style = "") => {
+    await page.setContent(
+      `<!doctype html><html lang="en"><head><title>x</title><style>${style}</style></head><body><main><h1>${inside}</h1></main></body></html>`
+    )
+    return (await page.evaluate(readPageState)).headings
+  }
+  // Only the spaces that HTML puts together are another way to show the same text.
+  expect(await headings(" Invented  <b>big</b>\n heading ")).toEqual([" Invented  big\n heading "])
+  for (const [inside, style] of [
+    ["invented heading", "h1 { text-transform: uppercase }"],
+    ["invented heading", "h1 { text-transform: capitalize }"],
+    ["Invented<i> more</i>", "i { display: none }"],
+    ["Invented<i> more</i>", "i { visibility: hidden }"],
+    ["Invented<i> more</i>", "i { opacity: 0 }"],
+  ] as const) {
+    expect(await headings(inside), `${inside} without a style`).not.toContain(null)
+    expect(await headings(inside, style), style).toEqual([null])
+  }
+  expect(await headings("Invented", "h1 { display: none }")).toEqual([])
+  await page.close()
 })

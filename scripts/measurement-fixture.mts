@@ -6,10 +6,9 @@ import { join } from "node:path"
 import { gzipSync } from "node:zlib"
 
 import { currentPlan } from "../apps/web/measure/current-plan.ts"
-import { METHOD } from "../apps/web/measure/evidence.ts"
+import { METHOD, type PageEvidence } from "../apps/web/measure/evidence.ts"
 import { addressOf } from "../apps/web/measure/script-names.ts"
 import { routeForPath } from "../apps/web/src/rum/contract.ts"
-import type { PageState } from "../apps/web/measure/page-state.ts"
 import { rumScenarios, RUNS, type Scenario, type Surface } from "../apps/web/measure/plan.ts"
 import {
   type MeasurementPart,
@@ -42,7 +41,7 @@ const digest = (fill: string) => `sha256:${fill.repeat(64)}`
 
 const IMAGES = `1.2.3+${"d".repeat(40)}`
 
-const pageOf = ({ surface, path, theme, expected }: Scenario, build: string): PageState => ({
+const pageOf = ({ surface, path, theme, expected }: Scenario, build: string): PageEvidence => ({
   url: BASES[surface] + path,
   status: 200,
   redirects: 0,
@@ -51,6 +50,7 @@ const pageOf = ({ surface, path, theme, expected }: Scenario, build: string): Pa
   description: expected.description,
   canonical: expected.canonical,
   headings: [expected.heading],
+  body: expected.body,
   theme,
   islands: expected.islands.map((name) => ({ name, hydrated: true })),
   contentSource: expected.contentSource,
@@ -69,7 +69,7 @@ export const goodParts = (
   const buildOf = (surface: Surface) =>
     surface === "static" ? staticBuild(producer.commit) : IMAGES
   const part = (surface: Surface, subject: Subject): MeasurementPart => ({
-    version: 12,
+    version: 13,
     subject,
     producer: { ...producer, attempt: attempts[surface] ?? producer.attempt },
     base: BASES[surface],

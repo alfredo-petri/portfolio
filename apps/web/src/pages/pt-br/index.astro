@@ -1,8 +1,11 @@
 ---
 import HomeContent from "@/components/HomeContent.astro"
 import BaseLayout from "@/layouts/BaseLayout.astro"
+import { seo } from "@/site/seo-files"
+
+const { heading, title, description } = seo["pt-BR"].home
 ---
 
-<BaseLayout locale="pt-BR" routeId="home">
-  <HomeContent locale="pt-BR" />
+<BaseLayout locale="pt-BR" routeId="home" title={title} description={description}>
+  <HomeContent heading={heading} />
 </BaseLayout>

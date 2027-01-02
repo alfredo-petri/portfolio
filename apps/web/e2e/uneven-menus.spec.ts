@@ -14,10 +14,11 @@ import {
 } from "./fixtures"
 import { expect, test } from "./playwright-test"
 import {
+  BUILD_HOOK_TIMEOUT_MS,
   buildNodeWeb,
   installOriginProxy,
   ORIGIN,
-  type StartedProcess,
+  startTogether,
   startWebProcess,
   tempSocket,
 } from "./rum-harness"
@@ -26,25 +27,36 @@ import {
  * No published page exists in a single language yet. This builds a disposable copy of the web with an
  * English About page and serves it with the real server on a socket, so the release has no new route.
  */
-let root: string
-let temp: ReturnType<typeof tempSocket>
-let web: StartedProcess | undefined
+const startUnevenSite = () =>
+  startTogether(async (defer) => {
+    // The build goes below the copy, so it leaves with it.
+    const root = mkdtempSync(join(tmpdir(), "web-uneven-"))
+    defer(() => rmSync(root, { recursive: true, force: true }))
+    const { socket, cleanup } = tempSocket("web-uneven-socket-")
+    defer(cleanup)
+    const app = copyApp(join(root, "copy"), biography(["en"]))
+    addAboutPage(app)
+    const build = await buildNodeWeb(app)
+    const web = await startWebProcess({ mode: "production", socket, build })
+    defer(web.stop)
+    return { socket }
+  })
+
+let site: Awaited<ReturnType<typeof startUnevenSite>> | undefined
 
 test.beforeAll(async () => {
-  root = mkdtempSync(join(tmpdir(), "web-uneven-"))
-  temp = tempSocket("web-uneven-socket-")
-  const app = copyApp(join(root, "copy"), biography(["en"]))
-  addAboutPage(app)
-  web = await startWebProcess({ mode: "production", socket: temp.socket, build: buildNodeWeb(app) })
+  test.setTimeout(BUILD_HOOK_TIMEOUT_MS)
+  site = await startUnevenSite()
 })
 
 test.afterAll(async () => {
-  await web?.stop()
-  temp.cleanup()
-  rmSync(root, { recursive: true, force: true })
+  await site?.close()
 })
 
-test.beforeEach(({ context }) => installOriginProxy(context, { webSocket: temp.socket, posts: [] }))
+test.beforeEach(async ({ context }) => {
+  if (!site) throw new Error("the site with uneven menus is not available")
+  await installOriginProxy(context, { webSocket: site.socket, posts: [] })
+})
 
 const ABOUT: FocusStop = ["link", "About"]
 /** The menus differ, and only what comes after the language link and the theme switch changes. */
