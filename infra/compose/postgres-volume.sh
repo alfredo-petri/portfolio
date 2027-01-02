@@ -1,12 +1,15 @@
 #!/bin/sh
-# Checks the database volume before portfolio.service starts and, after it, that only the product
-# container mounts it. release-images.sh gives it the volume and the image of the project that it starts:
-#   postgres-volume.sh before <docker> <context> <volume> <image>
-#   postgres-volume.sh after <docker> <context> <volume>
-# Refuses without changing the database: a name that is not one of a Portfolio database, a
-# volume that does not exist, one that another container uses and one without a PostgreSQL 18 database
-# that the server can read. PostgreSQL would create an empty database in the last case.
-# Only Docker decides, as in release-images.sh: a tool that failed would look like an empty list.
+# Checks the database volume before portfolio.service starts, and tells which containers mount it. Only reads:
+# start-guard.py gives it the volume of the project that it starts, and does by itself what changes something,
+# the look inside the volume and the stops after the start, because each request has its own limit there.
+#   postgres-volume.sh before <docker> <context> <volume>
+#   postgres-volume.sh all|running <docker> <context> <volume>
+# The first one refuses a name that is not one of a Portfolio database, a volume that does not exist and one
+# that another container uses. The others give a line for each container, all of them or only the running ones:
+# its whole identifier and whether it is the `product` or an `other`. They fail without a word when the list
+# did not come whole.
+# Only Docker decides, as in release-images.sh: a tool that failed would look like an empty list. What it
+# says is never shown, nor the name of a container, which is free text: only a checked identifier is.
 set -euf
 export LC_ALL=C
 newline='
@@ -22,35 +25,46 @@ refuse() {
 }
 dk() { "$docker" --context "$context" "$@"; }
 
-LIST='{{.ID}}|{{.Names}}|{{.Label "com.docker.compose.project"}}/{{.Label "com.docker.compose.service"}}/{{.Label "com.docker.compose.oneoff"}}'
-list_volume() {
-  dk ps --all --filter "volume=$volume" --format "$LIST"
-}
-running_volume() {
-  dk ps --filter "volume=$volume" --format "$LIST"
+# Docker itself compares the labels, which are free text, and says only one of two words. The identifier is
+# the whole one: Docker looks for a name before the start of an identifier, so a short one could be the name
+# of a container that is not on the volume.
+LIST='{{.ID}} {{if and (eq (.Label "com.docker.compose.project") "portfolio") (eq (.Label "com.docker.compose.service") "postgres") (eq (.Label "com.docker.compose.oneoff") "False")}}product{{else}}other{{end}}'
+# Asks for the containers of the volume, all of them or only the running ones, and divides them. Fails when
+# the list did not come whole. The dot keeps its last line breaks, so that an empty line is not no line.
+take() {
+  list=
+  case $1 in
+    all) list=$(dk ps --all --no-trunc --filter "volume=$volume" --format "$LIST" 2>/dev/null && printf .) ;;
+    running) list=$(dk ps --no-trunc --filter "volume=$volume" --format "$LIST" 2>/dev/null && printf .) ;;
+  esac || return 1
+  divide "${list%.}"
 }
 
-# Divides the containers of the volume: the one that Compose keeps for the product, and the others.
+# Looks at each container of the volume, and keeps the ones that are not the one that Compose has for the
+# product. One line that is not of a container makes the whole list no list, so nothing in it reaches a command
+# or a message.
 divide() {
-  count=0
-  expected_id=
   others=
-  names=
+  [ -n "$1" ] || return 0
+  case $newline${1%"$newline"}$newline in
+    *"$newline$newline"*) return 1 ;;
+  esac
   IFS=$newline
-  for container in $1; do
+  # shellcheck disable=SC2086
+  set -- $1
+  unset IFS
+  for container; do
+    id=${container%% *}
+    case $id in
+      *[!0-9a-f]*) return 1 ;;
+    esac
+    [ "${#id}" -eq 64 ] || return 1
     case $container in
-      *'|portfolio/postgres/False')
-        count=$((count + 1))
-        expected_id=${container%%|*}
-        ;;
-      *)
-        others="$others${container%%|*}$newline"
-        name=${container#*|}
-        names="$names${name%%|*} "
-        ;;
+      "$id product") ;;
+      "$id other") others="$others${others:+ }$id" ;;
+      *) return 1 ;;
     esac
   done
-  unset IFS
 }
 
 check_name() {
@@ -68,63 +82,24 @@ check_name() {
 
 precheck() {
   check_name
-  volumes=$(dk volume ls --quiet) || refuse "Docker did not list the volumes"
+  volumes=$(dk volume ls --quiet 2>/dev/null) || refuse "Docker did not list the volumes"
   case $newline$volumes$newline in
     *"$newline$volume$newline"*) ;;
     *) refuse "$volume does not exist, and an empty database is never created in its place" ;;
   esac
 
   # Two servers on the same files corrupt them, and each one only sees its own processes.
-  users=$(list_volume) || refuse "Docker did not list the containers"
-  divide "$users"
-  [ -z "$others" ] || refuse "$volume is also used by a container to remove first: $names"
-
-  dk run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-    --user postgres --entrypoint grep \
-    --mount "type=volume,src=$volume,dst=/var/lib/postgresql,readonly,volume-nocopy" \
-    "$image" -qx 18 /var/lib/postgresql/18/docker/PG_VERSION || refuse \
-    "$volume has no PostgreSQL 18 database that the server can read"
+  take all || refuse "Docker did not list the containers"
+  [ -z "$others" ] || refuse "$volume is also used by a container to remove first: $others"
 }
 
-postcheck() {
-  # A container that appeared between the check and the start may mount the same files. Compose owns
-  # only portfolio/postgres; stop any other container on the volume and fail the unit.
-  containers=$(list_volume) || refuse "Docker did not list the containers"
-  divide "$containers"
-  [ "$count" -eq 1 ] || refuse "expected one portfolio/postgres container on $volume, found $count"
-  [ -n "$others" ] || return 0
-  # The second list replaces these.
-  expected=$expected_id
-  foreign=$names
-  failed=0
-  for id in $others; do
-    dk stop "$id" >/dev/null 2>&1 || failed=1
-  done
-  still=
-  if running=$(running_volume); then
-    divide "$running"
-    still=$others
-  else
-    failed=1
-  fi
-  if [ "$failed" -ne 0 ] || [ -n "$still" ]; then
-    dk stop "$expected" >/dev/null 2>&1 || true
-    # Only the list after it says whether the database stopped.
-    outcome="the stop of the expected container was not confirmed, so PostgreSQL may still be running"
-    if running=$(running_volume); then
-      divide "$running"
-      [ "$count" -ne 0 ] || outcome="the expected container was stopped too"
-    fi
-    refuse "could not stop the unexpected container(s) on $volume; $outcome"
-  fi
-  refuse "unexpected container(s) mount $volume and were stopped: $foreign"
+tell() {
+  take "$mode" || exit 1
+  [ "${#list}" -le 1 ] || printf '%s' "${list%.}"
 }
 
 case $mode/$# in
-  before/5)
-    image=$5
-    precheck
-    ;;
-  after/4) postcheck ;;
-  *) refuse "usage: before <docker> <context> <volume> <image> | after <docker> <context> <volume>" ;;
+  before/4) precheck ;;
+  all/4 | running/4) tell ;;
+  *) refuse "usage: before|all|running <docker> <context> <volume>" ;;
 esac

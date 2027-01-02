@@ -509,6 +509,34 @@ exit $?
     TIMEOUT
   )
 
+  // Some systems have a program with this name. Without the word of the client, a mistake would give it the
+  // project on its input and the arguments of the job.
+  it.each([undefined, 0])(
+    "has no compose that a job without its client could run (tools: %s)",
+    async (tools) => {
+      const host = createHost()
+      try {
+        const { stdout, status } = await runScript(
+          host,
+          [
+            // The real one never runs here, whatever happens.
+            '[ "$(type -P compose)" = "$RUNBOOK_ROOT/bin/compose" ] || exit 3',
+            // What it leaves of the input is all of it, and it says nothing of its arguments.
+            'printf "%s\\n" "the input" | { compose run "an argument" 2>&1 || echo "refused $?"; cat; }',
+            "exit 0",
+          ].join("\n"),
+          { failTool: tools }
+        )
+        expect([status, stdout.trim().split("\n")]).toEqual([
+          0,
+          ["bash: compose: command not found", "refused 127", "the input"],
+        ])
+      } finally {
+        dropHost(host)
+      }
+    }
+  )
+
   // Calls itself until the level that it gets, and never more than 40: it ends with or without a limit.
   const nested = async (levels: 20 | 40, tools?: number) => {
     const host = createHost()
@@ -537,43 +565,105 @@ exit $?
   )
 
   it(
-    "tells by what it runs a compose that calls itself",
+    "tells by what it runs a job that calls itself",
     async () => {
       // Before any mistake that has no end of its own.
       expect(await nested(40)).toEqual(REFUSED)
-      const label = 'compose: without the word: «dk» compose "${options[@]}" "$@"'
+      const label =
+        'run_job: without the word: printf \'%s\' "$PROJECT" | «dk» compose --project-name "$STACK" --project-directory /opt/portfolio  --env-file /dev/null -f - --profile jobs run -T --rm --no-deps "$1"'
       const [job, ...others] = jobsOf(guide, rehearsal).filter((one) => one.label === label)
       expect([job?.class, others]).toEqual(["harmful", []])
       const [step] = job!.scenarios
       expect(step).toEqual({ cycle: CYCLES[0], id: "final export" })
+      // Without that word, the command is not the name of a function any more. Without its stand-in, this stops
+      // here, before a program of the machine could get the project.
+      const host = createHost()
+      const isSafe = existsSync(join(host.root, "bin/compose"))
+      dropHost(host)
+      expect(isSafe).toBe(true)
+      const unknown = await runScenario(rehearsal, step!, job!.change)
+      expect(unknown).not.toContain(UNFINISHED)
+      expect(unknown).toContain("bash: compose: command not found")
+      expect(unknown).toContainEqual(expect.stringMatching(/^call 4: undefined, not /))
+
+      // No mistake of one word makes a function of the guide call itself without an end. This one is written
+      // here, in the same place, so the limit still has a proof in the middle of a block.
+      const right = scriptOf(textOf(readRunbook(guide).sh[0]!))
+      const script = right.replace(/\| dk compose .* --no-deps "\$1"$/m, () => '| run_job "$1"')
+      expect(script).not.toBe(right)
+      const change = { script }
       const options = String.raw`docker compose --project-name \S+ [^"]* --profile jobs`
 
-      // The third command of its own fails, after the two that every block asks first, so both texts end
-      // by themselves: it is the export, and never a second validation of the files.
+      // The third command of its own fails, after the two that every block asks first: it is the export,
+      // which the mistake never gets to. The project was read, so nothing but the limit ends it.
       const third = {
         ...{ id: "the third command fails", after: "close the stack", step: step!.id },
         ...{ host: [{ mark: "fail-at", value: "5" }], succeeds: false },
-        calls: new RegExp(`^${options} run --rm --no-deps erasure-export$`),
+        calls: new RegExp(`^${options} run -T --rm --no-deps erasure-export$`),
       }
+      const limit = "run_job: maximum function nesting level exceeded (20)"
       expect(await rehearsal.check({}, third.step, third)).toEqual([])
-      expect(await rehearsal.check(job!.change, third.step, third)).toEqual([
+      expect(await rehearsal.check(change, third.step, third)).toEqual([
+        expect.stringContaining(limit),
         `does not call ${third.calls}`,
       ])
 
       // The pair of the sweep, which only the limit ends. The message of bash is not enough.
       expect(await runScenario(rehearsal, step!)).toEqual([])
-      const found = await runScenario(rehearsal, step!, job!.change)
+      const found = await runScenario(rehearsal, step!, change)
       expect(found).not.toContain(UNFINISHED)
       expect(found).toContainEqual(expect.stringMatching(/^exit 1: /))
-      expect(found.find((text) => text.startsWith("call "))).toMatch(
-        new RegExp(
-          `^call 4: \\{"call":"${options} config --quiet"\\}, not \\{"call":"${options} run --rm --no-deps erasure-export"\\}$`
-        )
-      )
-      const [verdict] = await runMutants(rehearsal, [{ ...job!, scenarios: [step!] }])
+      expect(found.filter((text) => text.startsWith("call "))).toEqual([
+        expect.stringMatching(
+          new RegExp(
+            `^call 4: undefined, not \\{"call":"${options} run -T --rm --no-deps erasure-export"\\}$`
+          )
+        ),
+      ])
+      const [verdict] = await runMutants(rehearsal, [{ ...job!, change, scenarios: [step!] }])
       expect(evidenceOf(verdict!, "sweep", { index: 1, total: 1 })).toMatch(
         / pairs=1\/1 repeated=0 deadline=no witness=step\/1\/5$/
       )
+    },
+    TIMEOUT
+  )
+
+  // portfolio.env may change after the block asked which volume is active. What counts is the project that
+  // the guard captured, and the job gets that one. The whole block runs, with only that write in it.
+  it(
+    "exports only from a captured project that is on the origin",
+    async () => {
+      const step = "final export"
+      const right = readRunbook(guide).sh[blockOf(step)]!
+      const ASKED = "before_switch\n"
+      const CHECKED = 'stack_uses "$OLD"\n'
+      const writesAfter = (line: string, volume: string): string => {
+        const write = `echo "PORTFOLIO_POSTGRES_VOLUME=${volume}" > "$RUNBOOK_ROOT/etc/portfolio.env"\n`
+        const block = right.replace(line, () => `${line}${write}`)
+        expect(block).not.toBe(right)
+        return block
+      }
+      const refused: Hazard = {
+        ...{ id: "another volume", after: "close the stack", step, host: [], succeeds: false },
+        ...{ prints: "o Compose não usa o volume", without: EFFECT },
+        calls: /^release-images\.sh project /,
+      }
+      for (const cycle of CYCLES) {
+        const check = (block: string, hazard?: Hazard): Promise<string[]> =>
+          rehearsal.check({ block }, step, hazard, cycle)
+        // Every call of the step is compared: one reading, and one run with the bytes of that reading.
+        expect(await check(writesAfter(ASKED, "$OLD"))).toEqual([])
+        expect(await check(writesAfter(CHECKED, "$NEW"))).toEqual([])
+        for (const volume of ["$NEW", "portfolio-restored-other"]) {
+          const block = writesAfter(ASKED, volume)
+          expect(await check(block, refused)).toEqual([])
+          const unchecked = block.replace(CHECKED, "")
+          expect(unchecked).not.toBe(block)
+          expect(await check(unchecked, refused)).toContainEqual(
+            expect.stringMatching(/^calls docker compose .* run -T --rm --no-deps erasure-export$/)
+          )
+        }
+      }
     },
     TIMEOUT
   )
@@ -777,7 +867,7 @@ exit $?
         "/bin/sh",
         [
           ...[join(repo, "infra/compose/postgres-volume.sh"), "before"],
-          ...["/nonexistent/docker", "default", name, "image"],
+          ...["/nonexistent/docker", "default", name],
         ],
         { encoding: "utf8", env: { PATH: "/nonexistent" }, timeout: 5_000 }
       )

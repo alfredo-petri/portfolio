@@ -500,15 +500,20 @@ export const EXCUSES: readonly Excuse[] = [
       'remove_new: after the next: 0-network) dk network rm "$NEW" ;; ↓ 0-volume) remove_volume "$NEW" ;;',
       'remove_new: after the next: 0-volume) remove_volume "$NEW" ;; ↓ 1-*) echo "$1 $NEW não existe" ;;',
       'seal_origin: after the next: before_switch || return 1 ↓ [ "$LOST" = no ] || return 0',
+      // The export goes away, the trace stops and the Docker is known before the guard is asked.
+      "read_project: after the next: set +ax ↓ export -n answer PROJECT PROJECT_VOLUME",
+      'read_project: after the next: export -n answer PROJECT PROJECT_VOLUME ↓ [ -z "$PROJECT" ] || return 0',
+      'read_project: after the next: [ -z "$PROJECT" ] || return 0 ↓ docker_known || return 1',
+      // The name of the job is no secret, and the trace stops before the project is there.
+      'run_job: after the next: set +ax ↓ [ "$#" = 1 ] && { [ "${1:-}" = erasure-export ] || [ "${1:-}" = backup ] || [ "${1:-}" = local-backup ]; } || refuse "só a exportação final e os dois backups rodam por aqui" || return 1',
     ],
   },
   {
     ...{ why: "what follows refuses for the same reason", proof: "survival" },
     labels: [
-      // Compose goes on only after a silent answer, and whoever called it finds nothing.
-      'compose: return 0 for: { compose_refused "$said"; «return 1»; }',
-      'compose_refused: return 0 for: { refuse "o Compose não entende ${BASH_REMATCH[1]}, perto da linha ${BASH_REMATCH[2]}: confira nomes e aspas"; «return 1»; }',
-      'compose_refused: return 0 for: refuse "um arquivo de /etc/portfolio tem um valor com \\$, que o Compose trocaria: use aspas simples" || «return 1»',
+      // Without a Docker, dk refuses too, and without a project there is no volume to compare.
+      "read_project: return 0 for: docker_known || «return 1»",
+      "stack_uses: without the word: read_project «||» return 1",
       // The stack does not start on a volume that is still closed.
       "unseal_origin: return 0 for: sealed_here && mode=$(cut -d ' ' -f 1 \"$SEAL\") || «return 1»",
       // Without KEYS, the mount cannot be asked either.
@@ -530,7 +535,6 @@ export const EXCUSES: readonly Excuse[] = [
       'new_instance: after the next: [ -n "$created" ] || refuse "o Docker não disse quando criou $NEW" || return 1 ↓ echo "$secret $created $fixed"',
       // The volume of someone else is never equal to an empty name.
       'mine: after the next: [ -n "$any" ] || return 1 ↓ [ "$any" = "$own" ] || { refuse "$1 $NEW não é desta restauração"; return 2; }',
-      "stack_uses: without the word: active=$(active_volume) «&&» config=$(compose config) || return 1",
       // The origin that was not closed is found by origin_closed, in the same block.
       'seal_origin: return 0 for: echo "$mode $secret" > "$SEAL" && sync "$SEAL" "$ORIGIN_ROOT" || «return 1»',
     ],
@@ -585,8 +589,10 @@ export const EXCUSES: readonly Excuse[] = [
       // None of them has a backslash.
       'origin_gone: without the word: read «-r» _ disk at <<<"$at"',
       `loss_plan: without the word: IFS=$' \\t\\n' read «-r» host _ at <<<"$at"`,
-      // The message is the only one with these words.
-      "compose_refused: without the word: ! [[ $1 =~ «^failed\\» to\\ read\\ (/etc/portfolio/[a-z0-9-]+\\.env):\\ line\\ ([0-9]+): ]] ||",
+      // No program runs while the answer has the project (restoration-project.test.mts looks at the text).
+      "read_project: without the word: export -n «answer» PROJECT PROJECT_VOLUME",
+      // Nobody reads it before read_project sets it.
+      "values: without: PROJECT_VOLUME=",
     ],
   },
 ]

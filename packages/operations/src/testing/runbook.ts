@@ -87,11 +87,12 @@ const HOST_PATHS = {
   "/etc/portfolio": "$RUNBOOK_ROOT/etc",
   "/dev/disk/by-uuid": "$RUNBOOK_ROOT/disks",
   "/var/lib/portfolio/erasures": "$RUNBOOK_ROOT/host-erasures",
+  "/opt/portfolio/infra/compose/release-images.sh": "$RUNBOOK_ROOT/release-images.sh",
 }
 
-// Stands for Docker, systemd and the mounts, and writes down every call. It keeps the state that the
-// guide depends on: volumes, networks and containers with their label, the mode and the files of each
-// volume, and the unit. Like the real ones, Docker accepts to create a volume that exists and creates
+// Stands for Docker, systemd, the mounts and the guard of the project, and writes down every call. It
+// keeps the state that the guide depends on: volumes, networks and containers with their label, the mode
+// and the files of each volume, and the unit. Like the real ones, Docker accepts to create a volume that exists and creates
 // the ones that a container names, and systemd only sees a change of the unit files after it reads
 // them again, refuses to mask over a file, and only starts a stack whose volume it accepts.
 // Docker tells when it created a volume in seconds. Here, every volume that the guide creates is of the
@@ -114,23 +115,31 @@ if [ "$name" = stat ]; then
   fi
   [ "$2" = %m ] || exec /usr/bin/stat "$@"
 fi
+# Nothing of the project may get to a program by its environment.
+[ -z "\${answer:+x}\${PROJECT:+x}\${PROJECT_VOLUME:+x}" ] || echo "$name: SENTINEL in the environment" >&2
+# Compose reads its project before anything else, also when it fails.
+[ -n "$AGAIN" ] || { project=; [[ $line != *" compose "*" -f - "* ]] || IFS= read -r -d '' project || :; }
 [ -n "$AGAIN" ] || { printf '%s\\0' "$name" "$@"; printf '\\1'
   previous=
   for arg in "$@"; do
     [ "$previous" != --env-file ] || { [ ! -r "$arg" ] || printf '%s\\n' "$(<"$arg")"; }
     previous=$arg
-  done; printf '\\2'; } >> "$root/calls"
+  done
+  # The volume of the project that came on the input, by the name that it has in portfolio.env.
+  [ -z "$project" ] || { volume=\${project##*  name: }; echo "PORTFOLIO_POSTGRES_VOLUME=\${volume%%$'\\n'*}"; }
+  printf '\\2'; } >> "$root/calls"
 has() { [ -e "$state/$1" ]; }
 get() { printf '%s\\n' "$(<"$state/$1")"; }
 # The call that a test makes fail, by its position in the block: before it does anything, or after it
 # did all of it and gave the right answer.
 if [ -z "$AGAIN" ] && has fail-at; then
   left=$(($(<"$state/fail-at") - 1)); echo "$left" > "$state/fail-at"
-  [ "$left" != 0 ] || { ! has fail-late || AGAIN=yes "$0" "$@"; echo "$name: failed on purpose" >&2; exit 1; }
+  [ "$left" != 0 ] || { ! has fail-late || AGAIN=yes project=$project "$0" "$@"; echo "$name: failed on purpose" >&2; exit 1; }
 fi
 filter() { [[ $line =~ $1([^\\ ]+) ]] && printf %s "\${BASH_REMATCH[1]}"; }
-active() { local v; ! has ignores-volume || { echo portfolio_postgres-data; return; }; v=$(grep -s ^PORTFOLIO_POSTGRES_VOLUME= "$root/etc/portfolio.env"); v=\${v#*=}
+named() { local v; v=$(grep -s ^PORTFOLIO_POSTGRES_VOLUME= "$root/etc/portfolio.env"); v=\${v#*=}
   echo "\${v:-portfolio_postgres-data}"; }
+active() { if has ignores-volume; then echo portfolio_postgres-data; else named; fi; }
 reload() { if [ -L "$unit" ]; then echo masked; elif [ -f "$unit" ]; then echo loaded
   else echo not-found; fi > "$state/unit"; }
 volume() { # volume <name> [label]: a new one, with an empty root
@@ -158,16 +167,35 @@ case $name in
     said=$(cat)
     if ! has other-plan && [[ $said =~ ^[0-9a-f-]{36}$'\\n' && $said == *$'\\n'*$'\\n'*$'\\n'* ]]; then echo "0123456789ab0000  -"
     else echo "ffffffffffff0000  -"; fi ;;
+  release-images.sh)
+    # The guard of the project. The real one gives nothing when it refuses. This one gives all of it by the
+    # descriptor 9 and only then refuses, in the words of the real one, so a guide that uses or shows a refused
+    # answer is seen. With leaks, Compose warned; with the other two, it failed.
+    volume=$(active); ! has other-config || volume=portfolio-other
+    project="name: portfolio
+services:
+  backup:
+    environment:
+      TOKEN: 'SENTINEL %s'
+volumes:
+  postgres-data:
+    name: $volume
+
+"
+    ! has only-volume || project=$'\\n'
+    printf %s "$project" > "$state/project"
+    printf '%s\\n%s' "$volume" "$project" >&9 || exit 1
+    why=
+    if has leaks-and-fails; then why="the Compose file did not render: a line of an environment file is not valid: portfolio.env, line 3"
+    elif has leaks-otherwise; then why="the Compose file did not render: its message is not shown, because it may repeat a secret"
+    elif has leaks; then why="Compose warned about the configuration, and nothing goes on with a warning: a variable is missing, or a value has a \\$ outside single quotes"
+    elif [ "$volume" != "$(named)" ]; then why="the volume of the project is not the one that portfolio.env names"; fi
+    [ -z "$why" ] || { echo "release images: $why" >&2; exit 1; } ;;
   "docker compose")
-    # What the real one says of a file that it does not accept repeats the line, also when it goes on.
-    if has leaks-and-fails; then
-      echo "failed to read $root/etc/portfolio.env: line 3: unexpected character \"!\" in variable name \"!TOKEN=SENTINEL\"" >&2; exit 1
-    fi
-    if has leaks-otherwise; then echo 'Invalid template: "SENTINEL"' >&2; exit 1; fi
-    ! has leaks || echo 'level=warning msg="The \"SENTINEL\" variable is not set. Defaulting to a blank string."' >&2
+    # A job has the project that the guard gave, to the last byte.
+    IFS= read -r -d '' given 2>/dev/null < "$state/project" || :
+    [ -n "$project" ] && [ "$project" = "$given" ] || { echo "not the project of the guard" >&2; exit 1; }
     case $line in
-      *" config --quiet "*) ;;
-      *" config "*) if has other-config; then echo "    name: other"; else echo "    name: $(active)"; fi ;;
       *" run "*" backup "*) if has daily-occupied; then echo "external backup verified: 20261226T030000Z-old"; fi ;;
       *" run "*"local-backup"*) if has daily-occupied; then echo "local backup completed: 20261227T012000Z-new"; fi ;;
     esac ;;
@@ -309,7 +337,13 @@ const STUBBED = [
   "mount",
   "umount",
   "chown",
+  // Not a command of the host: only the file that stands for the guard calls it.
+  "release-images.sh",
 ]
+// In the place of the guard. As in the host, it cannot run by itself.
+const GUARD = `#!/bin/sh
+exec "$RUNBOOK_ROOT/bin/release-images.sh" "$@"
+`
 
 // The tools that read and write files, only for the scenarios about the disk: each one writes down its
 // use, and one of them may fail. What grep did not find is 1, so its failure is 2.
@@ -353,6 +387,12 @@ exec /usr/bin/tail "$@"
 // so at once, in its own words.
 const YES = `#!/usr/bin/env bash
 echo "bash: yes: command not found" >&2
+exit 127
+`
+// Some systems have a program with this name, and a job that lost the word of its client would give it the
+// project. This host has none either: it reads nothing, and says nothing of what it was given.
+const COMPOSE = `#!/usr/bin/env bash
+echo "bash: compose: command not found" >&2
 exit 127
 `
 
@@ -428,8 +468,10 @@ export const createHost = (): Host => {
   for (const [name, text] of STUBBED.map((name) => [name, STUB] as const)) {
     writeFileSync(join(root, "bin", name!), text!, { mode: 0o700 })
   }
+  writeFileSync(join(root, "release-images.sh"), GUARD, { mode: 0o600 })
   writeFileSync(join(root, "bin/tail"), TAIL, { mode: 0o700 })
   writeFileSync(join(root, "bin/yes"), YES, { mode: 0o700 })
+  writeFileSync(join(root, "bin/compose"), COMPOSE, { mode: 0o700 })
   for (const name of ["backup-manifest.json", "database.dump.age", "baseline.json.age"]) {
     writeFileSync(join(root, LOCAL_BACKUP, name), `${name}\n`, { mode: 0o644 })
   }
@@ -1430,7 +1472,7 @@ export const inspectNames = (runbook: Runbook): string[] => {
     const started = /\/release-images\.sh up .* -- (.+)$/.exec(command)?.[1] ?? "nothing"
     if (started !== SERVICES.join(" ")) problems.push(`${key} of the unit starts ${started}`)
   }
-  for (const service of [...SERVICES, "erasure-export"]) {
+  for (const service of [...SERVICES, "erasure-export", "backup", "local-backup"]) {
     if (!new RegExp(`^  ${service}:$`, "m").test(compose)) problems.push(`no service ${service}`)
   }
   const image = /^PG_IMAGE='(.+)'$/m.exec(text)?.[1] ?? "missing"

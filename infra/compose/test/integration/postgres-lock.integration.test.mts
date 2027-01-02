@@ -12,7 +12,25 @@ import { cleanEnv, docker, dockerContext, uniqueName, waitFor } from "../helpers
 const POSTGRES_IMAGE =
   "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
 const LOCK_SOURCE = resolve(import.meta.dirname, "../../postgres-lock.sh")
-const VOLUME_SCRIPT = resolve(import.meta.dirname, "../../postgres-volume.sh")
+const GUARD = resolve(import.meta.dirname, "../../start-guard.py")
+// The protection of the volume after a start, by itself: no record, and no start before it.
+const PROTECTION = `
+import importlib.util, sys
+path, context, volume = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("guard", path)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+with module.Supervisor() as guard:
+    start = module.Start(guard, None, [])
+    start.engine, start.volume = ["docker", "--context", context], volume
+    guard.emitted = True
+    sys.exit(start.protect(0))
+`
+const protect = (volume: string) =>
+  spawnSync("/usr/bin/python3", ["-I", "-B", "-c", PROTECTION, GUARD, dockerContext(), volume], {
+    encoding: "utf8",
+    env: cleanEnv(),
+  })
 const PASSWORD = "lock-test-password"
 const MOUNT = `type=bind,src=${LOCK_SOURCE},dst=/usr/local/libexec/portfolio/postgres-lock.sh,readonly`
 
@@ -147,11 +165,7 @@ describe("exclusive lock of the PostgreSQL volume (T41/T44)", { timeout: 600_000
         "300",
       ])
     }
-    const after = () =>
-      spawnSync("sh", [VOLUME_SCRIPT, "after", "docker", dockerContext(), volume], {
-        encoding: "utf8",
-        env: cleanEnv(),
-      })
+    const after = () => protect(volume)
     const running = (name: string): string =>
       docker(["inspect", "--format", "{{.State.Running}}", name]).stdout.trim()
     try {
@@ -163,16 +177,71 @@ describe("exclusive lock of the PostgreSQL volume (T41/T44)", { timeout: 600_000
       ])
       assert.equal(after().status, 0, "only the expected container mounts the volume")
       run(intruder, [])
+      const id = docker(["inspect", "--format", "{{.Id}}", intruder]).stdout.trim()
       const refused = after()
       assert.equal(refused.status, 1)
-      assert.match(
-        refused.stderr,
-        new RegExp(`unexpected container\\(s\\) mount ${volume} and were stopped: ${intruder}`)
-      )
+      const told = `postgres volume: unexpected container(s) mount ${volume} and were stopped: ${id}\n`
+      assert.ok(refused.stderr === told, "it tells only the whole identifier of the intruder")
       assert.equal(running(intruder), "false", "the intruder is stopped")
       assert.equal(running(expected), "true", "the expected container keeps serving")
     } finally {
       for (const name of containers) docker(["rm", "--force", name], { allowFailure: true })
+      docker(["volume", "rm", "--force", volume], { allowFailure: true })
+    }
+  })
+
+  it("stops only a container of the volume, whatever name or labels another one has", () => {
+    const volume = uniqueName("pg-identity")
+    const names: string[] = []
+    const run = (name: string, compose: readonly string[] = [], onVolume = true): string => {
+      names.push(name)
+      const [project, service, oneoff] = compose
+      const labels = Object.entries({ project, service, oneoff }).flatMap(([label, value]) =>
+        value === undefined ? [] : ["--label", `com.docker.compose.${label}=${value}`]
+      )
+      return docker([
+        ...["run", "--detach", "--init", "--name", name, "--network", "none"],
+        ...["--entrypoint", "sleep", ...labels],
+        ...(onVolume ? ["--volume", `${volume}:/var/lib/postgresql:ro`] : []),
+        ...[POSTGRES_IMAGE, "300"],
+      ]).stdout.trim()
+    }
+    const after = () => protect(volume)
+    const running = (ids: readonly string[]): string =>
+      ids
+        .map((id) => docker(["inspect", "--format", "{{.State.Running}}", id]).stdout.trim())
+        .join()
+    try {
+      docker(["volume", "create", volume])
+      const product = run(uniqueName("pg-product"), ["portfolio", "postgres", "False"])
+      const witness = run(uniqueName("pg-witness"), [], false)
+      // A label with line breaks that write lines of a list, in the form with labels and in the one of now.
+      const lines = `a/b/c\n${witness.slice(0, 12)}|x\n${witness} other`
+      const posing = run(uniqueName("pg-posing"), [lines, "postgres", "False"])
+      const oneOff = run(uniqueName("pg-one-off"), ["portfolio", "postgres", "True"])
+      const namesake = run(posing.slice(0, 12), [], false)
+
+      const refused = after()
+      assert.equal(refused.status, 1)
+      const told = /^postgres volume: .* were stopped: ([0-9a-f]{64}) ([0-9a-f]{64})\n$/.exec(
+        refused.stderr
+      )
+      const stopped = told?.slice(1).sort().join()
+      assert.ok(stopped === [posing, oneOff].sort().join(), "it tells the two of the volume")
+      assert.equal(running([posing, oneOff]), "false,false", "the two of the volume stop")
+      assert.equal(running([product, witness, namesake]), "true,true,true", "and no other one")
+
+      // Without the one of the product, a line of a label does not make another one the product.
+      docker(["rm", "--force", product, posing, oneOff])
+      const fake = run(uniqueName("pg-fake"), [`a\n${witness} product`, "postgres", "False"])
+      const alone = after()
+      assert.equal(alone.status, 1)
+      const none = `expected one portfolio/postgres container on ${volume}, found 0`
+      const expected = `postgres volume: ${none}, and did not stop the other(s): ${fake}\n`
+      assert.ok(alone.stderr === expected, "it finds none of the product")
+      assert.equal(running([fake, witness, namesake]), "true,true,true", "nothing stops")
+    } finally {
+      for (const name of names) docker(["rm", "--force", name], { allowFailure: true })
       docker(["volume", "rm", "--force", volume], { allowFailure: true })
     }
   })

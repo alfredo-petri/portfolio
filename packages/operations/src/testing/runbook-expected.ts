@@ -95,12 +95,15 @@ const work = (access: "ro" | "rw", ...names: string[]): Record<string, string> =
 const keys = (...names: string[]): Record<string, string> =>
   Object.fromEntries(names.map((name) => [`/keys/${name}`, `KEYS/${name} ro`]))
 
-const compose = (command: string): Step =>
+// The guard reads the files once in each block, by the address that was checked, and gives the project.
+const PROJECT = call(
+  "release-images.sh project docker --host unix:///run/docker.sock compose --project-name portfolio --project-directory /opt/portfolio --env-file etc/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml -- erasure-export backup local-backup"
+)
+// The job has that project on its input, and Compose opens no file of the host.
+const composed = (service: string): Step =>
   call(
-    `docker compose --project-name portfolio --project-directory /opt/portfolio --env-file etc/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml --profile jobs ${command}`
+    `docker compose --project-name portfolio --project-directory /opt/portfolio --env-file /dev/null -f - --profile jobs run -T --rm --no-deps ${service}`
   )
-// It only runs after Compose accepted the files without a word, which could repeat a secret.
-const composed = (command: string): Step[] => [compose("config --quiet"), compose(command)]
 const stopService = (name: string): Step[] => [
   call(`docker ps -aq ${service(name)}`),
   call(`docker stop id-${name}`),
@@ -364,9 +367,9 @@ const stepsOfRunbook = (cycle: Cycle): ExpectedStep[] => {
   const earlier = isFirst ? [] : [FIRST_CYCLE.id]
   // Only of the database that is in service, which is the new one.
   const backup = (name: string): Step[] => [
-    ...composed("config"),
+    PROJECT,
     call(`docker ps -q ${service("postgres")} --filter health=healthy --filter volume=${NEW}`),
-    ...composed(`run --rm --no-deps ${name}`),
+    composed(name),
   ]
   // Which disk and path had the origin when it was reserved.
   const placed = [
@@ -438,7 +441,7 @@ const stepsOfRunbook = (cycle: Cycle): ExpectedStep[] => {
       prints: ["<now>"],
       leaves: { unit: "masked", enabled: "no" },
     },
-    { id: "final export", calls: [reserved, ...composed("run --rm --no-deps erasure-export")] },
+    { id: "final export", calls: [reserved, PROJECT, composed("erasure-export")] },
     {
       id: "close the origin",
       calls: [
@@ -595,7 +598,7 @@ const stepsOfRunbook = (cycle: Cycle): ExpectedStep[] => {
       writes: ["portfolio.env"],
       // The switch is on disk before anything can write to the new database.
       calls: [
-        ...[...mine("volume"), ...composed("config"), reserved],
+        ...[...mine("volume"), PROJECT, reserved],
         ...[call(`docker ps -aq --filter volume=${NEW}`), created],
         ...[call("date -u +%FT%TZ"), ...openStack(NEW)],
       ],
@@ -665,7 +668,7 @@ const stepsOfRunbook = (cycle: Cycle): ExpectedStep[] => {
       after: "load",
       calls: [
         // Once the origin receives data again, the new database lacks the erasures that follow.
-        ...[reserved, ...composed("config"), use.originMode(""), ...use.dropRestored],
+        ...[reserved, PROJECT, use.originMode(""), ...use.dropRestored],
         ...[reserved, use.originMode(""), use.originMode("1777")],
         ...openStack(OLD),
       ],
@@ -799,6 +802,8 @@ const CRASHED = [
 export const EFFECT =
   /^docker (?:stop|rm|start|run|volume (?:create|rm)|network (?:create|rm)|compose .* run)\b|^systemctl (?!show)|^u?mount\b|^chown/
 
+// The guard compares the project with portfolio.env before the script compares it with its own volume.
+const DIVERGES = "the volume of the project is not the one that portfolio.env names"
 const NOT_THIS = "é outro Docker, e não o da reserva"
 const ONLY_BY = "o stack só abre por release"
 const WENT_ON = "the block went on"
@@ -1244,6 +1249,71 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
         host: [{ edit: ["LOST=yes", "LOST=no"] }, { volume: OLD }],
       })
     ),
+    // --- the project of the guard
+    ...(isFirst
+      ? [
+          {
+            id: "the project gets only to the input of the job, whatever the shell of the operator exports or traces",
+            ...{ after: "release", step: "external backup", host: [], succeeds: true },
+            typed: [
+              "backup_restored backup\n",
+              "export answer PROJECT PROJECT_VOLUME\nset -ax\nbackup_restored backup\n[[ $- == *a*x* ]]\nset +ax\n",
+            ] as const,
+            calls:
+              /^docker compose .* --env-file \/dev\/null -f - .* run -T --rm --no-deps backup$/,
+          },
+          // The file changes after the block asked which volume is active. What counts is what was captured.
+          {
+            id: "the final export does not run when portfolio.env names another volume before the capture",
+            ...{ after: "close the stack", step: "final export", ...refused },
+            ...{ host: [], prints: "o Compose não usa o volume" },
+            typed: [
+              "before_switch\n",
+              `before_switch\necho "PORTFOLIO_POSTGRES_VOLUME=${NEW}" > "$RUNBOOK_ROOT/etc/portfolio.env"\n`,
+            ] as const,
+            calls: /^release-images\.sh project /,
+          },
+          // Each block asks for the volume first. The job does not depend on it to read, nor to refuse.
+          {
+            id: "a job reads the project when nothing read it before",
+            ...{ after: "close the stack", step: "final export", host: [], succeeds: true },
+            typed: ['stack_uses "$OLD"\n', ""] as const,
+            calls: /^docker compose .* run -T --rm --no-deps erasure-export$/,
+          },
+          {
+            id: "a job does not run after a refusal of the guard, also where set -e does not stop it",
+            ...{ after: "close the stack", step: "final export", ...refused },
+            ...{ host: [{ mark: "leaks" }], prints: "a value has a $ outside single quotes" },
+            typed: [
+              'stack_uses "$OLD"\nrun_job erasure-export\n',
+              "run_job erasure-export || exit 1\n",
+            ] as const,
+          },
+          // Config would print the project. Neither it nor a case variant of a job may ask for it.
+          {
+            id: "no command but the three jobs gets to the client, nor asks for the project",
+            ...{ after: "close the stack", step: "final export", host: [], succeeds: false },
+            typed: [
+              'stack_uses "$OLD"\nrun_job erasure-export\n',
+              "shopt -s nocasematch\nif run_job BACKUP || run_job backup local-backup; then exit 0; fi\nrun_job config || exit 1\n",
+            ] as const,
+            prints: "só a exportação final e os dois backups rodam por aqui",
+            without: /^(?:docker compose|release-images\.sh) /,
+          },
+          {
+            id: "no job runs with an answer that has only the volume",
+            ...{ after: "close the stack", step: "final export", ...refused },
+            ...{ host: [{ mark: "only-volume" }], prints: "não entregou o volume e o projeto" },
+            typed: ['stack_uses "$OLD"\n', ""] as const,
+          },
+          {
+            id: "the guard is not asked in a block that chose no Docker",
+            ...{ after: "close the stack", step: "final export", host: [], succeeds: false },
+            typed: [`${LOADED}\nbefore_switch\n`, `${LOADED} keys\n`] as const,
+            ...{ prints: "não escolheu um Docker", without: /^(?:docker|release-images\.sh) / },
+          },
+        ]
+      : []),
     // --- what Compose and Docker say may repeat a secret
     ...(
       [
@@ -1256,9 +1326,9 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
     ).flatMap(([after, step, host]): Hazard[] =>
       (
         [
-          ["leaks", "tem um valor com $"],
-          ["leaks-and-fails", "linha 3"],
-          ["leaks-otherwise", "a mensagem dele foi omitida"],
+          ["leaks", "a value has a $ outside single quotes"],
+          ["leaks-and-fails", "portfolio.env, line 3"],
+          ["leaks-otherwise", "its message is not shown"],
         ] as const
       ).map(([mark, prints]) => ({
         id: `"${step}" does not repeat what Compose says of a secret, with ${mark}`,
@@ -1338,7 +1408,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
             : "a signoz.env that cannot be examined is not left out",
         ...{ after: "close the stack", step: "final export", host, succeeds: true },
         calls:
-          /--project-directory \/opt\/portfolio --env-file etc\/portfolio.env .* --env-file etc\/signoz.env --profile jobs run/,
+          /^release-images\.sh project .* --env-file etc\/portfolio\.env .* --env-file etc\/signoz\.env -- /,
       })
     ),
     ...["external backup", "local backup"].map(
@@ -3068,7 +3138,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       id: "the origin stays closed when the stack does not use it",
       ...{ after: "load", step: "back to the origin", succeeds: false },
       ...(isFirst ? { host: [{ mark: "other-config" }] } : { host: [{ mark: "ignores-volume" }] }),
-      ...{ prints: "o Compose não usa o volume", without: /stat -c %a \/origin|systemctl/ },
+      ...{ prints: DIVERGES, without: /stat -c %a \/origin|systemctl/ },
     },
     {
       id: "the origin is not back when the unit fails",
@@ -3113,7 +3183,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       id: "the stack is not released on the volume of the origin",
       ...{ after: "free the new volume", step: "release", succeeds: false },
       host: [{ env: envOf(NEW) }, { mark: "ignores-volume" }],
-      ...{ prints: "o Compose não usa o volume", lacks: "stack no ar", without: /systemctl/ },
+      ...{ prints: DIVERGES, lacks: "stack no ar", without: /systemctl/ },
       ...{ leaves: { unit: "masked" }, files: { "WORK.released": undefined } },
     },
     {

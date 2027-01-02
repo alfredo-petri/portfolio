@@ -113,6 +113,8 @@ describe(
 
     // Each one was excused by a pattern that only looked at the words of the line.
     const refusal = (words: string): string => `portfolio.service ${words}`
+    const ONLY_JOBS =
+      '[ "$#" = 1 ] && { [ "${1:-}" = erasure-export ] || [ "${1:-}" = backup ] || [ "${1:-}" = local-backup ]; } || refuse "só a exportação final e os dois backups rodam por aqui" || return 1'
     it.each<readonly [MutantClass, string]>([
       // A variable that is set later leaks, and the guard sees it.
       ["structural", "exists: without the word: «local» said"],
@@ -129,7 +131,34 @@ describe(
       ],
       [
         "harmful",
-        'compose: without the word: local «options=(--project-name» "$STACK" --project-directory /opt/portfolio',
+        'read_project: without the word: local «options=(--project-name» "$STACK" --project-directory /opt/portfolio',
+      ],
+      // What keeps the project from a trace and from the environment, and gives the options back.
+      ["structural", "read_project: without the word: «local» - answer"],
+      ["harmful", "read_project: without the word: local «-» answer"],
+      ["harmful", "read_project: without: set +ax"],
+      ["harmful", "read_project: without: export -n answer PROJECT PROJECT_VOLUME"],
+      ["equivalent", "read_project: without the word: export -n «answer» PROJECT PROJECT_VOLUME"],
+      ["harmful", "read_project: without the word: export -n answer «PROJECT» PROJECT_VOLUME"],
+      ["harmful", "run_job: without: local -"],
+      ["harmful", "run_job: without: set +ax"],
+      // Only the three jobs get to the client, and a refused one does not ask for the project.
+      ["harmful", `run_job: without: ${ONLY_JOBS}`],
+      ["harmful", `run_job: after the next: ${ONLY_JOBS} ↓ read_project || return 1`],
+      ["harmful", `run_job: backup for: ${ONLY_JOBS.replace("erasure-export", "«$&»")}`],
+      ["harmful", `run_job: return 0 for: ${ONLY_JOBS.replace("return 1", "«$&»")}`],
+      ["structural", `run_job: without the word: ${ONLY_JOBS.replace("|| return", "«||» return")}`],
+      ["equivalent", `run_job: after the next: set +ax ↓ ${ONLY_JOBS}`],
+      // The final export is of the origin that was captured. The job still reads and refuses by itself.
+      ["harmful", '"final export": without: stack_uses "$OLD"'],
+      ["harmful", '"final export": after the next: stack_uses "$OLD" ↓ run_job erasure-export'],
+      ["harmful", '"final export": $NEW for: stack_uses "«$OLD»"'],
+      ["harmful", "run_job: without: read_project || return 1"],
+      ["harmful", "run_job: without the word: read_project «||» return 1"],
+      ["harmful", "run_job: return 0 for: read_project || «return 1»"],
+      [
+        "harmful",
+        'read_project: return 0 for: refuse "a guarda não entregou o volume e o projeto" || «return 1»',
       ],
       // `read` sets them, and whoever calls the function sets its own again.
       ["equivalent", "origin_gone: without the word: local names name «disk» at now"],

@@ -404,7 +404,7 @@ Os arquivos versionados da P3m ficam em [`infra/compose`](../infra/compose), [`i
 - **Redes e firewall:** redes internas por função (`net-api-pg`, `net-worker-pg`, `net-migration-pg`, `net-gateway-collector`, `net-signoz`) usam `internal: true`, `com.docker.network.bridge.gateway_mode_ipv4=isolated`, IPv6 desligado e rótulos `io.portfolio.network.class=internal`/`io.portfolio.network.function`; as redes de saída próprias (`net-egress-api`, `net-egress-alerts`, `net-egress-r2`, `net-egress-heartbeat`) não são `internal: true` e levam `io.portfolio.network.class=egress`/`io.portfolio.network.destination`. Cada rede usa sub-rede fixa `172.30.*` para o firewall versionado [`infra/firewall/portfolio.nft`](../infra/firewall/portfolio.nft), carregado por `portfolio-firewall.service` antes do stack e do Nginx: `output` bloqueia o host para qualquer IP de contêiner; `forward` aceita só o mesmo sub-rede, bloqueia API→SigNoz administrativo e tráfego entre redes de serviço/saída, e restringe cada rede de saída ao seu destino/porta (GitHub OAuth 443, R2 Cloudflare 443, heartbeat configurável 443 e SMTP/relay 25/465/587). O arquivo aplica substituição atômica (`add table inet portfolio` + `delete table inet portfolio` + `table inet portfolio` no mesmo batch), de modo que recarregar remove destinos retirados e não duplica regras; `portfolio-firewall.service` usa `AssertPathExists` (sem `ConditionPathExists`, que pularia a unidade e deixaria o stack subir sem filtro). A validação estática compara as listas exatas e ordenadas das chains `input`/`output`/`forward` (recusando accept antes do drop e `return`), cobre as cinco mutações e o job `compose` executa `nft -c`, carrega/recarrega o ruleset e atravessa pacotes reais em um netns descartável (host↔contêiner negados, mesma sub-rede/GitHub permitidos, cruzada/API-admin/externo negados). O teste de `CONNECT` sem privilégio no host e a coleta de firewall ficam no T44; os conjuntos de GitHub/Cloudflare/Healthchecks e o relay SMTP são atualizados no T0 quando mudarem. **DNS (pré-requisito T0/T44):** o ruleset não cria exceção de DNS e o resolvedor do host precisa ficar em loopback (`systemd-resolved` em `127.0.0.53`). No Docker 28/29 o DNS embutido resolve consultas de contêineres no processo do host, então um resolvedor não-loopback é consultado a partir do host (fora das regras `forward` dos contêineres) e contornaria o allowlist de saída e a política de privacidade; no Docker 27 ou anterior, as consultas de contêiner atravessam `forward` e um resolvedor não-loopback seria bloqueado por lá — uma indisponibilidade de DNS, não um bypass. O T0 verifica a versão do Docker e o resolvedor e o T44 coleta a configuração, bloqueando o corte até tratar DNS não-loopback.
 - **Desenvolvimento (`infra/compose/compose.development.yml`):** PostgreSQL 18 fixado em porta `127.0.0.1` e volume nomeado `postgres-dev-data`, `init` one-shot que provisiona os papéis e aplica `db:migrate`, e serviços `api`, `worker` e `web` no estágio `dev` do Dockerfile com `develop.watch` (sync para `pnpm --watch`/Astro dev); somente API/web publicam portas em loopback e `worker` não publica porta. Credenciais do arquivo são sintéticas e exclusivas de desenvolvimento; subir de novo reutiliza o volume e não recria o schema. Alternativa nativa com pnpm continua suportada.
 - **tmpfiles.d e sockets:** [`infra/tmpfiles.d/portfolio.conf`](../infra/tmpfiles.d/portfolio.conf) (instalado em `/etc/tmpfiles.d/portfolio.conf`) cria `/run/portfolio` `root:root` `0755` e `web`/`api`/`rum` `0750` com os UIDs/GIDs dos serviços; ACL de acesso `g:www-data:--x` (travessia única para o worker do Nginx, mantendo o modo 0750 pela mask `r-x`) e ACL padrão `d:u::rw-,d:g::---,d:o::---,d:g:www-data:rw-,d:m::rw-`. O binário já faz `chmod 0660` após o bind; o teste de tmpfiles prova o modo, as ACLs e a herança no socket com systemd-tmpfiles real. Em rootless, os UIDs/GIDs do host são os mapeados em `/etc/subuid`/`/etc/subgid` declarados no T0 (o arquivo versionado usa a referência rootful 10001/10002/10004). `/run/portfolio/log` e `/var/log/portfolio` pertencem a `www-data` para o sanitizador; `/run/portfolio/signoz-ui` usa o grupo `sudo` como operador padrão no ACL do socket do encaminhador. O arquivo também cria `/var/lib/portfolio` (`root` `0755`), `/var/lib/portfolio/backups` e `/var/lib/portfolio/erasures` (`0700`, `10005:10005`), então o job de retenção conclui numa árvore limpa após apenas `systemd-tmpfiles --create`. `/var/lib/portfolio/restoration` e `/var/lib/portfolio/origins` (`0700`, `root`) guardam o trabalho das restaurações e o estado de cada origem isolada; o operador cria dentro deles um diretório por tentativa, com o dono dos jobs. As chaves em claro não têm diretório versionado, porque ficam em memória sem swap só durante a restauração.
-- **systemd e jobs:** [`portfolio-firewall.service`](../infra/systemd/portfolio-firewall.service) usa `AssertPathExists` do `.nft` e antecede Docker, stack e Nginx. Ele inicia depois de `systemd-tmpfiles-setup.service`, que esvazia `/tmp` no boot enquanto o systemd prepara ali o `/dev` privado da unidade; em paralelo, o firewall falhava e o stack não subia. [`portfolio.service`](../infra/systemd/portfolio.service) sobe só o produto (`up -d --pull never --remove-orphans --wait` com os serviços nomeados), depois de [conferir as imagens](#imagens-antes-de-iniciar-ou-recarregar-p4r), e [`portfolio-telemetry.service`](../infra/systemd/portfolio-telemetry.service) sobe o SigNoz depois, sem que sua falha afete o produto. O drop-in [`nginx.service.d/portfolio.conf`](../infra/systemd/nginx.service.d/portfolio.conf) mantém o Nginx compartilhado independente do stack. [`portfolio-nginx-error-sanitizer.service`](../infra/systemd/portfolio-nginx-error-sanitizer.service) roda o sanitizador como `www-data`; [`portfolio-signoz-ui-forwarder.service`](../infra/systemd/portfolio-signoz-ui-forwarder.service) mantém o encaminhador do socket da UI e acompanha a parada e o início da telemetria.
+- **systemd e jobs:** [`portfolio-firewall.service`](../infra/systemd/portfolio-firewall.service) usa `AssertPathExists` do `.nft` e antecede Docker, stack e Nginx. Ele inicia depois de `systemd-tmpfiles-setup.service`, que esvazia `/tmp` no boot enquanto o systemd prepara ali o `/dev` privado da unidade; em paralelo, o firewall falhava e o stack não subia. [`portfolio.service`](../infra/systemd/portfolio.service) sobe só o produto (`up -d --pull never --remove-orphans` com os serviços nomeados), depois de [conferir as imagens](#imagens-antes-de-iniciar-ou-recarregar-p4r), e a guarda espera os oito serviços ficarem saudáveis, e [`portfolio-telemetry.service`](../infra/systemd/portfolio-telemetry.service) sobe o SigNoz depois, sem que sua falha afete o produto. O drop-in [`nginx.service.d/portfolio.conf`](../infra/systemd/nginx.service.d/portfolio.conf) mantém o Nginx compartilhado independente do stack. [`portfolio-nginx-error-sanitizer.service`](../infra/systemd/portfolio-nginx-error-sanitizer.service) roda o sanitizador como `www-data`; [`portfolio-signoz-ui-forwarder.service`](../infra/systemd/portfolio-signoz-ui-forwarder.service) mantém o encaminhador do socket da UI e acompanha a parada e o início da telemetria.
   - **Timers, todos habilitados:** `portfolio-backup` (backup externo no R2, 03:00 UTC), `portfolio-local-retention` (04:00 UTC), `portfolio-backup-verify` (04:30 UTC), `portfolio-erasure-export` (15 min), `portfolio-heartbeat` (5 min) e `portfolio-alerting` (1 min). Nenhum tem `Requires=portfolio.service`, então parar o stack não os desliga.
   - **Jobs:** os serviços one-shot usam `Requisite=portfolio.service` + `After=portfolio.service`, sem `Requires`/`Wants`/`BindsTo`: com o stack parado, falham sem iniciá-lo. Eles rodam em contêiner (`docker compose ... --profile jobs run --rm --no-deps <job>`), nunca com Node no host. `backup`, `backup-verify` e `erasure-export` passam por `evaluator.py run <job> --`, que registra o resultado usado pelos alertas e pelo heartbeat. `config-upload` é executado pelo operador a cada mudança de configuração ou segredo. A avaliação dos alertas é a exceção: roda no host em Python, para funcionar com o Docker ou o SigNoz parados ([observabilidade](observabilidade.md#quem-avalia-cada-alerta)).
   - **Imagem de operações:** os jobs usam o alvo derivado `runtime-operations` do `docker/Dockerfile`, quinta imagem `operations` do descritor/manifesto/OCI/SBOM/varredura, promovida para `PORTFOLIO_OPERATIONS_IMAGE`. Ela carrega os CLIs de `@portfolio/operations` e `pg_dump`/`pg_restore` do PostgreSQL 18 de `postgres:18-bookworm@sha256:...`, sem montar código do host. O `backup` produz manifesto assinado verificável; o `local-retention` grava em `/var/lib/portfolio/backups` só pela rede `net-migration-pg`, com o `PostgresClock` (D-059).
@@ -414,6 +414,8 @@ Os arquivos versionados da P3m ficam em [`infra/compose`](../infra/compose), [`i
 | --- | --- |
 | `infra/compose/compose.production.yml` | `/opt/portfolio/infra/compose/compose.production.yml` |
 | `infra/compose/release-images.sh` | `/opt/portfolio/infra/compose/release-images.sh` |
+| `infra/compose/start-guard.py` | `/opt/portfolio/infra/compose/start-guard.py` |
+| `infra/compose/frozen-config.py` | `/opt/portfolio/infra/compose/frozen-config.py` |
 | `infra/compose/postgres-volume.sh` | `/opt/portfolio/infra/compose/postgres-volume.sh` |
 | `infra/compose/postgres-lock.sh` | `/opt/portfolio/infra/compose/postgres-lock.sh` |
 | `infra/compose/signoz-ui-forwarder.mjs` | `/opt/portfolio/infra/compose/signoz-ui-forwarder.mjs` |
@@ -465,14 +467,14 @@ O T44 limpo executa dois reboots reais e coleta `systemctl is-enabled/is-active`
 
 ### Imagens antes de iniciar ou recarregar (P4r)
 
-`portfolio.service` não baixa imagem nenhuma. Em cada `start` e `reload`, um só processo, [`release-images.sh`](../infra/compose/release-images.sh) `up`, faz tudo em ordem e para na primeira recusa. As dos passos 1 a 3 vêm antes de tocar no stack:
+`portfolio.service` não baixa imagem nenhuma. Em cada `start` e `reload`, um só processo, [`release-images.sh`](../infra/compose/release-images.sh) `up`, faz tudo em ordem e para na primeira recusa. Ele entrega a execução a [`start-guard.py`](../infra/compose/start-guard.py), que impõe os prazos e [suspende a próxima partida](#partida-sem-confirmação-b2) quando esta não se confirma. As recusas dos passos 1 a 3 vêm antes de tocar no stack:
 
-1. **Lê a configuração uma vez** (`portfolio.env`, `signoz.env`, o Compose e os `env_file` dos serviços) e guarda o projeto inteiro na memória do processo.
+1. **Lê a configuração uma vez** (`portfolio.env`, o Compose e os `env_file` dos serviços) e guarda o projeto inteiro na memória do processo. `signoz.env` não é lido aqui: a unidade só recebe os valores dele pelo ambiente (abaixo). Ainda neste passo, confere nesse texto que o `postgres` [monta de fato o volume do banco](#volume-ativo-do-postgresql).
 2. Confere as imagens locais dos oito serviços do produto, inclusive `postgres`.
 3. Confere o [volume do banco](#volume-ativo-do-postgresql), com a imagem já conferida.
-4. Sobe **esse mesmo projeto**, com `up -d --pull never`, e depois confere o volume de novo.
+4. Sobe **esse mesmo projeto**, com `up -d --pull never`, espera os oito serviços ficarem saudáveis e depois confere o volume de novo.
 
-As etapas recebem o projeto pela entrada padrão. Mudar um arquivo no meio não altera o que sobe, e nenhum segredo vai a disco, argumento ou log. Antes eram comandos separados da unidade, e o systemd relia os arquivos a cada um: uma imagem podia ser conferida e outra subir. O validador recusa voltar a esse desenho. Toda conferência nova que dependa da configuração entra nesse script, nunca em `ExecStartPre`. SigNoz e jobs não são conferidos, mas continuam no projeto, para seus contêineres não virarem órfãos. A mensagem fica em `journalctl -u portfolio.service`:
+As etapas recebem o projeto pela entrada padrão. Mudar um arquivo depois da leitura não altera o que sobe, e nenhum segredo vai a disco, argumento ou log. Antes eram comandos separados da unidade, e o systemd relia os arquivos a cada um: uma imagem podia ser conferida e outra subir. O validador recusa voltar a esse desenho. Toda conferência nova que dependa da configuração entra nesse script, nunca em `ExecStartPre`. SigNoz e jobs não são conferidos, mas continuam no projeto, para seus contêineres não virarem órfãos. A mensagem fica em `journalctl -u portfolio.service`:
 
 | Recusa (`release images: ...`) | Saída |
 | --- | --- |
@@ -480,37 +482,70 @@ As etapas recebem o projeto pela entrada padrão. Mudar um arquivo no meio não 
 | `... could not be read` | O Docker não respondeu, ou a imagem está danificada: confira `docker info` e baixe de novo |
 | `... has test content (label ...)` ou `... is the image with test content` | A referência aponta para a imagem de teste (CA-40): corrija o digest em `portfolio.env` |
 | `... does not have the digest of its reference` ou `... is not pinned by digest` | Corrija a referência em `portfolio.env` |
+| `... must have a valid name and an exact sha256 digest` | O `prepare` recusou o nome, a tag ou o digest do serviço antes de qualquer acesso ao registry: corrija a referência |
+| `the effective database volume name is invalid: use a Portfolio database volume` | O `prepare` recusou o nome do volume que o `postgres` montaria. Use `portfolio_postgres-data` ou `portfolio-` seguido de 1 a 54 letras minúsculas ASCII, dígitos ou hífens |
+| `... could not be downloaded: check the registry and the pinned image` | Um pull do `prepare` falhou. Confira o acesso ao registry e a existência do digest indicado na configuração. O texto do Docker não aparece |
 | `Compose did not name an image for each service` | Resposta incompleta do Compose: repita; se persistir, confira a versão dele |
-| `the Compose file did not render` | Falta uma variável em `portfolio.env` ou `signoz.env`; a mensagem do Compose vem antes |
+| `the Compose file did not render: ...` | A mensagem diz a categoria: variável ausente ou linha inválida de um arquivo de ambiente, com o nome do arquivo e o número da linha só quando o Compose informa os dois. Um `${` sem fim, por exemplo, vem sem linha, e a mensagem para na categoria: confira os valores com `$`. O texto do Compose não aparece, porque pode repetir um segredo |
+| `<arquivo>, line <n>: Compose would replace the $ there, so use single quotes` | Ponha o valor entre aspas simples, na linha indicada |
+| `Compose did not confirm that it keeps every $ of the environment files` ou `Compose did not prove that it tells when it replaces a $...` | A prova do `$` falhou ou veio incompleta: repita; se persistir, confira a versão do Compose |
+| `the start failed, and containers may have changed: check them before you repeat` | O `up` falhou. O texto do Docker não aparece: veja os contêineres como descrito abaixo. O código de saída é o do `up`, e a conferência do volume roda mesmo que a mensagem não possa ser escrita |
+| `the database of the project does not mount its own volume, whole and alone` ou `the volume that the database mounts is not the one that the project declares` | O Compose instalado não é o versionado: o `postgres` ficaria sobre outro volume, ou com algo a mais no lugar do banco. Reinstale o arquivo; nada foi tocado |
+| `the database volume is not declared external` | O JSON do projeto não declara `external: true` para `postgres-data`. A guarda recusa antes de inspecionar imagens, consultar o registry, sondar o volume ou entregar o projeto |
+| `the project does not have exactly the services of the versioned file` | O Compose instalado tem serviço a mais ou a menos, ou a resposta do cliente veio incompleta. Reinstale o arquivo versionado e repita; se persistir, confira a versão do Compose |
+| `<arquivo> changed while it was read` | O arquivo mudou durante a captura, também quando ele tem outro nome por link. Termine a edição e repita |
+| `the Compose file reads files in a way that is not known` | O Compose instalado não é o versionado, ou usa uma forma que a captura não conhece (abaixo) |
+
+**Como a captura decide** ([`frozen-config.py`](../infra/compose/frozen-config.py), chamado pelo script):
+
+- **Forma do Compose:** o arquivo versionado só pode citar arquivos de ambiente na forma longa atual de `env_file`, com `path` e `required: false`, um por serviço. Recusam **antes** de abrir os arquivos de ambiente: segundo arquivo ou outro campo no mesmo `env_file`, mesmo depois de comentário ou linha vazia; `include`, `extends` e `label_file`; chave entre aspas, explícita (`?`), por alias ou com tag. Acentos e outros caracteres visíveis só valem em comentário de linha inteira; tabulação, retorno de carro, separador de linha do Unicode, BOM e texto que não seja UTF-8 recusam em qualquer lugar. O YAML deixa escrever a mesma chave de vários modos, e um deles faria o Compose abrir o original.
+- **Um só nome por arquivo:** o caminho de `-f`, de cada `--env-file` e de cada `env_file` precisa ser absoluto e canônico. `/./`, `//`, `/../`, barra ou ponto no fim recusam antes de abrir os arquivos de ambiente, assim como citar o próprio Compose entre eles. Essa conferência é só do texto.
+- **Uma captura por arquivo, mesmo com links:** o descritor aberto diz qual é o arquivo (`st_dev` e `st_ino`), antes de qualquer leitura. Se ele já foi lido por outro nome, link simbólico ou físico, valem os bytes da primeira captura, sem ler de novo. Recusa se tamanho, data de modificação ou data de mudança forem outros, ou se o arquivo for o próprio Compose. Os descritores ficam abertos só até o fim da captura, e o cliente não os recebe.
+  - **Limite:** um arquivo trocado por outro entre duas aberturas, como faz um editor que grava e renomeia, é outro arquivo e é lido como tal. A captura não é um instantâneo do conjunto.
+- **Prova do `$`:** quando algum arquivo tem `$` antes de um nome, o Compose lê também cópias marcadas. Terminar bem não basta: essa leitura precisa devolver o mesmo projeto inteiro, a menos dos marcadores. Vazia, parcial ou diferente recusa, e o projeto dela nunca é usado. Antes, um projeto de controle prova que o Compose instalado recusa o marcador. Essa recusa só vale sozinha, em uma linha, e sobre a cópia certa: um aviso ou uma linha em branco ao lado dela recusa tudo, sem mostrar o texto.
+- **Montagem do banco:** o modo `mount` não abre arquivo nenhum. Ele recebe o texto congelado, pede ao Compose o JSON desse mesmo texto e exige nele exatamente os serviços da lista do script, que um teste compara com o arquivo versionado: falta ou sobra recusa, também na partida. Depois, exige uma só montagem em `/var/lib/postgresql`: o volume `postgres-data`, com escrita, sem opção e sem nada no mesmo caminho, acima ou abaixo. Além de tipo, origem e destino, a montagem só pode trazer `volume: {}` e `read_only: false`, com esses valores e tipos exatos. Chave desconhecida recusa mesmo com valor vazio ou `false`, e `volume: []` ou `null` também. `volumes_from`, `configs` e `secrets` no `postgres` recusam até vazios, porque o arquivo versionado não os usa. O nome efetivo lido no JSON precisa ser o que as outras conferências usam. Uma forma nova do Compose recusa, e nunca aprova. Um teste com o cliente real prova a forma de cada versão.
+- **Imagem por serviço:** a mesma leitura JSON que confere a montagem dá as referências de `prepare`, `check`, `up` e `project`, sem confundir as aspas do YAML com parte da referência, inclusive com registry IPv6 e tag. `config --images` continua sendo uma consulta independente: exige uma referência por serviço, também quando vários compartilham a mesma. `project` confere a lista completa. A validação prévia para baixar continua exclusiva de `prepare` e dos oito serviços do produto.
+- **Projeto para a restauração (interno, só para `read_project` do roteiro):** o modo `project` do script não é comando de operação. Ele entrega o volume do banco e o projeto conferido só pelo descritor 9, que precisa ser um pipe anônimo de escrita, separado da entrada e das saídas; arquivo, journal ou saída comum recusam antes de qualquer leitura. O volume do projeto precisa ser o da linha de `portfolio.env` já capturada. Antes da entrega, o Compose lê de novo o próprio texto congelado, com todos os perfis, e precisa nomear a imagem de cada serviço, sem aviso: um corte no meio de uma chave pode ter todos os serviços e o volume, e só essa leitura o recusa. Um corte que ainda forme um projeto válido e completo não é detectável. Um pipe não prova quem está na outra ponta: quem chama guarda a resposta em memória e a descarta inteira se o script falhar.
+- **Ambiente e rastreio:** a primeira linha do script desliga `-a`, `-x` e `-v`, e ele retira a exportação das próprias variáveis que guardam o projeto. Sem isso, uma variável de mesmo nome já exportada levaria os segredos ao ambiente do cliente, e `sh -x` os mostraria no stderr.
+
+**De onde vêm os valores na unidade.** `portfolio.service` passa só `portfolio.env` ao script, por `--env-file`. O systemd lê `portfolio.env` e `signoz.env` por conta própria (`EnvironmentFile`), logo antes do comando, e entrega os valores pelo ambiente, que no Compose prevalece sobre `--env-file`. Três consequências, até o M2 da [spec 004, 8.5](../specs/004-infraestrutura.md#85-guardas-de-partida-imagens-locais-e-entrega-da-restauração) unificar a resolução:
+
+- Se um arquivo mudar entre a leitura do systemd e a do script, vale o valor antigo.
+- A prova do `$` não alcança `signoz.env` na unidade, porque o Compose nunca abre esse arquivo.
+- O preparo abaixo e o roteiro de restauração passam os dois arquivos por `--env-file`. Aprovar ali não prova a mesma configuração que a unidade vai usar.
+
+**Bloqueio de produção.** A unidade com a nova guarda não está liberada para uso em produção antes do M2. Concluir o M2 é pré-condição, não autorização: continuam valendo as restrições da [§8.5](../specs/004-infraestrutura.md#85-guardas-de-partida-imagens-locais-e-entrega-da-restauração). `pronto` confirma apenas o preparo das imagens; não autoriza partida, recarga, primeira instalação nem ativação da unidade.
 
 **Num `reload` recusado antes do `up` (passos 1 a 3), nada muda:** os contêineres seguem os mesmos e a unidade continua ativa.
 
-**Uma falha no passo 4 é outra coisa:** o `up` pode já ter trocado ou parado parte dos contêineres, e a conferência final do volume para o contêiner alheio e, se não conseguir, também o PostgreSQL. **A unidade continua `active` mesmo assim**, porque o `reload` que falha não a derruba. Depois de todo `reload` com erro, leia a mensagem em `journalctl -u portfolio.service`, confira os contêineres com `docker ps -a --filter label=com.docker.compose.project=portfolio` e só então repita ou volte aos digests de retorno.
+**Uma falha no passo 4 é outra coisa:** o `up` pode já ter trocado ou parado parte dos contêineres, e a conferência final do volume, que roda também quando o `up` falha, para o contêiner alheio e, se não conseguir, também o PostgreSQL. **A unidade continua `active` mesmo assim**, porque o `reload` que falha não a derruba. Depois de todo `reload` com erro, leia a mensagem em `journalctl -u portfolio.service`, confira os contêineres com `docker ps -a --filter label=com.docker.compose.project=portfolio`, [reconcilie](#partida-sem-confirmação-b2) e só então repita ou volte aos digests de retorno.
 
 **`restart` também é diferente:** ele para tudo antes de conferir, e uma recusa deixa o produto fora do ar. Prefira `reload`, e só pare ou reinicie depois do preparo.
 
-**Preparo, antes de `start`, `reload`, `stop` ou `restart`** (como root):
+**Preparo em ambiente autorizado, antes de `start`, `reload`, `stop` ou `restart`** (como root):
 
 1. Anote os digests atuais de `portfolio.env`: são os de **retorno**. Não os remova, nem com `docker image prune`, antes de a troca estar validada.
 2. Escreva os digests novos em `portfolio.env`. O stack no ar não muda até o `reload`.
-3. Baixe e confira, com o mesmo comando que a unidade usa:
+3. Rode `prepare` explicitamente. O script valida o projeto e a referência inteira de cada um dos oito serviços antes de acessar o registry. Usa as referências do JSON do projeto capturado, vinculadas aos serviços, e só baixa esses digests no contexto escolhido. Depois do último pull bem-sucedido, confere localmente digest e rótulos de todas elas. É essa conferência que permite `pronto`. Aqui `signoz.env` vai como arquivo, e não pelo ambiente. Mantenha a função `compose` para a [primeira instalação](#volume-ativo-do-postgresql):
 
    ```sh
+   context=default
    services="postgres api-a api-b worker web-a web-b rum-a rum-b"
    compose() {
-     docker --context default compose --project-name portfolio --project-directory /opt/portfolio \
+     docker --context "$context" compose --project-name portfolio --project-directory /opt/portfolio \
        --env-file /etc/portfolio/portfolio.env --env-file /etc/portfolio/signoz.env \
        -f /opt/portfolio/infra/compose/compose.production.yml "$@"
    }
-   compose pull $services
-   sh /opt/portfolio/infra/compose/release-images.sh check docker --context default compose \
+   sh /opt/portfolio/infra/compose/release-images.sh prepare docker --context "$context" compose \
      --project-name portfolio --project-directory /opt/portfolio \
      --env-file /etc/portfolio/portfolio.env --env-file /etc/portfolio/signoz.env \
      -f /opt/portfolio/infra/compose/compose.production.yml -- $services && echo pronto
    ```
 
-   Se a unidade usar outro contexto (`PORTFOLIO_DOCKER_CONTEXT`), troque `default` nos dois. Sem `signoz.env`, retire essa opção.
-4. Só com `pronto`, `systemctl reload portfolio.service`. Para voltar, restaure os digests de retorno e recarregue: as imagens ainda estão no host.
+   Se a unidade usar outro `PORTFOLIO_DOCKER_CONTEXT`, ajuste `context` uma vez. Na primeira instalação, mantenha esse valor e a função `compose` no mesmo shell do preparo. Sem `signoz.env`, retire a opção dos dois comandos.
+4. O `pronto` é uma condição do preparo. Só prossiga para `systemctl reload portfolio.service` quando a recarga estiver autorizada e as demais pré-condições forem cumpridas. A unidade captura e admite as imagens de novo e recusa se uma delas já não estiver no host. Para voltar em ambiente autorizado, restaure os digests de retorno e recarregue, se as imagens ainda estiverem no cache; se faltarem, prepare esses mesmos digests primeiro.
+
+O preparo confere o nome efetivo do volume no projeto capturado antes de inspecionar ou baixar qualquer imagem. O volume ainda pode não existir, como na primeira instalação. O preparo não cria, para ou substitui contêineres, não toca no volume e não limpa o cache. Mesmo com a imagem já local, um erro tardio do pull recusa; pode restar um cache parcial ou com uma imagem que a guarda recusou pelos rótulos. `check`, `up` e `project` nunca baixam.
 
 **Restauração:** este preparo é só da partida, da recarga e da troca de release comuns. Ele não serve ao [roteiro de restauração](#roteiro-de-restauração-e-descarte-da-origem-p3x), que ainda não está disponível para uso em produção: lá, a exportação final roda com as imagens da origem depois da primeira parada, então `portfolio.env` não pode mudar antes dela. O que a restauração exige está em [imagens locais em toda a restauração](#imagens-locais-em-toda-a-restauração).
 
@@ -521,15 +556,31 @@ As etapas recebem o projeto pela entrada padrão. Mudar um arquivo no meio não 
 - **Jobs e telemetria** continuam como estavam.
 - **A CLI de deploy** tem a própria conferência, com a [mesma regra](#cli-de-operação-p3y).
 
+### Partida sem confirmação (B2)
+
+**Implementado na branch, com evidência da CI pendente e fora de produção**, como o resto da guarda. Regras e prazos na [spec 004, 8.5](../specs/004-infraestrutura.md#b2-prazo-de-partida-e-marcador-de-tentativa).
+
+Antes do primeiro pedido que pode mudar algo no Docker, a sonda do volume, `start-guard.py` grava `/var/lib/portfolio/start-guard/attempt.json`. Só o sucesso confirmado o remove. Enquanto ele existir, `start`, `reload`, boot e ativação por outra unidade recusam com `a previous start was not confirmed (attempt <id>, stage <etapa>)`, sem chamar o Docker. `systemctl stop` de uma unidade `active` continua a funcionar; não use `restart`.
+
+Como root, no host:
+
+1. Leia o `attempt` com `/usr/bin/python3 -I -B /opt/portfolio/infra/compose/start-guard.py status`.
+2. Corrija a causa, que está em `journalctl -u portfolio.service`, e confira os contêineres.
+3. Rode o mesmo script com `reconcile <attempt>`. Em `ended`, ele aceita no mesmo boot. Nas outras etapas ainda pode haver um pedido no Docker, e só um novo boot o encerra: o reinício da máquina é planejado, porque afeta os outros projetos.
+4. Peça a partida de novo. `reconcile` não inicia nada.
+
+Um volume sem banco legível já deixa o marcador em `ended`, porque a sonda é um contêiner. Nunca apague o arquivo à mão. Se `status` disser que o marcador não pode ser lido, `reconcile unreadable` o troca por um válido, que espera um novo boot.
+
 ### Volume ativo do PostgreSQL
 
 `PORTFOLIO_POSTGRES_VOLUME`, em `/etc/portfolio/portfolio.env`, diz qual volume tem o banco. Sem a variável, vale `portfolio_postgres-data`. É assim que o stack volta depois de uma restauração, que deixa o banco em um volume novo.
 
-- **O Compose nunca cria nem remove esse volume** (`external: true`). Um nome errado falha, em vez de subir um banco vazio.
+- **O Compose nunca cria nem remove esse volume** (`external: true`). A guarda exige esse booleano no JSON de `postgres-data` em todos os modos; nome e montagem certos, sozinhos, não bastam. Um nome errado falha, em vez de subir um banco vazio.
+- **Declarar o volume não basta:** antes de olhar imagem ou volume, subir ou entregar o projeto à restauração, a guarda exige que o `postgres` monte esse volume, e só ele, em `/var/lib/postgresql`. Sem isso, um Compose que declarasse o volume certo e montasse outro só seria percebido depois da subida. O `signoz-metadata-db` usa o mesmo caminho com o volume dele e não interfere. Que nenhum **outro serviço** monte o volume do banco novo ainda é do M4.
 - **[`postgres-lock.sh`](../infra/compose/postgres-lock.sh) é o entrypoint de todo contêiner PostgreSQL sobre um volume do Portfolio:** o serviço `postgres` do Compose e o contêiner avulso do roteiro de restauração. Antes do servidor, ele toma `flock` exclusivo em `/var/lib/postgresql/.portfolio-database.lock`, grava `container <id>` no arquivo e mantém a trava até o processo terminar; o kernel a solta mesmo em `SIGKILL`, sem limpeza. Quem chega depois sai com `postgres volume: already in use by container <id>`. Um contêiner alheio que não use esse entrypoint não é impedido pela trava. No roteiro de restauração, só [`start_restored`](#5-criar-o-banco-novo) inicia o avulso, com esse mesmo entrypoint.
 
   O arquivo da trava fica no volume depois do descarte da origem, ao lado do diretório `18`. A [conferência final](#10-descartar-a-origem) aceita só esses dois.
-- **[`postgres-volume.sh`](../infra/compose/postgres-volume.sh) roda antes e depois de cada `start` e `reload` de `portfolio.service`,** chamado por [`release-images.sh`](#imagens-antes-de-iniciar-ou-recarregar-p4r) com o volume e a imagem do projeto que sobe. Antes, recusa sem alterar nada e a mensagem fica em `journalctl -u portfolio.service`. Depois, confere de novo que só o contêiner `portfolio/postgres` monta o volume; para e falha com o nome de qualquer outro, e para também o esperado se não conseguir pará-lo. Em um `reload` recusado **antes** do `up`, o banco no ar continua o mesmo; recusado depois, o PostgreSQL pode ter sido trocado ou parado com a unidade ainda `active`:
+- **[`postgres-volume.sh`](../infra/compose/postgres-volume.sh) lista quem usa o volume antes e depois de cada `start` e `reload` de `portfolio.service`,** chamado por [`start-guard.py`](#partida-sem-confirmação-b2), que recebe a execução de `release-images.sh`, com o volume do projeto que sobe. Ele só lê: a busca do banco dentro do volume, que cria um contêiner, e as paradas abaixo são do próprio `start-guard.py`, depois do marcador. Cada parada tem o próprio prazo, e o tempo de parar o banco fica reservado mesmo que um intruso demore. Antes, recusa sem alterar nada e a mensagem fica em `journalctl -u portfolio.service`. Depois, confere de novo que só o contêiner `portfolio/postgres` monta o volume; para e falha com o identificador completo de qualquer outro, e para também o esperado se não conseguir pará-lo. Se o `up` falhou, a mesma conferência só acrescenta o que achar de alheio, e a falha original continua valendo. O texto do Docker e o nome do contêiner nunca aparecem: veja de quem é o identificador com `docker ps -a --filter id=<id>`. O próprio Docker compara os rótulos e responde só o identificador e se o contêiner é o do produto. O identificador é sempre o completo, de 64 dígitos: o Docker procura primeiro por nome, e um curto poderia ser o nome de um contêiner de fora do volume. Uma lista que falha, ou com uma linha fora desse formato, não conta como lista vazia: recusa sem usar nada dela. Em um `reload` recusado **antes** do `up`, o banco no ar continua o mesmo; recusado depois, o PostgreSQL pode ter sido trocado ou parado com a unidade ainda `active`:
 
 | Recusa | Causa |
 | --- | --- |
@@ -537,17 +588,20 @@ As etapas recebem o projeto pela entrada padrão. Mudar um arquivo no meio não 
 | `... does not exist` | Nome errado, ou host novo sem a primeira instalação |
 | `... is also used by a container to remove first` | Outro contêiner monta o volume, mesmo parado. Dois servidores sobre os mesmos arquivos os corrompem, e um não enxerga o outro |
 | `unexpected container(s) mount ... and were stopped` | O contêiner apareceu depois da conferência prévia e foi parado; a unidade falha |
+| `expected one portfolio/postgres container on ..., found <n>` | Não há exatamente um contêiner do produto no volume; a unidade falha. Com `and did not stop the other(s): <ids>`, há também contêiner alheio, que **não** é parado: confira de quem é e remova-o, porque a próxima partida o recusa |
+| `Docker did not list the containers` | O Docker não respondeu, ou a resposta não é uma lista válida. Depois do `up`, nada se sabe do volume: confira com `docker ps -a --filter volume=<volume>` |
 | `could not stop the unexpected container(s) ...` | A parada do contêiner alheio falhou ou não pôde ser confirmada; a unidade falha e manda parar também o PostgreSQL. A mensagem diz se o Docker confirmou essa parada. Com `was not confirmed`, os dois podem estar gravando nos mesmos arquivos: confira com `docker ps --filter volume=<volume>` e pare os dois à mão |
+| `no time was left to stop: <ids>` | Esses contêineres não couberam no prazo da proteção e continuam no volume: o PostgreSQL foi parado em seguida, se possível. Pare-os à mão antes de reconciliar |
 | `... has no PostgreSQL 18 database that the server can read` | Volume vazio, de outra versão, já descartado, ou origem de uma restauração, que fica ilegível de propósito |
 
-**Primeira instalação.** Criar o banco é um passo explícito. Com o firewall do Portfolio carregado e as imagens [baixadas e conferidas](#imagens-antes-de-iniciar-ou-recarregar-p4r), use a função `compose` de lá:
+**Primeira instalação.** A instalação com a nova guarda permanece bloqueada em produção até o M2, que é pré-condição, não autorização. `pronto` não autoriza criar o volume, subir o banco nem ativar a unidade. Em ambiente autorizado, com o firewall do Portfolio carregado e as imagens [baixadas e conferidas](#imagens-antes-de-iniciar-ou-recarregar-p4r), a criação explícita do banco usa a função `compose` do preparo:
 
 ```sh
-docker volume create portfolio_postgres-data
+docker --context "$context" volume create portfolio_postgres-data
 compose up --detach --wait postgres
 ```
 
-Depois provisione os papéis, rode `migration` e só então `systemctl enable --now portfolio.service`.
+Depois provisione os papéis e rode `migration`. Execute `systemctl enable --now portfolio.service` somente quando a ativação estiver autorizada e as pré-condições da §8.5 forem atendidas.
 
 **Depois de uma restauração.** O [roteiro](#roteiro-de-restauração-e-descarte-da-origem-p3x) ainda não está disponível para uso em produção. A unidade não baixa nada: sem a imagem local, não sobe nem o destino, nem a origem de volta. O [passo 8 do roteiro](#8-conferir-e-liberar) remove o contêiner avulso, mantém o volume e muda `portfolio.env`: as imagens e os metadados da release, se forem outros, o volume, `portfolio-restored-<ID>`, e a senha administrativa, que é a do cluster novo e que o healthcheck usa. O banco ativo passa a ser o contêiner `postgres` do Compose, sobre o mesmo volume, e esse volume é a origem da restauração seguinte. Escreva a variável em uma linha só, sem aspas nem espaços: o roteiro recusa outra forma, porque o systemd e o Compose a leriam de modos diferentes. Para voltar à origem antes da liberação, veja [Abandonar a restauração](#abandonar-a-restauração).
 
@@ -741,7 +795,7 @@ Siga na ordem. Cada bloco é um subshell que carrega `~/portfolio-restore.sh` e 
 2. O banco ativo nunca é alvo, mesmo com caminhos ou URLs trocados. `load` só aceita banco vazio; `merge` e `verify`, só o banco que o `load` gravou; o descarte compara o identificador do cluster conectado com o dos dois diretórios.
 3. Nada é declarado descartado sem prova: identidade registrada, remoção iniciada depois da conferência e ausência gravada em disco no mesmo diretório.
 4. Toda dúvida recusa antes de mudar algo, sai com código diferente de zero e diz o que fazer. "Não existe" só vale com a ausência provada: uma consulta ao Docker, ao systemd ou ao disco que falha é dúvida, mesmo que ela tenha respondido antes de falhar.
-5. Segredo e dado pessoal entram só por arquivo `0600`, nunca por argumento, log ou erro. O Compose e o Docker repetem a linha de um arquivo que não entendem, e o Compose repete parte de um valor com `$`: o roteiro confere os arquivos antes e só diz onde está o erro.
+5. Segredo e dado pessoal entram só por arquivo `0600`, nunca por argumento, log ou erro. O Compose e o Docker repetem a linha de um arquivo que não entendem, e o Compose repete parte de um valor com `$`: o roteiro confere os arquivos antes e só diz onde está o erro. Nos da configuração do stack, quem confere é a [guarda da partida](#imagens-antes-de-iniciar-ou-recarregar-p4r), e a recusa começa com `release images:`.
 6. Duas restaurações nunca partilham nem sobrescrevem nada. Tudo deriva de `ID`, que é reservado no passo 1 e não se repete. Volume, rede e contêiner levam um rótulo com o segredo da reserva, e nada sem esse rótulo é reutilizado ou removido.
 7. O selo só sai da origem desta restauração, e só antes da troca, que é gravada antes de o banco novo receber a primeira conexão do stack. A origem de uma restauração já liberada nunca é reaberta, nem com `portfolio.env` apontando para ela.
 8. O host tem uma só restauração vigente, a última que o tomou, na primeira linha de `CURRENT`. Só ela mexe no stack, libera e faz backup. Quem reserva o `ID` toma o host no passo 1, antes de parar as escritas: dali em diante o script da anterior recusa `release` e os dois backups, e só ainda serve para descartar a própria origem. Uma restauração em andamento não perde o host para outra. Se a origem dela sumir, a [declaração da perda](#a-origem-sumiu-no-meio) a destrava.
@@ -802,6 +856,8 @@ MODE=                             # go só quando ainda não há reserva, e load
 FIXED=                            # o que a reserva fixou, só depois de load_choice a conferir inteira
 ENDPOINT=                         # onde o Docker atende, perguntado uma vez por load_choice
 opening=                          # o volume que release ou back_to_origin está abrindo, e mais ninguém
+PROJECT=                          # o projeto do Compose que read_project conferiu; tem segredos
+PROJECT_VOLUME=                   # o volume do banco nesse projeto
 ID=2026-12-25                     # um por restauração, nunca repetido: a-z, 0-9 e -
 OLD=portfolio_postgres-data       # volume da origem: o volume ativo do host
 LOST=no                           # yes só em perda total, em host sem nenhum banco do Portfolio
@@ -1197,23 +1253,30 @@ stop_services() {
     for id in $ids; do dk stop "$id" && dk rm "$id" || return 1; done
   done
 }
-compose() { # o mesmo Compose das unidades, que só roda depois de aceitar os arquivos sem dizer nada
-  local said
+read_project() { # pede à guarda o projeto conferido, uma vez por bloco; a resposta só vale inteira
+  local - answer
+  set +ax # um rastreio ou uma exportação do shell do operador levaria os segredos
+  export -n answer PROJECT PROJECT_VOLUME
+  [ -z "$PROJECT" ] || return 0
+  docker_known || return 1
   local options=(--project-name "$STACK" --project-directory /opt/portfolio
     --env-file /etc/portfolio/portfolio.env
     -f /opt/portfolio/infra/compose/compose.production.yml)
   absent /etc/portfolio/signoz.env || options+=(--env-file /etc/portfolio/signoz.env)
-  options+=(--profile jobs)
-  said=$(dk compose "${options[@]}" config --quiet 2>&1) && [ -z "$said" ] ||
-    { compose_refused "$said"; return 1; }
-  dk compose "${options[@]}" "$@"
+  answer=$({ /bin/sh /opt/portfolio/infra/compose/release-images.sh project docker --host "$ENDPOINT" \
+    compose "${options[@]}" -- erasure-export backup local-backup 9>&1 >/dev/null; } && printf .) || return 1
+  answer=${answer%.}
+  [[ $answer != $'\n'* && $answer == *$'\n'*[![:space:]]* ]] ||
+    refuse "a guarda não entregou o volume e o projeto" || return 1
+  PROJECT_VOLUME=${answer%%$'\n'*} PROJECT=${answer#*$'\n'}
 }
-compose_refused() { # o Compose repete a linha de que reclama, que pode ser um segredo: só dizemos onde
-  ! [[ $1 =~ ^failed\ to\ read\ (/etc/portfolio/[a-z0-9-]+\.env):\ line\ ([0-9]+): ]] ||
-    { refuse "o Compose não entende ${BASH_REMATCH[1]}, perto da linha ${BASH_REMATCH[2]}: confira nomes e aspas"; return 1; }
-  [[ $1 != *'variable is not set'* ]] ||
-    refuse "um arquivo de /etc/portfolio tem um valor com \$, que o Compose trocaria: use aspas simples" || return 1
-  refuse "o Compose recusou os arquivos de /etc/portfolio; a mensagem dele foi omitida, porque pode repetir segredos"
+run_job() { # run_job <serviço>: sobre o projeto conferido, que vai pela entrada; outro comando o imprimiria
+  local -
+  set +ax
+  [ "$#" = 1 ] && { [ "${1:-}" = erasure-export ] || [ "${1:-}" = backup ] || [ "${1:-}" = local-backup ]; } || refuse "só a exportação final e os dois backups rodam por aqui" || return 1
+  read_project || return 1
+  printf '%s' "$PROJECT" | dk compose --project-name "$STACK" --project-directory /opt/portfolio \
+    --env-file /dev/null -f - --profile jobs run -T --rm --no-deps "$1"
 }
 env_ok() { # o Docker também repete a linha que não entende
   local bad state=0
@@ -1243,11 +1306,9 @@ healthy() { # healthy <serviço> [filtros]: o contêiner do Compose que está no
   dk ps -q --filter "label=com.docker.compose.project=$STACK" \
     --filter "label=com.docker.compose.service=$name" --filter health=healthy "$@"
 }
-stack_uses() { # portfolio.env e o Compose apontam para este volume
-  local active config
-  active=$(active_volume) && config=$(compose config) || return 1
-  [ "$active" = "$1" ] && grep -qE "^ +name: $1\$" <<<"$config" ||
-    refuse "o Compose não usa o volume $1: confira portfolio.env"
+stack_uses() { # o banco do projeto conferido está neste volume, que a guarda comparou com portfolio.env
+  read_project || return 1
+  [ "$PROJECT_VOLUME" = "$1" ] || refuse "o Compose não usa o volume $1: confira portfolio.env"
 }
 open_stack() { # open_stack <volume>: desfaz close_stack e sobe o stack; pode repetir. Só dentro das duas funções
   local name up
@@ -1522,7 +1583,7 @@ backup_restored() { # backup_restored <serviço>: só do banco que esta restaura
   stack_uses "$NEW" || return 1
   up=$(healthy postgres --filter "volume=$NEW") && [ -n "$up" ] ||
     refuse "o PostgreSQL não está saudável sobre $NEW" || return 1
-  compose run --rm --no-deps "$1"
+  run_job "$1"
 }
 
 # --- a origem depois da troca
@@ -1641,7 +1702,7 @@ A reserva tem duas partes, uma ao lado da outra. `CHOSEN` é a cópia do manifes
 | `. ~/portfolio-restore.sh keys` | Só o `ID` | Tirar os segredos da memória |
 
 - **Um só Docker.** O bloco pergunta uma vez onde `CTX` atende e usa esse endereço em todos os comandos. Ele precisa ser, letra por letra e com qualquer opção do Bash, o que a reserva guardou, junto da release e junto do lugar da origem. Uma linha repetida, cortada ou com outro texto recusa, e nunca conta como linha que falta; se o contexto mudar no meio, nada muda. O endereço não identifica o servidor: outro Docker no mesmo endereço só é percebido pelo volume de `OLD` e pelo rótulo de `NEW`.
-- **O que não vem da reserva.** A exportação final do passo 2 e os backups depois da liberação rodam pelo Compose, com as imagens de `portfolio.env`. No passo 2, são de propósito as da origem, que ainda é o banco em uso.
+- **O que não vem da reserva.** A exportação final do passo 2 e os backups depois da liberação rodam pelo Compose, com as imagens de `portfolio.env`. No passo 2, são de propósito as da origem, que ainda é o banco em uso. O bloco lê a configuração uma vez, pela guarda, e o job recebe esse mesmo projeto pela entrada: mudar um arquivo depois disso não muda o job. `run_job` só aceita `erasure-export`, `backup` ou `local-backup`, um por vez e sem outro argumento: qualquer outro comando do Compose, como `config`, mostraria o projeto com os segredos, e recusa antes da leitura. Antes de rodar, cada bloco confere o volume do banco **desse projeto**: `OLD` na exportação, `NEW` nos backups. Se `portfolio.env` passou a apontar para outro volume depois das conferências anteriores, o bloco recusa e o job não roda.
 - **O que ainda falta.** `release` **não confere** se o stack que sobe usa as imagens da reserva, e `portfolio.service` também não: ele só [confere as imagens](#imagens-antes-de-iniciar-ou-recarregar-p4r) que `portfolio.env` nomeia. Comparar à mão as linhas da reserva com `/etc/portfolio/portfolio.env`, no passo 8, pode mostrar um engano, mas não substitui a guarda nem libera o uso em produção. São dois marcos, nesta ordem:
 
 | Marco | O que precisa garantir |
@@ -1653,7 +1714,7 @@ Na volta à origem, valem as imagens dela, e nunca as da reserva. Se a origem fo
 
 ##### Imagens locais em toda a restauração
 
-**Requisito aprovado, ainda não implementado.** Hoje, os `dk run` e `compose run` do roteiro podem baixar uma imagem ausente, e nada confere todas elas antes da parada. O requisito vale para todo job da restauração, também os que o operador chama pelo roteiro, antes e depois da troca:
+**Requisito aprovado, ainda não implementado.** Hoje, os `dk run` e os três jobs de `run_job` podem baixar uma imagem ausente, e nada confere todas elas antes da parada. O requisito vale para todo job da restauração, também os que o operador chama pelo roteiro, antes e depois da troca:
 
 - **Sem download automático:** cada job só usa uma imagem que já está no host, conferida antes do primeiro efeito dele. Se faltar uma, a etapa para até o operador recuperar o **mesmo digest**.
 - **Preparo completo antes da primeira parada,** de ida e de volta, sem mudar `portfolio.env`:
@@ -1661,14 +1722,23 @@ Na volta à origem, valem as imagens dela, e nunca as da reserva. Se a origem fo
 | Para quê | Imagens que precisam estar no host |
 | --- | --- |
 | Destino | As cinco da reserva |
-| Contêineres auxiliares e banco novo | A do PostgreSQL, `PG_IMAGE` |
+| Contêineres auxiliares e banco novo | A do PostgreSQL avulso, `PG_IMAGE` |
+| Banco do stack de destino | A do PostgreSQL efetivo do Compose de destino. Pode ter outra referência, não está no manifesto e fica fixada ao ciclo, à parte da release |
 | Exportação final e volta, quando há origem | As dos oito serviços da origem e a de operações dela, que pode não ser a do destino |
 
+  Cada referência é conferida por si, mesmo que duas coincidam. A lista canônica, com a origem de cada imagem, é o item 5 da [spec 004, 8.5](../specs/004-infraestrutura.md#85-guardas-de-partida-imagens-locais-e-entrega-da-restauração).
 - **Perda total com `LOST=yes`:** não há volta a preparar, e o roteiro não pode supor uma.
 - **Recusa segura:** imagem ausente, ilegível ou de outro digest para a etapa antes de mudar unidade, contêiner, volume, permissão ou registro. A mensagem diz que o problema é a imagem e não repete texto dos arquivos de ambiente nem do Compose.
 - **Volta à origem:** a conferência vem antes de apagar o banco novo.
 - **Nova conferência antes de gravar `DONE` e em cada subida,** sobre a configuração que a unidade vai de fato usar. Vale também ao retomar, sem perguntar por `OLD` depois da troca.
 - **Depois da troca:** os backups, o registro da origem, a recuperação da identidade e o descarte seguem a mesma regra.
+
+**Bloqueios que restam, por marco** da [spec 004, 8.5](../specs/004-infraestrutura.md#85-guardas-de-partida-imagens-locais-e-entrega-da-restauração):
+
+| Marco | O que bloqueia hoje |
+| --- | --- |
+| M1c | `erasure-export`, `backup` e `local-backup` ainda podem baixar a imagem. Na exportação, `close_stack` e `stop_services` rodam antes da captura do projeto: uma recusa dela encontra a API e o worker já parados. Faltam, antes de `mask` e `stop`, a captura, a prova das imagens de ida e de volta e o registro da origem; e, em cada uso dos três jobs, nova prova e nenhum download |
+| M3 | Os contêineres avulsos do roteiro (permissão e conferência da origem, banco novo, jobs da reserva, registro e descarte) ainda podem baixar a imagem. Cada um precisa da mesma prova antes do primeiro efeito, sem download |
 
 Os timers periódicos, que rodam fora do ciclo da restauração, não fazem parte deste requisito. Este texto não supre a falta: o que libera o uso em produção são as guardas, com os testes delas, e a prova da entrega.
 
@@ -1714,7 +1784,8 @@ Com a unidade mascarada, os timers do Portfolio falham de propósito até a libe
 set -eu
 . ~/portfolio-restore.sh
 before_switch
-compose run --rm --no-deps erasure-export
+stack_uses "$OLD"
+run_job erasure-export
 )
 ```
 
@@ -2018,7 +2089,7 @@ PORTFOLIO_POSTGRES_VOLUME=portfolio-restored-2026-12-25
 PORTFOLIO_POSTGRES_ADMIN_PASSWORD=<senha administrativa nova>
 ```
 
-**Não disponível para uso em produção.** `release` ainda grava a troca antes de a unidade conferir as imagens. Se faltar uma, a unidade recusa com `DONE` já gravado: o produto fica fora do ar, e não há volta à origem. O comando do [preparo comum](#imagens-antes-de-iniciar-ou-recarregar-p4r) não serve aqui: ele lê também o ambiente do shell, que a unidade não tem, e pode mostrar uma linha com segredo. Falta a [guarda](#imagens-locais-em-toda-a-restauração).
+**Não disponível para uso em produção.** `release` ainda grava a troca antes de a unidade conferir as imagens. Se faltar uma, a unidade recusa com `DONE` já gravado: o produto fica fora do ar, e não há volta à origem. O [preparo comum](#imagens-antes-de-iniciar-ou-recarregar-p4r) omite a saída bruta do Docker e do Compose, mas não substitui a [guarda da restauração](#imagens-locais-em-toda-a-restauração). Até o M2, preparo e unidade ainda podem resolver valores diferentes; conferir as imagens do preparo também não vincula a subida à release da reserva.
 
 Suba o stack. **Daqui não se volta:** a troca é gravada antes de o stack subir, porque a API pode eliminar uma mensagem que a origem ainda tem. Toda execução, também a que retoma, confirma que a troca está em disco antes de subir o stack: sem isso, uma queda poderia apagá-la com o banco novo já em uso. O instante impresso é o dela, e é dele que correm os 7 dias da origem. Repetir o bloco mostra o mesmo instante, que fica em `DONE`.
 
@@ -2031,7 +2102,7 @@ echo "stack no ar com o banco novo"
 )
 ```
 
-Só siga com `stack no ar com o banco novo`: o PostgreSQL está saudável sobre o volume novo, e a API, o worker, a web e o gateway também. Senão, corrija o que a mensagem ou `journalctl -u portfolio.service` disser e repita o bloco. Não copie o journal para fora do host sem ler: uma subida da unidade sem este roteiro pode ter gravado nele o que o Compose diz dos arquivos. Se o banco novo não servir, a saída é outra restauração, com outro `ID`, nunca a origem. Confira também um cookie antigo (`401`) e o login do owner.
+Só siga com `stack no ar com o banco novo`: o PostgreSQL está saudável sobre o volume novo, e a API, o worker, a web e o gateway também. Senão, corrija o que a mensagem ou `journalctl -u portfolio.service` disser e repita o bloco. As mensagens da guarda indicam a categoria da recusa e omitem a saída bruta do cliente. Se o banco novo não servir, a saída é outra restauração, com outro `ID`, nunca a origem. Confira também um cookie antigo (`401`) e o login do owner.
 
 **Faça um backup do banco novo no mesmo dia.** Os dois blocos recusam se esta restauração não for a vigente ou se o PostgreSQL no ar não estiver sobre `NEW`. O backup externo é um por dia UTC. Se o de hoje já existe, ele é do banco antigo, e o job só o confere:
 

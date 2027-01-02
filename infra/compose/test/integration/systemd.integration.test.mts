@@ -8,6 +8,7 @@ import { cpSync } from "node:fs"
 import { join } from "node:path"
 import { describe, it } from "node:test"
 
+import { PRODUCT_SERVICES } from "../../../systemd/validate.mts"
 import { REQUIRED_TMPFILES_DIRECTORIES } from "../../../tmpfiles.d/validate.mts"
 import { ROOT } from "../helpers/compose.mts"
 import { SYSTEMD_FIXTURE as FIXTURE, SystemdMachine } from "../helpers/systemd-machine.mts"
@@ -40,9 +41,12 @@ net.createServer((socket) => {
 }).listen(2525, "127.0.0.1")
 `
 
-// Reports the variable names of each evaluator process to the journal before running it.
+// Reports the variable names of each evaluator process to the journal before running it. Any other
+// program stays silent, because release-images.sh refuses a reading that says something.
 const PYTHON = `#!/bin/sh
-echo "$* | $(env | cut -d= -f1 | sort | tr '\\n' ' ')" >&2
+case "$*" in
+  *evaluator.py*) echo "$* | $(env | cut -d= -f1 | sort | tr '\\n' ' ')" >&2 ;;
+esac
 exec /usr/bin/python3.11 "$@"
 `
 
@@ -168,6 +172,9 @@ test -f ${work}/backup-manifest.json`)
     await t.test("keeps the UI forwarder running after every restart", async () => {
       machine.run("systemctl start portfolio.service")
       await machine.settle()
+      for (const service of PRODUCT_SERVICES) {
+        assert.equal(machine.container(service), "running", service)
+      }
       assert.equal(machine.container(FORWARDER), "running", "the boot starts the forwarder")
       assert.deepEqual(machine.problems(), [])
       for (const unit of ["portfolio-telemetry.service", "portfolio.service"]) {
@@ -191,6 +198,37 @@ test -f ${work}/backup-manifest.json`)
       }
       machine.run("systemctl reload portfolio-firewall.service")
       assert.equal(machine.container("api-a"), "running", "a reload keeps the stack running")
+    })
+
+    await t.test("refuses an omitted image in the JSON before inspection or volume probing", () => {
+      const marker = "/run/docker-stub-missing-image"
+      const log = "/var/log/docker-stub.log"
+      machine.run(`: > ${log}\nprintf 'worker\\n' > ${marker}`)
+      try {
+        const result = machine.run("systemctl reload portfolio.service", true)
+        assert.ok(result.status !== null && result.status !== 0)
+        const calls = machine.run(`cat ${log}`).stdout
+        const commands = calls.split("\n").map((line) => {
+          const { arguments: args } = JSON.parse(line) as { arguments: string[] }
+          assert.ok(args.includes("compose") && args.includes("config"), args.join(" "))
+          return args.slice(args.indexOf("config"))
+        })
+        assert.deepEqual(commands, [
+          ["config"],
+          ["config", "--format", "json"],
+          ["config", "--images", ...PRODUCT_SERVICES],
+        ])
+        assert.match(
+          machine.run("journalctl --no-pager --output cat --unit portfolio.service").stdout,
+          /Compose did not name an image for each service/
+        )
+        assert.equal(machine.run("systemctl is-active portfolio.service").stdout, "active")
+        for (const service of PRODUCT_SERVICES) {
+          assert.equal(machine.container(service), "running", service)
+        }
+      } finally {
+        machine.run(`rm ${marker}`)
+      }
     })
 
     await t.test("gives each alerting process only the variables that it reads", () => {

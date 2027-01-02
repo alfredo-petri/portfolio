@@ -2,6 +2,7 @@
 """Stand-in for the Docker CLI: remembers which Compose services run, as Docker does."""
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -14,6 +15,12 @@ with open("/var/log/docker-stub.log", "a", encoding="utf8") as log:
 
 def image_of(service):
     return f"registry.example.test/{service}@sha256:{'a' * 64}"
+
+
+def service_names(project):
+    section = project.split("\nservices:\n", 1)[1]
+    section = section.split("\nnetworks:\n", 1)[0].split("\nvolumes:\n", 1)[0]
+    return re.findall(r"^  ([a-z][a-z0-9-]*):$", section, re.MULTILINE)
 
 
 def save(service, status):
@@ -37,17 +44,40 @@ if "compose" in arguments:
         for path in ROOT.iterdir():
             path.unlink()
     elif action == "config" and "--images" in options:
-        for name in names:
+        project = service_names(sys.stdin.read())
+        for name in names or project:
             print(image_of(name))
+    elif action == "config" and "json" in options:
+        # The services of the project that this same program rendered.
+        services = {name: {"image": image_of(name)} for name in service_names(sys.stdin.read())}
+        own = {"type": "volume", "source": "postgres-data", "target": "/var/lib/postgresql"}
+        services["postgres"]["volumes"] = [own]
+        missing = Path("/run/docker-stub-missing-image")
+        if missing.is_file():
+            del services[missing.read_text("utf8").strip()]["image"]
+        volumes = {"postgres-data": {"name": "portfolio_postgres-data", "external": True}}
+        print(json.dumps({"services": services, "volumes": volumes}))
     elif action == "config":
-        print("name: portfolio\nvolumes:\n  postgres-data:\n    name: portfolio_postgres-data")
+        # The services of the file that it was given, because a project without one of them is refused.
+        source = arguments[arguments.index("-f") + 1]
+        text = sys.stdin.read() if source == "-" else Path(source).read_text("utf8")
+        print("name: portfolio\nservices:")
+        for name in service_names(text):
+            print(f"  {name}:\n    image: {image_of(name)}")
+        print("volumes:\n  postgres-data:\n    name: portfolio_postgres-data\n    external: true")
 elif "image" in arguments and "inspect" in arguments:
     print(f"digest:{json.dumps(arguments[-1])}\nend")
+elif "context" in arguments and "inspect" in arguments:
+    print("unix:///var/run/docker.sock")
+elif "ps" in arguments and "label=com.docker.compose.project=portfolio" in arguments and "--format" in arguments and arguments[-1] == '{{.Label "com.docker.compose.service"}}':
+    for path in sorted(ROOT.iterdir()):
+        if path.read_text("utf8") == "running" or "health=healthy" not in arguments:
+            print(path.name)
 elif "volume" in arguments:
     print("portfolio_postgres-data")
 elif "ps" in arguments and "volume=portfolio_postgres-data" in arguments:
     if (ROOT / "postgres").exists():
-        print("id-postgres|postgres|portfolio/postgres/False")
+        print(f"{'a' * 64} product")
 elif "ps" in arguments:
     print("\n".join(path.name for path in ROOT.iterdir()))
 elif "inspect" in arguments:
