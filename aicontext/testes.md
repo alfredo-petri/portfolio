@@ -350,6 +350,12 @@ RF1 (Lighthouse) e RF2 (JavaScript) da [spec 005](../specs/005-site-publico.md),
   - `remote-verification-lifecycle.test.ts` usa o cliente S3 real contra um servidor que lista o objeto e responde 404 em GET e HEAD, inclusive em cópias com objetos de datas diferentes.
   - `origin-isolation.test.ts`, `origin-isolation-race.test.ts`, `erasure-destination.test.ts`, `restoration-cases.int.test.ts` e `testing/s3.test.ts` cobrem quarentena interrompida, identidade alterada, auditoria com fragmento, resíduo de envio e prazo vencido durante o PUT.
   - Mutações desta rodada: 39/39 detectadas.
+- Na V1 visual da vitrine, [`scripts/showcase.test.mts`](../scripts/showcase.test.mts) (projeto `tooling`) cobre, com a massa fictícia de [`showcase-fixture.mts`](../scripts/showcase-fixture.mts):
+  - **Controles:** ordem, nomes e terceiro foco do chip; `switch` e Auto ocultos sem JS. O script do `head` roda em `node:vm` com um navegador simulado: Auto, tema oposto, volta a Auto, mudança do sistema, preferência ausente, inválida ou bloqueada e transições suspensas.
+  - **Cenas:** posição e ausência em Sobre, só formas inertes, IDs únicos, referências resolvidas, nenhum endereço externo, cores declaradas para os dois temas, animação só sem movimento reduzido e omissão na impressão.
+  - **Prova adicional no navegador:** [`showcase.spec.ts`](../apps/web/e2e/showcase.spec.ts), no projeto `e2e`, confere no navegador chip, tema, foco, teclado, contraste, axe, cenas, movimento e reflow em 320 px e no equivalente a 200% de zoom, com e sem JS. Roda em celular, tablet e desktop, só na passagem `production` da suíte.
+  - **Alvo isolado:** é a única [exceção de alvo](../specs/005-site-publico.md#8-matriz-de-testes). [`showcase-server.ts`](../apps/web/e2e/showcase-server.ts) gera a vitrine com a massa fictícia e serve só os dez HTML e o CSS, da memória, em porta própria de `127.0.0.1`. Pedido a outra origem é bloqueado e reprova. Ela não testa a imagem de release, o Nginx, a Vercel nem o texto publicado, e não substitui as provas das imagens, que continuam sobre o menu de tema do Astro.
+  - **Limites:** o link de idioma, o `switch` e Auto são medidos contra 44 px; os demais alvos do cabeçalho, contra 24 px, o mínimo da WCAG 2.2 AA. Cada tecla nos controles de tema grava a preferência uma única vez, inclusive em Auto já ativo. Ficam para conferência humana o leitor de tela, o zoom real do navegador, `forced-colors` e a impressão renderizada. A prova sai junto com a vitrine.
 
 ## Contrato de produto
 

@@ -1,34 +1,65 @@
+import { renderScene } from "./scenes.mjs"
+
 const ORIGIN = "https://alfredopetri.dev.br"
 const PAGES = ["home", "about", "experience", "projects", "contact"]
 const LOCALES = ["en", "pt-BR"]
 const OG_LOCALE = { en: "en_US", "pt-BR": "pt_BR" }
 
-// Runs before the stylesheet so a saved theme applies to the first paint.
+// Runs before the stylesheet so a saved theme applies to the first paint. Without `data-theme`, the
+// page follows the system. `data-scripted` shows the controls, which are useless without this script.
 const THEME_SCRIPT = `(() => {
   const root = document.documentElement
-  const apply = (theme) => {
-    if (theme === "light" || theme === "dark") root.dataset.theme = theme
-    else delete root.dataset.theme
+  const system = matchMedia("(prefers-color-scheme: dark)")
+  let mode = "system"
+  const isDark = () => mode === "dark" || (mode === "system" && system.matches)
+  const load = () => {
+    try {
+      const saved = localStorage.getItem("theme")
+      mode = saved === "light" || saved === "dark" ? saved : "system"
+    } catch {}
   }
-  try {
-    apply(localStorage.getItem("theme"))
-  } catch {}
-  document.addEventListener("DOMContentLoaded", () => {
-    const select = document.getElementById("theme")
-    if (!select) return
-    select.value = root.dataset.theme || "system"
-    select.hidden = false
-    select.addEventListener("change", () => {
-      apply(select.value)
-      try {
-        localStorage.setItem("theme", select.value)
-      } catch {}
-    })
+  const sync = () => {
+    document.getElementById("theme")?.setAttribute("aria-checked", String(isDark()))
+    document.getElementById("theme-auto")?.setAttribute("aria-pressed", String(mode === "system"))
+  }
+  const apply = () => {
+    if (mode === "system") delete root.dataset.theme
+    else root.dataset.theme = mode
+    root.style.colorScheme = mode === "system" ? "light dark" : mode
+    sync()
+  }
+  const applyAtOnce = () => {
+    root.dataset.switching = ""
+    apply()
+    void getComputedStyle(root).opacity
+    requestAnimationFrame(() => delete root.dataset.switching)
+  }
+  load()
+  apply()
+  root.dataset.scripted = ""
+  document.addEventListener("DOMContentLoaded", sync)
+  document.addEventListener("click", ({ target }) => {
+    const control = target.closest("#theme, #theme-auto")
+    if (!control) return
+    if (control.id === "theme-auto") mode = "system"
+    else mode = isDark() ? "light" : "dark"
+    applyAtOnce()
+    try {
+      localStorage.setItem("theme", mode)
+    } catch {}
+  })
+  system.addEventListener("change", () => {
+    if (mode === "system") applyAtOnce()
+  })
+  addEventListener("pageshow", ({ persisted }) => {
+    if (!persisted) return
+    load()
+    applyAtOnce()
   })
 })()`
 
 /**
- * @typedef {"nav" | "skip" | "language" | "theme" | "system" | "light" | "dark" | "present" | "results" | "technologies"} UiKey
+ * @typedef {"nav" | "skip" | "language" | "dark" | "auto" | "present" | "results" | "technologies"} UiKey
  */
 
 /** @type {Record<"en" | "pt-BR", Record<UiKey, string>>} */
@@ -36,11 +67,9 @@ const UI = {
   en: {
     nav: "Main",
     skip: "Skip to content",
-    language: "English",
-    theme: "Theme",
-    system: "System",
-    light: "Light",
-    dark: "Dark",
+    language: "Language",
+    dark: "Dark mode",
+    auto: "Auto: use system theme",
     present: "Present",
     results: "Results",
     technologies: "Technologies",
@@ -48,15 +77,18 @@ const UI = {
   "pt-BR": {
     nav: "Principal",
     skip: "Pular para o conteúdo",
-    language: "Português",
-    theme: "Tema",
-    system: "Sistema",
-    light: "Claro",
-    dark: "Escuro",
+    language: "Idioma",
+    dark: "Modo escuro",
+    auto: "Auto: usar o tema do sistema",
     present: "Atual",
     results: "Resultados",
     technologies: "Tecnologias",
   },
+}
+
+const LANGUAGES = {
+  en: { code: "EN", name: "English" },
+  "pt-BR": { code: "PT-BR", name: "Português (Brasil)" },
 }
 
 const ENTITIES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }
@@ -91,8 +123,8 @@ const cta = ({ label, href }) => `<a class="cta" href="${linkHref(href)}">${esc(
 const tags = (items, label) =>
   `<ul class="tags"${label ? ` aria-label="${esc(label)}"` : ""}>${each(items, (item) => `<li>${esc(item)}</li>`)}</ul>`
 
-const hero = (title, lead) =>
-  `<section class="hero"><h1 class="headline">${esc(title)}</h1>${lead ? `<p class="lead">${esc(lead)}</p>` : ""}</section>`
+const hero = (page, title, lead) =>
+  `<section class="hero"><h1 class="headline">${esc(title)}</h1>${lead ? `<p class="lead">${esc(lead)}</p>` : ""}${renderScene(page)}</section>`
 
 const section = (title, body, action = "") =>
   `<section class="section"><div class="section-head"><h2>${esc(title)}</h2>${action}</div>${body}</section>`
@@ -141,7 +173,7 @@ const renderHome = (data, locale) => {
     return `<article class="entry"><h3><a href="${linkHref(href)}">${esc(label)}</a></h3><p>${esc(summary)}</p></article>`
   })}</div>`
   return [
-    hero(profile.headline, profile.introduction),
+    hero("home", profile.headline, profile.introduction),
     section(copy.specialties.title, tags(profile.specialties)),
     projects,
     section(copy.experience.title, timeline),
@@ -152,7 +184,7 @@ const renderHome = (data, locale) => {
 const renderAbout = (data, locale) => {
   const { biography, specialties } = data.profile[locale]
   return [
-    hero(data.pages.about[locale].title),
+    hero("about", data.pages.about[locale].title),
     `<div class="prose">${each(biography, (paragraph) => `<p>${esc(paragraph)}</p>`)}</div>`,
     section(data.pages.home[locale].specialties.title, tags(specialties)),
   ].join("")
@@ -171,11 +203,11 @@ const renderExperience = (data, locale) => {
       `<h3>${ui.technologies}</h3>${tags(technologies)}</article>`,
     ].join("")
   })
-  return `${hero(data.pages.experience[locale].title)}<div class="timeline">${entries}</div>`
+  return `${hero("experience", data.pages.experience[locale].title)}<div class="timeline">${entries}</div>`
 }
 
 const renderProjects = (data, locale) =>
-  hero(data.pages.projects[locale].title) + projectCards(data, locale, "h2")
+  hero("projects", data.pages.projects[locale].title) + projectCards(data, locale, "h2")
 
 const renderContact = (data, locale) => {
   const { title, copy, channelLabels } = data.pages.contact[locale]
@@ -185,7 +217,8 @@ const renderContact = (data, locale) => {
     ({ kind, url }) => `<li><a href="${externalHref(url)}">${esc(channelLabels[kind])}</a></li>`
   )
   return (
-    hero(title) + section(copy.heading, `<p>${esc(copy.body)}</p><ul class="channels">${list}</ul>`)
+    hero("contact", title) +
+    section(copy.heading, `<p>${esc(copy.body)}</p><ul class="channels">${list}</ul>`)
   )
 }
 
@@ -243,9 +276,34 @@ const renderHead = (data, page, locale, { version, preview }) => {
     .join("\n")
 }
 
+const languageChip = (data, page, locale) => {
+  const items = each(LOCALES, (lang) => {
+    const { code, name } = LANGUAGES[lang]
+    if (lang === locale) return `<span aria-current="true">${code}</span>`
+    return `<a href="${internalHref(data.pages[page][lang].route)}" hreflang="${lang}" lang="${lang}" aria-label="${code}: ${name}">${code}</a>`
+  })
+  return `<div class="language" role="group" aria-label="${UI[locale].language}">${items}</div>`
+}
+
+const icon = (name, path) =>
+  `<svg class="${name}" viewBox="0 0 24 24" aria-hidden="true"><path d="${path}"/></svg>`
+
+const SUN = icon(
+  "sun",
+  "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"
+)
+const MOON = icon("moon", "M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z")
+
+const themeControls = (ui) =>
+  [
+    `<div class="theme">`,
+    `<button type="button" id="theme" role="switch" aria-checked="false" aria-label="${ui.dark}"><span class="track"><span class="thumb">${SUN}${MOON}</span></span></button>`,
+    `<button type="button" id="theme-auto" aria-pressed="true" aria-label="${ui.auto}"><span class="check" aria-hidden="true">✓</span>Auto</button>`,
+    `</div>`,
+  ].join("")
+
 const renderHeader = (data, page, locale) => {
   const ui = UI[locale]
-  const other = LOCALES.find((candidate) => candidate !== locale)
   const links = each(PAGES, (id) => {
     const current = id === page ? ' aria-current="page"' : ""
     const { route, title } = data.pages[id][locale]
@@ -254,8 +312,8 @@ const renderHeader = (data, page, locale) => {
   return [
     `<header class="site-header"><div class="wrap bar">`,
     `<a class="brand" href="${internalHref(data.pages.home[locale].route)}">${esc(data.pages.home.jsonLd.name)}</a>`,
-    `<a class="language" href="${internalHref(data.pages[page][other].route)}" hreflang="${other}" lang="${other}">${UI[other].language}</a>`,
-    `<select id="theme" aria-label="${ui.theme}" autocomplete="off" hidden>${each(["system", "light", "dark"], (theme) => `<option value="${theme}">${ui[theme]}</option>`)}</select>`,
+    languageChip(data, page, locale),
+    themeControls(ui),
     `<nav aria-label="${ui.nav}">${links}</nav>`,
     `</div></header>`,
   ].join("\n")
