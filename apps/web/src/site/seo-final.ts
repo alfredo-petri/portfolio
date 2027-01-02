@@ -77,7 +77,8 @@ export const finalSeoCheck = ({ site, texts, digests, common, notFoundTitles, th
     }
     const checkText = (source: string) => {
       for (const { place } of inSitemapLines(source)) found.add(place)
-      const forms = source.includes("\0") ? [source] : readings(source)
+      // NUL ends a text, so no escape goes through it, and each one around it is read.
+      const forms = source.split("\0").flatMap(readings)
       for (const { place, finds } of sought) {
         if (!found.has(place) && forms.some(finds)) found.add(place)
       }

@@ -198,6 +198,19 @@ export const writtenTexts = (): { readonly said: string; readonly planted: Plant
   }))
 }
 
+/** The same escapes on each side of a NUL, which ends a text and not the reading of the ones around it. */
+export const textsBesideNul = (): ReturnType<typeof writtenTexts> => {
+  const comment = `<p>a</p><!-- ${SPELLED.replace("é", "&#233;")} -->`
+  const texts: ReturnType<typeof writtenTexts> = [
+    ...writtenTexts(),
+    { said: SPELLED, planted: { name: "a comment with an escape", kind: "html", text: comment } },
+  ]
+  return texts.flatMap(({ said, planted: { name, kind, text } }) => [
+    { said, planted: { name: `${name}, before a NUL`, kind, text: `${text}\0a` } },
+    { said, planted: { name: `${name}, after a NUL`, kind, text: `a\0${text}` } },
+  ])
+}
+
 /** Base64 outside of any URL, which only the reader of the images opens: as it is, and with escapes in it. */
 export const looseTexts = (): Planted[] => {
   const loose = base64(SPELLED)

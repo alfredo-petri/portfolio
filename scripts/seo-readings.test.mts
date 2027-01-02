@@ -22,6 +22,7 @@ import {
   SPELLED,
   spelledTexts,
   styledTexts,
+  textsBesideNul,
   WORD,
   wordTexts,
   writtenTexts,
@@ -298,7 +299,9 @@ const PROOFS: readonly Proof[] = [
   ...byAll(spelledTexts(), withTitle(SPELLED)),
   ...byAll(escapedTexts(), withTitle(SPELLED)),
   ...byAll(wordTexts(), withTitle(WORD)),
-  ...writtenTexts().flatMap(({ said, planted }) => byAll([planted], withTitle(said))),
+  ...[...writtenTexts(), ...textsBesideNul()].flatMap(({ said, planted }) =>
+    byAll([planted], withTitle(said))
+  ),
   ...byImages(looseTexts(), withTitle(SPELLED)),
   ...byFinal(AFTER_BROKEN, withTitle(SPELLED)),
   // Only the places that keep all its bytes.

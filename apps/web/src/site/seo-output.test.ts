@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import { SITE_ADDRESSES } from "../content/text-matches.ts"
 import type { RouteId } from "../i18n/routes.ts"
-import { plantedTexts } from "../test/planted.ts"
+import { plantedTexts, SPELLED, textsBesideNul } from "../test/planted.ts"
 import { inventedSeo, seoFilesOf, withSpareBits } from "../test/seo.ts"
 import { finalSeoCheck } from "./seo-final.ts"
 import { type SeoDigests, seoDigestsOf, TEST_SEO_SENTINEL } from "./seo-origin.ts"
@@ -1877,6 +1877,19 @@ describe("a mark of the test SEO in each place that is delivered (CA-48)", () =>
     for (const one of plantedTexts("ordinary-5e0a47-en-title")) {
       expect(problemsOf(one), one.name).toEqual([])
     }
+  })
+
+  it("is read without its escapes on each side of a NUL, and never through it", () => {
+    const check = (title: string, kind: "html" | "file" | "map", text: string) =>
+      finalSeoCheck({
+        ...{ site: SITE, digests: [], common: [], notFoundTitles: [] },
+        texts: { en: { ...en, home: { ...en.home, title } }, "pt-BR": portuguese },
+      }).artifactProblems(Buffer.from(text), kind === "html" ? { kind } : { kind })
+    for (const { said, planted: one } of textsBesideNul()) {
+      expect(check(said, one.kind, one.text), one.name).toEqual(["en SEO title"])
+    }
+    const cut = `f("${SPELLED.replace("é", "&#2\x0033;")}")`
+    expect(check(SPELLED, "file", cut)).toEqual([])
   })
 
   // Each place parses a page with 8,000 links of its own.
