@@ -1,15 +1,8 @@
-import { join, resolve } from "node:path"
+import { createHash } from "node:crypto"
+import { join } from "node:path"
 
 import { closedError } from "./closed-error.ts"
-import {
-  type BuildPlugin,
-  checkedFiles,
-  type CheckPlugin,
-  consumedFiles,
-  type LaterPlugin,
-  openText,
-  sha256,
-} from "./consumed.ts"
+import { openText } from "./consumed.ts"
 import type { SiteContent } from "./schema.ts"
 import type { ContentSource } from "./source.ts"
 
@@ -20,13 +13,22 @@ export type ContentFiles = Readonly<Record<ContentFile, string>>
 /** The SHA-256 of each content file. */
 export type ContentDigests = Readonly<Record<ContentFile, string>>
 
-export const CONTENT_FILES = ["profile", "experience", "projects", "site"] as const
+/** The part of a Vite plugin that the check uses. */
+interface BuildPlugin {
+  readonly name: string
+  readonly apply: "build"
+  readonly transform: (code: string, id: string) => void
+}
+
+const FILES = ["profile", "experience", "projects", "site"] as const
 
 /**
  * A mark written on purpose in every item of the test files, followed by the name of the file. It is
  * not a word of any language, so looking for it never confuses a text of the site with them.
  */
 export const TEST_CONTENT_SENTINEL = "fixture-7c1e90-"
+
+const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex")
 
 /** The four files of a folder, by their bytes. The refusal only names the ones that are not a text. */
 export const openContentFiles = (folder: string): ContentFiles => {
@@ -55,7 +57,7 @@ export const digestsOf = (files: ContentFiles): ContentDigests => ({
 
 /** The form of WEB_CONTENT_SHA256, always with the four files and in the same order. */
 export const serializeDigests = (digests: ContentDigests): string =>
-  CONTENT_FILES.map((file) => `${file}:${digests[file]}`).join(",")
+  FILES.map((file) => `${file}:${digests[file]}`).join(",")
 
 /**
  * The files of the checkout, when the build runs on a copy of it. Who starts the build takes them
@@ -66,7 +68,7 @@ export const checkoutDigests = (
 ): ContentDigests | undefined => {
   const value = env.WEB_CONTENT_SHA256
   if (value === undefined) return undefined
-  const form = CONTENT_FILES.map((file) => `${file}:(?<${file}>[0-9a-f]{64})`).join(",")
+  const form = FILES.map((file) => `${file}:(?<${file}>[0-9a-f]{64})`).join(",")
   const found = new RegExp(`^${form}$`).exec(value)?.groups
   if (!found) throw new Error("Invalid WEB_CONTENT_SHA256: it needs the SHA-256 of the four files")
   const { profile = "", experience = "", projects = "", site = "" } = found
@@ -90,7 +92,7 @@ export const assertContentSource = (
 ): void => {
   const read = digestsOf(files)
   const differentFrom = (expected: ContentDigests) =>
-    CONTENT_FILES.filter((file) => read[file] !== expected[file])
+    FILES.filter((file) => read[file] !== expected[file])
   if (source === "test") {
     if (checkout) throw new Error("Invalid WEB_CONTENT_SHA256: test content is not of the checkout")
     refuse(
@@ -101,31 +103,37 @@ export const assertContentSource = (
   }
   refuse(
     "Test content was read without WEB_CONTENT=test",
-    CONTENT_FILES.filter((file) => files[file].includes(TEST_CONTENT_SENTINEL))
+    FILES.filter((file) => files[file].includes(TEST_CONTENT_SENTINEL))
   )
   if (checkout) refuse("The content is not the one of the checkout", differentFrom(checkout))
 }
 
-/** The content that the pages are built from is the one that the configuration checked, by its bytes. */
-export const consumedContent = (
-  folder: string,
-  checked: ContentDigests
-): { plugin: BuildPlugin; later: LaterPlugin } =>
-  consumedFiles({
-    ...{ name: "portfolio-consumed-content", what: "content" },
-    ...{ folder, checked, names: CONTENT_FILES },
-    fixtureFolder: resolve(folder, "../test/content"),
-    strange: "The content was imported from another place or in another way",
-  })
-
 /**
- * Takes the place of `content-checked.ts`. Only the pages that are generated use the content today; a script of
- * the server may use it, and has the two checks of `consumedContent`, without any hash.
+ * Compares what the pages are built from with the files that the configuration checked: the two are
+ * read apart, and a file could change, or another one be served, between them.
  */
-export const checkedContent = (folder: string, checked: ContentDigests): { plugin: CheckPlugin } =>
-  checkedFiles({
-    ...{ name: "portfolio-checked-content", source: resolve(folder, "../src"), checked },
-    ...{ user: "content/index.ts", place: "content/content-checked.ts" },
-    exported: "differentContent",
-    elsewhere: "unchecked",
-  })
+export const consumedContent = (
+  checked: ContentDigests
+): { plugin: BuildPlugin; assertComplete: () => void } => {
+  const seen = new Set<ContentFile>()
+  return {
+    plugin: {
+      name: "portfolio-consumed-content",
+      apply: "build",
+      transform(code, id) {
+        const file = FILES.find((name) => id.endsWith(`/content/${name}.json?raw`))
+        if (!file) return
+        const text = /^export default (".*");?\s*$/s.exec(code)?.[1]
+        if (text === undefined || sha256(JSON.parse(text) as string) !== checked[file]) {
+          refuse("The pages were built from other content", [file])
+        }
+        seen.add(file)
+      },
+    },
+    assertComplete: () =>
+      refuse(
+        "The pages were built without reading",
+        FILES.filter((file) => !seen.has(file))
+      ),
+  }
+}
