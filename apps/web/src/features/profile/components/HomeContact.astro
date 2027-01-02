@@ -1,0 +1,31 @@
+---
+import type { SiteContent } from "@/content/schema"
+import type { Locale } from "@/i18n/routes"
+
+import ContactChannels from "./ContactChannels.astro"
+
+type Channels = NonNullable<SiteContent["site"]["channels"][Locale]>
+
+interface Props {
+  channels: Channels
+  labels: Record<Channels[number]["kind"], string>
+  label: string
+  href?: string
+}
+
+const { channels, labels, label, href } = Astro.props
+const destination = href?.trim()
+---
+
+{channels.length > 0 && destination !== undefined && destination !== "" && (
+  <section aria-labelledby="home-contact" class="flex flex-col gap-4">
+    <a
+      id="home-contact"
+      href={destination}
+      class="text-foreground decoration-primary inline-flex min-h-10 w-fit items-center rounded-md font-medium underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
+    >
+      {label}
+    </a>
+    <ContactChannels channels={channels} labels={labels} />
+  </section>
+)}

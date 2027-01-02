@@ -1,0 +1,31 @@
+---
+import type { SiteContent } from "@/content/schema"
+import type { Locale } from "@/i18n/routes"
+
+type Channels = NonNullable<SiteContent["site"]["channels"][Locale]>
+
+interface Props {
+  channels: Channels
+  labels: Record<Channels[number]["kind"], string>
+}
+
+const { channels, labels } = Astro.props
+// The address tells apart two channels of the same kind.
+const addressOf = (url: string): string => url.replace(/^(?:https:\/\/|mailto:)/, "")
+---
+
+{channels.length > 0 && (
+  <ul class="flex flex-col gap-2">
+    {channels.map(({ kind, url }) => (
+      <li>
+        <a
+          href={url}
+          class="text-foreground decoration-primary inline-block max-w-full rounded-md py-1 underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
+        >
+          <span class="block font-medium break-words">{labels[kind]}</span>{" "}
+          <span class="text-muted-foreground block text-sm break-all">{addressOf(url)}</span>
+        </a>
+      </li>
+    ))}
+  </ul>
+)}
