@@ -480,6 +480,8 @@ test("keeps the text in place when the Geist arrives late (RF1)", async ({ page 
         page.evaluate(() => performance.getEntriesByName("first-contentful-paint").length)
       )
       .toBe(1)
+    // A drawing can be the first paint: also wait until the text gives up on the font (100 ms).
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 200)))
     const before = await title.boundingBox()
     expect(await usedFonts(page, "h1")).toEqual([expect.stringMatching(/\*$/)])
     const arrived = page.waitForResponse((answer) => isSans(new URL(answer.url())))
