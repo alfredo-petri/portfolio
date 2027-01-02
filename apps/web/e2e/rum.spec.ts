@@ -3,6 +3,7 @@ import { expect, test } from "./playwright-test"
 import { gzipSync } from "node:zlib"
 
 import {
+  BUILD_HOOK_TIMEOUT_MS,
   buildNodeWeb,
   installOriginProxy,
   ORIGIN,
@@ -10,6 +11,7 @@ import {
   RUM_MODES,
   startCollector,
   startGatewayProcess,
+  startTogether,
   startWebProcess,
   tempSocket,
   VERSION,
@@ -212,42 +214,43 @@ const expectGatewayResponse = (post: BrowserPost, origin = ORIGIN): void => {
   expect(post.responseHeaders["content-type"]).toMatch(/^application\/json/)
 }
 
-const startRumEnvironment = async (
-  mode: (typeof RUM_MODES)[number],
-  build: WebBuild,
-  pageOrigin = ORIGIN
-): Promise<{
+type RumEnvironment = {
   web: StartedProcess
   gateway: StartedProcess
   collector: Collector
   webTemp: ReturnType<typeof tempSocket>
   gatewayTemp: ReturnType<typeof tempSocket>
   close: () => Promise<void>
-}> => {
-  const collector = await startCollector()
-  const webTemp = tempSocket(`web-rum-${mode}-`)
-  const gatewayTemp = tempSocket(`rum-gw-${mode}-`)
-  const web = await startWebProcess({ mode, socket: webTemp.socket, build })
-  const gateway = await startGatewayProcess({
-    mode,
-    socket: gatewayTemp.socket,
-    collectorUrl: collector.url,
-    webOrigins: mode === "production" ? [ORIGIN] : [ORIGIN, pageOrigin],
+}
+
+/** Every environment of the test, for the ones that it did not get to close. */
+const environments: RumEnvironment[] = []
+
+const startRumEnvironment = async (
+  mode: (typeof RUM_MODES)[number],
+  build: WebBuild,
+  pageOrigin = ORIGIN
+): Promise<RumEnvironment> => {
+  const environment = await startTogether(async (defer) => {
+    const collector = await startCollector()
+    defer(collector.close)
+    const webTemp = tempSocket(`web-rum-${mode}-`)
+    defer(webTemp.cleanup)
+    const gatewayTemp = tempSocket(`rum-gw-${mode}-`)
+    defer(gatewayTemp.cleanup)
+    const web = await startWebProcess({ mode, socket: webTemp.socket, build })
+    defer(web.stop)
+    const gateway = await startGatewayProcess({
+      mode,
+      socket: gatewayTemp.socket,
+      collectorUrl: collector.url,
+      webOrigins: mode === "production" ? [ORIGIN] : [ORIGIN, pageOrigin],
+    })
+    defer(gateway.stop)
+    return { web, gateway, collector, webTemp, gatewayTemp }
   })
-  return {
-    web,
-    gateway,
-    collector,
-    webTemp,
-    gatewayTemp,
-    close: async () => {
-      await gateway.stop()
-      await web.stop()
-      await collector.close()
-      gatewayTemp.cleanup()
-      webTemp.cleanup()
-    },
-  }
+  environments.push(environment)
+  return environment
 }
 
 type FakePerformanceOptions = {
@@ -396,7 +399,12 @@ test.describe("browser RUM", () => {
 
   test.beforeAll(async () => {
     if (test.info().project.name !== "desktop") return
-    build = buildNodeWeb()
+    test.setTimeout(BUILD_HOOK_TIMEOUT_MS)
+    build = await buildNodeWeb()
+  })
+
+  test.afterEach(async () => {
+    await Promise.all(environments.splice(0).map(({ close }) => close()))
   })
 
   test.afterAll(() => {

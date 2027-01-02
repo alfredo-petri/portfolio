@@ -26,6 +26,8 @@ const refusalOf = (en: string | undefined, more: Texts = {}): string => {
     readSeo(textsOf({ en, ...more }))
   } catch (error) {
     expect(Object.getOwnPropertyNames(error).sort()).toEqual(["message", "stack"])
+    // The build prints it whole, and it would have the folders of the machine.
+    expect((error as Error).stack).toBe("")
     return (error as Error).message
   }
   return "accepted"
@@ -53,6 +55,17 @@ describe("SEO texts that are accepted", () => {
   ])("keep %s as they are", (_name, text) => {
     const home = { heading: `h${text}`, title: `t${text}`, description: `d${text}` }
     expect(readSeoFile(fileOf("en", home), "en")).toEqual({ seo: { locale: "en", home } })
+  })
+
+  it.each([
+    ["a pair of surrogates", String.raw`\ud83d\ude00`, "😀"],
+    ["the character that stands for a lost one", String.raw`\ufffd`, "\ufffd"],
+    ["the words of an escape", String.raw`\\u0000 \\ud800`, String.raw`\u0000 \ud800`],
+    ["another control character", String.raw`\u0001`, "\u0001"],
+  ])("keep %s, written with an escape", (_name, written, text) => {
+    const file = fileOf("en", { ...HOME, title: "@@" }).replace("@@", () => `a${written}b`)
+    const home = { ...HOME, title: `a${text}b` }
+    expect(readSeoFile(file, "en")).toEqual({ seo: { locale: "en", home } })
   })
 
   it("may be the same in both languages, and in every field", () => {
@@ -123,6 +136,36 @@ describe("SEO texts that stop the build", () => {
   ])("refuse %s", (_name, text, problems) => {
     expect(refusalOf(text)).toBe(refusal(...problems.map((problem) => `en.json: ${problem}`)))
     expect(readSeoFile(text, "en")).toEqual({ problems })
+  })
+
+  // HTML loses the first one, and UTF-8 has no form for the others.
+  it.each([
+    ["the null character", "\0"],
+    ["the first half of a pair", "\ud83d"],
+    ["the second half of a pair", "\ude00"],
+    ["a pair in the other order", "\ude00\ud83d"],
+    ["a half beside a whole pair", "\ud83d\ud83d\ude00"],
+  ])("refuse %s in any field of any language, and never say it", (_name, character) => {
+    for (const locale of ["en", "pt-BR"] as const) {
+      for (const field of ["heading", "title", "description"] as const) {
+        for (const text of [character, `${SENTINEL} ${character}`, `${character}${SENTINEL}`]) {
+          const file = fileOf(locale, { ...HOME, [field]: text })
+          const problem = `home.${field}: has a character that HTML cannot keep`
+          expect(readSeoFile(file, locale)).toEqual({ problems: [problem] })
+          expect(refusalOf(fileOf("en"), { [locale]: file })).toBe(
+            refusal(`${locale}.json: ${problem}`)
+          )
+        }
+      }
+    }
+    const every = { heading: character, title: "", description: `a${character}` }
+    expect(refusalOf(fileOf("en", every))).toBe(
+      refusal(
+        "en.json: home.heading: has a character that HTML cannot keep",
+        "en.json: home.title: must not be blank",
+        "en.json: home.description: has a character that HTML cannot keep"
+      )
+    )
   })
 
   it.each([

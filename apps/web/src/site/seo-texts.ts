@@ -1,9 +1,10 @@
+import { closedError } from "../content/closed-error.ts"
 import { readJson } from "../content/json-text.ts"
 import type { Locale } from "../i18n/routes.ts"
 
 // The heading of the home and the texts of its SEO, which belong to a content and not to the interface
-// (Spec 005). Nothing reads them from here yet. Both the build and the plan of the measurements will, and
-// the plan has no package installed, so the contract is checked by hand.
+// (Spec 005). The plan of the measurements reads them too, with no package installed, so the contract is
+// checked by hand.
 
 export interface SeoTexts {
   readonly locale: Locale
@@ -14,12 +15,20 @@ export interface SeoTexts {
  * leaves the error behind, because it has a path. An empty file is a text, and not this.
  */
 export type SeoFileText = string | undefined
+/** The two languages of one content. */
+export type SiteSeo = Readonly<Record<Locale, SeoTexts>>
 export type SeoReading = { readonly seo: SeoTexts } | { readonly problems: readonly string[] }
+
+/** An error for the build, without the stack that it would print. */
+export const seoError = closedError
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 const isShown = (value: unknown): value is string =>
   typeof value === "string" && value.trim() !== ""
+
+/** A page loses the null character, and half of a pair becomes another character when it is written in UTF-8. */
+const isKept = (text: string): boolean => !text.includes("\0") && text.isWellFormed()
 
 /** The name of an unknown key is free text from the file, so it is only counted. */
 const unknownKeys = (value: object, known: readonly string[]): string[] => {
@@ -31,7 +40,8 @@ const unknownKeys = (value: object, known: readonly string[]): string[] => {
 const textProblems = (path: string, value: unknown): string[] => {
   if (value === undefined) return [`${path}: is missing`]
   if (typeof value !== "string") return [`${path}: must be a text`]
-  return isShown(value) ? [] : [`${path}: must not be blank`]
+  if (!isShown(value)) return [`${path}: must not be blank`]
+  return isKept(value) ? [] : [`${path}: has a character that HTML cannot keep`]
 }
 
 const homeProblems = (home: unknown): string[] => {
@@ -69,9 +79,7 @@ export const readSeoFile = (text: SeoFileText, locale: Locale): SeoReading => {
 }
 
 /** For the build, which stops with everything that is wrong in the two files. */
-export const readSeo = (
-  texts: Readonly<Record<Locale, SeoFileText>>
-): Readonly<Record<Locale, SeoTexts>> => {
+export const readSeo = (texts: Readonly<Record<Locale, SeoFileText>>): SiteSeo => {
   const problems: string[] = []
   const read = (locale: Locale): SeoTexts | undefined => {
     const reading = readSeoFile(texts[locale], locale)
@@ -81,5 +89,5 @@ export const readSeo = (
   }
   const [en, portuguese] = [read("en"), read("pt-BR")]
   if (en && portuguese) return { en, "pt-BR": portuguese }
-  throw new Error(`Invalid SEO texts in apps/web/seo:\n  ${problems.join("\n  ")}`)
+  throw seoError(`Invalid SEO texts in apps/web/seo:\n  ${problems.join("\n  ")}`)
 }

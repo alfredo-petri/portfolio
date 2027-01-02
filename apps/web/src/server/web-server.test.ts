@@ -1,4 +1,4 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process"
+import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import {
   chmodSync,
   cpSync,
@@ -19,9 +19,11 @@ import { tmpdir } from "node:os"
 import { join, relative, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 
 import type { SitePages } from "../i18n/routes.ts"
+import { astroEnvironment, exitStatusOf } from "../test/app-copy.ts"
+import { checkoutBuild } from "../test/checkout-build.ts"
 import { createWebHandler, type MiddlewareHandler } from "./app.ts"
 import { loadWebConfig, type WebConfig } from "./config.ts"
 import { readPages } from "./pages.ts"
@@ -38,17 +40,27 @@ const VERSION = (
   JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string }
 ).version
 const ORIGIN = "https://alfredopetri.dev.br"
-const SERVICE_KEYS = [
-  "WEB_ADAPTER",
-  "WEB_RUM",
-  "VERCEL_ENV",
-  "VERCEL_GIT_COMMIT_SHA",
-  "GITHUB_SHA",
-  "SERVICE_VERSION",
-  "SERVICE_COMMIT_SHA",
-  "PUBLIC_ORIGIN",
-  "NODE_ENV",
-]
+
+/** The command itself, and not pnpm, so that the limit ends the build before the one of the hook. */
+const buildNode = (app: string, outDir: string, timeout = 150_000) => {
+  const own = checkoutBuild(outDir)
+  const result = spawnSync(join(app, "node_modules/.bin/astro"), own.args, {
+    cwd: app,
+    env: astroEnvironment({
+      WEB_ADAPTER: "node",
+      PUBLIC_ORIGIN: ORIGIN,
+      SERVICE_VERSION: VERSION,
+      SERVICE_COMMIT_SHA: COMMIT,
+      ...own.env,
+    }),
+    encoding: "utf8",
+    timeout,
+    killSignal: "SIGKILL",
+  })
+  const status = exitStatusOf(result)
+  // The output may quote the site, so a failure does not show it.
+  if (status !== 0) throw new Error(`the Node build failed (exit ${status})`)
+}
 
 let clientDir: string
 let entry: { handler: MiddlewareHandler }
@@ -56,21 +68,7 @@ let pages: SitePages
 
 beforeAll(async () => {
   const outDir = join(OUT, "node")
-  const base = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => !SERVICE_KEYS.includes(key))
-  )
-  execFileSync("pnpm", ["exec", "astro", "build", "--outDir", outDir], {
-    cwd: APP,
-    env: {
-      ...base,
-      ASTRO_TELEMETRY_DISABLED: "1",
-      WEB_ADAPTER: "node",
-      PUBLIC_ORIGIN: ORIGIN,
-      SERVICE_VERSION: VERSION,
-      SERVICE_COMMIT_SHA: COMMIT,
-    },
-    stdio: "pipe",
-  })
+  buildNode(APP, outDir)
   clientDir = join(outDir, "client")
   pages = readPages(join(outDir, "server"))
   const entryUrl = pathToFileURL(join(outDir, "server", "entry.mjs")).href
@@ -172,6 +170,29 @@ const asset = (prefix: string, extension: string): string => {
 
 const MODES = ["production", "preview", "isolated", "development"] as const
 
+describe("build that this server answers with", () => {
+  it("takes no choice from the machine, has a limit and never says what a failure wrote", () => {
+    const app = mkdtempSync(join(TMP, "build-"))
+    mkdirSync(join(app, "node_modules/.bin"), { recursive: true })
+    const standIn = (script: string) =>
+      writeFileSync(join(app, "node_modules/.bin/astro"), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
+    const choices = ["WEB_RUM", "WEB_CONTENT", "WEB_CONTENT_SHA256", "WEB_SEO_SHA256", "VERCEL"]
+    for (const name of choices) vi.stubEnv(name, "inherited")
+    try {
+      const values = ["WEB_ADAPTER", ...choices].map((name) => `$${name}`).join()
+      standIn(`echo "${values}" > says`)
+      buildNode(app, "out")
+      expect(readFileSync(join(app, "says"), "utf8")).toBe("node,,,,,\n")
+    } finally {
+      vi.unstubAllEnvs()
+    }
+    standIn("echo SENTINEL; echo SENTINEL >&2; exit 3")
+    expect(() => buildNode(app, "out")).toThrow(new Error("the Node build failed (exit 3)"))
+    standIn("trap '' TERM\nexec sleep 20")
+    expect(() => buildNode(app, "out", 500)).toThrow("it passed its limit")
+  }, 15_000)
+})
+
 describe("web server on a Unix socket", () => {
   it("serves prerendered pages with identical HTML bytes in every runtime mode", async () => {
     const home = readFileSync(join(clientDir, "index.html"))
@@ -186,21 +207,22 @@ describe("web server on a Unix socket", () => {
         expect(root.headers["content-type"]).toBe("text/html; charset=utf-8")
         expect(root.headers["cache-control"]).toMatch(/max-age=(0|60)\b/)
         expect(root.headers.location).toBeUndefined()
-        expect(root.text).not.toContain('name="robots"')
-        expect(root.text).toContain(`name="version" content="${VERSION}+${COMMIT}"`)
+        // Only whether a page has each part: a failure does not write the page.
+        expect(root.text.includes('name="robots"')).toBe(false)
+        expect(root.text.includes(`name="version" content="${VERSION}+${COMMIT}"`)).toBe(true)
 
         const ptBr = await request(socket, "/pt-br")
         expect(ptBr.status).toBe(200)
         expect(ptBr.body.equals(blog)).toBe(true)
         expect(ptBr.headers.location).toBeUndefined()
-        expect(ptBr.text).not.toContain('name="robots"')
+        expect(ptBr.text.includes('name="robots"')).toBe(false)
 
         const missing = await request(socket, "/missing")
         expect(missing.status).toBe(404)
         expect(missing.body.equals(notFound)).toBe(true)
-        expect(missing.text).toContain('<meta name="robots" content="noindex">')
-        expect(missing.text).toContain('href="/pt-br"')
-        expect(missing.text).toContain('href="/"')
+        expect(missing.text.includes('<meta name="robots" content="noindex">')).toBe(true)
+        expect(missing.text.includes('href="/pt-br"')).toBe(true)
+        expect(missing.text.includes('href="/"')).toBe(true)
 
         const trailing = await request(socket, "/pt-br/")
         expect(trailing.status).toBe(404)
@@ -287,7 +309,7 @@ describe("web server on a Unix socket", () => {
       for (const path of ["/../package.json", "/%2e%2e/package.json", "/..%2fpackage.json"]) {
         const response = await request(socket, path)
         expect(response.status, path).toBe(404)
-        expect(response.text, path).not.toContain('"name": "portfolio"')
+        expect(response.text.includes('"name": "portfolio"'), path).toBe(false)
       }
       const malformed = await request(socket, "/%zz")
       expect(malformed.status).toBe(400)
@@ -359,8 +381,8 @@ describe("web server on a Unix socket", () => {
             expect(response.headers.location, `${mode} ${method} ${path}`).toBeUndefined()
             expect(response.headers["content-type"]).toBe("text/html; charset=utf-8")
             expect(response.body.equals(notFound)).toBe(true)
-            expect(response.text).toContain('href="/pt-br"')
-            expect(response.text).toContain('href="/"')
+            expect(response.text.includes('href="/pt-br"')).toBe(true)
+            expect(response.text.includes('href="/"')).toBe(true)
           }
         }
       })

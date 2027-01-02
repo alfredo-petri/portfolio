@@ -125,7 +125,11 @@ describe("language switcher (RG3, CA-02)", () => {
 
 describe("page metadata (RX1, RX2, CA-01, CA-42)", () => {
   const head = (props: Record<string, unknown>) =>
-    renderPage(SeoHead, "/", { locale: "en", routeId: "about", equivalents: {}, ...props })
+    renderPage(SeoHead, "/", {
+      ...{ locale: "en", routeId: "about", equivalents: {} },
+      ...{ title: "A page", description: "Of this page.", siteName: "A site" },
+      ...props,
+    })
   const metas = (document: RenderedPage, selector: string) =>
     [...document.querySelectorAll(selector)].map((meta) => meta.getAttribute("content"))
 
@@ -150,6 +154,23 @@ describe("page metadata (RX1, RX2, CA-01, CA-42)", () => {
     const jsonLd = 'script[type="application/ld+json"]'
     expect((await head({ routeId: "home" })).querySelector(jsonLd)).not.toBeNull()
     expect((await head({})).querySelector(jsonLd)).toBeNull()
+  })
+
+  it("tells the title of the page apart from the name of the site", async () => {
+    const document = await head({ routeId: "home" })
+    expect(document.querySelector("title")?.textContent).toBe("A page")
+    expect(metas(document, 'meta[property="og:title"]')).toEqual(["A page"])
+    expect(metas(document, 'meta[name="twitter:title"]')).toEqual(["A page"])
+    expect(metas(document, 'meta[property="og:site_name"]')).toEqual(["A site"])
+    const jsonLd = document.querySelector('script[type="application/ld+json"]')?.textContent
+    expect(JSON.parse(jsonLd ?? "{}")).toMatchObject({ "@type": "WebSite", name: "A site" })
+    for (const name of [
+      'name="description',
+      'property="og:description',
+      'name="twitter:description',
+    ]) {
+      expect(metas(document, `meta[${name}"]`), name).toEqual(["Of this page."])
+    }
   })
 
   it("describes the social image in every place where it appears", async () => {

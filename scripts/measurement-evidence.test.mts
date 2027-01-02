@@ -15,6 +15,7 @@ import {
   verifyMeasurements,
 } from "./measurement.mts"
 import { sha256Digest } from "./release-descriptor.mts"
+import { seoDigestsOf } from "../apps/web/src/site/seo-origin.ts"
 
 const SECRET = "SENTINEL-83d5b7"
 const RUN: Producer = {
@@ -24,11 +25,13 @@ const RUN: Producer = {
   commit: "a".repeat(40),
   tree: "b".repeat(40),
 }
-const TEXTS = {
-  title: `${SECRET} title`,
-  description: `${SECRET} description`,
-  heading: `${SECRET} heading`,
-}
+const homeOf = (source: string) => ({
+  heading: `${SECRET} ${source} heading`,
+  title: `${SECRET} ${source} title`,
+  description: `${SECRET} ${source} description`,
+})
+/** The ones of the site, which the static pages and the real image have. */
+const TEXTS = homeOf("site")
 
 const JOBS = { static: "static", real: "images", test: "test-image" } as const
 
@@ -49,13 +52,25 @@ const contentOf = (source: string) => ({
     privacyNotice: { en: null, "pt-BR": null },
   },
 })
-const { title, description, heading } = TEXTS
-const MESSAGES = { metadata: { title, description }, home: { heading } }
+/** The two languages of a content, which may have the same texts. */
+const seoOf = (source: string) => ({
+  en: { locale: "en", home: homeOf(source) },
+  "pt-BR": { locale: "pt-BR", home: homeOf(source) },
+})
+const TEST_SEO = seoOf("test")
 /** Everything that the plan reads. Nothing comes from the checkout, whose content is of a person. */
 const FILES: Record<string, Record<string, unknown>> = {
   content: contentOf("site"),
   "test/content": contentOf("test"),
-  "src/i18n/messages": { en: MESSAGES, "pt-BR": MESSAGES },
+  seo: seoOf("site"),
+  "test/seo": TEST_SEO,
+  "src/site": {
+    "test-seo-digests": seoDigestsOf({
+      en: JSON.stringify(TEST_SEO.en),
+      "pt-BR": JSON.stringify(TEST_SEO["pt-BR"]),
+    }),
+  },
+  "src/i18n/messages": { en: {}, "pt-BR": {} },
 }
 
 const appOf = (t: TestContext): string => {
@@ -158,6 +173,24 @@ describe("texts of the pages in the measurements (CA-35, CA-40)", () => {
           label
         )
         assert.equal((problems.join() + report).includes(SECRET), false, label)
+      }
+    }
+  })
+
+  it("refuse the proof of the other content, also with the hash that its job published", (t) => {
+    for (const key of ["rf1", "rf2"] as const) {
+      for (const field of ["title", "description", "headings"] as const) {
+        const { problems, report } = verify(t, (parts) => {
+          const page = parts.test[key][0]?.page
+          assert.ok(page)
+          withPage(() => ({ [field]: page[field] }), key)(parts)
+        })
+        assert.equal(
+          problems[0],
+          "measurement of the real pages has a sample that is not one",
+          `${key} ${field}`
+        )
+        assert.equal((problems.join() + report).includes(SECRET), false)
       }
     }
   })

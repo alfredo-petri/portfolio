@@ -1,4 +1,4 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process"
+import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import {
   cpSync,
   existsSync,
@@ -15,8 +15,10 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 
+import { astroEnvironment, exitStatusOf } from "../test/app-copy.ts"
+import { checkoutBuild } from "../test/checkout-build.ts"
 import { TEST_CONTENT_MARK } from "./content-mark.ts"
 
 const APP = resolve(import.meta.dirname, "../..")
@@ -35,18 +37,27 @@ const VERSION = (
   JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string }
 ).version
 const ORIGIN = "https://alfredopetri.dev.br"
-const BUILD_KEYS = [
-  "WEB_ADAPTER",
-  "WEB_RUM",
-  "WEB_CONTENT",
-  "VERCEL_ENV",
-  "VERCEL_GIT_COMMIT_SHA",
-  "GITHUB_SHA",
-  "SERVICE_VERSION",
-  "SERVICE_COMMIT_SHA",
-  "PUBLIC_ORIGIN",
-  "NODE_ENV",
-]
+
+/** The command itself, and not pnpm, so that the limit ends the build before the one of the hook. */
+const buildNode = (app: string, outDir: string, timeout = 150_000) => {
+  const own = checkoutBuild(outDir)
+  const result = spawnSync(join(app, "node_modules/.bin/astro"), own.args, {
+    cwd: app,
+    env: astroEnvironment({
+      WEB_ADAPTER: "node",
+      PUBLIC_ORIGIN: ORIGIN,
+      SERVICE_VERSION: VERSION,
+      SERVICE_COMMIT_SHA: COMMIT,
+      ...own.env,
+    }),
+    encoding: "utf8",
+    timeout,
+    killSignal: "SIGKILL",
+  })
+  const status = exitStatusOf(result)
+  // The output may quote the site, so a failure does not show it.
+  if (status !== 0) throw new Error(`the Node build failed (exit ${status})`)
+}
 
 type Response = {
   status: number
@@ -76,23 +87,7 @@ const request = (socket: string, path: string): Promise<Response> =>
 
 let child: ChildProcess | undefined
 
-beforeAll(() => {
-  const base = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => !BUILD_KEYS.includes(key))
-  )
-  execFileSync("pnpm", ["exec", "astro", "build", "--outDir", OUT], {
-    cwd: APP,
-    env: {
-      ...base,
-      ASTRO_TELEMETRY_DISABLED: "1",
-      WEB_ADAPTER: "node",
-      PUBLIC_ORIGIN: ORIGIN,
-      SERVICE_VERSION: VERSION,
-      SERVICE_COMMIT_SHA: COMMIT,
-    },
-    stdio: "pipe",
-  })
-}, 180_000)
+beforeAll(() => buildNode(APP, OUT), 180_000)
 
 afterAll(async () => {
   if (child && child.exitCode === null && child.signalCode === null) {
@@ -201,6 +196,29 @@ const tcpListenersOwnedBy = (pid: number): string[] => {
   }
   return listeners
 }
+
+describe("build that this process serves", () => {
+  it("takes no choice from the machine, has a limit and never says what a failure wrote", () => {
+    const app = mkdtempSync(join(TMP, "build-"))
+    mkdirSync(join(app, "node_modules/.bin"), { recursive: true })
+    const standIn = (script: string) =>
+      writeFileSync(join(app, "node_modules/.bin/astro"), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
+    const choices = ["WEB_RUM", "WEB_CONTENT", "WEB_CONTENT_SHA256", "WEB_SEO_SHA256", "VERCEL"]
+    for (const name of choices) vi.stubEnv(name, "inherited")
+    try {
+      const values = ["WEB_ADAPTER", ...choices].map((name) => `$${name}`).join()
+      standIn(`echo "${values}" > says`)
+      buildNode(app, "out")
+      expect(readFileSync(join(app, "says"), "utf8")).toBe("node,,,,,\n")
+    } finally {
+      vi.unstubAllEnvs()
+    }
+    standIn("echo SENTINEL; echo SENTINEL >&2; exit 3")
+    expect(() => buildNode(app, "out")).toThrow(new Error("the Node build failed (exit 3)"))
+    standIn("trap '' TERM\nexec sleep 20")
+    expect(() => buildNode(app, "out", 500)).toThrow("it passed its limit")
+  }, 15_000)
+})
 
 describe("web process entrypoint src/server/main.ts", () => {
   it("serves the default Node build without SERVICE_VERSION and exits cleanly on SIGTERM", async () => {

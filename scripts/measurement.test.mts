@@ -1879,7 +1879,9 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       "apps/web/measure",
       "apps/web/src",
       "apps/web/content",
+      "apps/web/seo",
       "apps/web/test/content",
+      "apps/web/test/seo",
       "scripts",
     ]) {
       cpSync(join(ROOT, path), join(directory, path), { recursive: true })

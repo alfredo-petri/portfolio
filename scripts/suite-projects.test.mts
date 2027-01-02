@@ -927,7 +927,7 @@ describe("workflow of the product CI", () => {
     // The tests of the other jobs do not build it, and the ones of its job use what was prepared.
     const repository = new Repository(ROOT)
     const assignments = classify(readSources())
-    const builds = /TEST_CONTENT_IMAGE\]|testContent:|release-test-image/
+    const builds = /TEST_CONTENT_IMAGE\]|testContent:|testSeo:|release-test-image/
     for (const { name, job } of PROJECTS) {
       if (job === "test-image") continue
       for (const file of assignments.get(name) ?? []) {

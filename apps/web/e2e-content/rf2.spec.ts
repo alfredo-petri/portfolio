@@ -13,6 +13,7 @@ import { collectRf2 } from "../measure/collect-rf2"
 import { currentPlan } from "../measure/current-plan"
 import { addedIn, gzipTotal, problemsOf } from "../measure/judge"
 import { publicPage, publicRf2 } from "../measure/evidence"
+import { readPageState } from "../measure/page-state"
 import type { Scenario } from "../measure/plan"
 import type { Modes, Rf2Capture, Rf2Sample, Rf2Scripts, ScriptAddress } from "../measure/samples"
 import { addressOf } from "../measure/script-names"
@@ -2621,4 +2622,32 @@ test("knows the way of each document, and not only the one that it says", async 
     }
     expect(JSON.stringify([samples, every])).not.toMatch(/frame-|mod\.js/)
   }
+})
+
+// The texts of these pages are invented, so a failure may write them.
+test("tells a heading only when the browser shows all that it was built with", async ({
+  browser,
+}) => {
+  // A page of its own, which has no address: nothing here opens the image.
+  const page = await browser.newPage()
+  const headings = async (inside: string, style = "") => {
+    await page.setContent(
+      `<!doctype html><html lang="en"><head><title>x</title><style>${style}</style></head><body><main><h1>${inside}</h1></main></body></html>`
+    )
+    return (await page.evaluate(readPageState)).headings
+  }
+  // Only the spaces that HTML puts together are another way to show the same text.
+  expect(await headings(" Invented  <b>big</b>\n heading ")).toEqual([" Invented  big\n heading "])
+  for (const [inside, style] of [
+    ["invented heading", "h1 { text-transform: uppercase }"],
+    ["invented heading", "h1 { text-transform: capitalize }"],
+    ["Invented<i> more</i>", "i { display: none }"],
+    ["Invented<i> more</i>", "i { visibility: hidden }"],
+    ["Invented<i> more</i>", "i { opacity: 0 }"],
+  ] as const) {
+    expect(await headings(inside), `${inside} without a style`).not.toContain(null)
+    expect(await headings(inside, style), style).toEqual([null])
+  }
+  expect(await headings("Invented", "h1 { display: none }")).toEqual([])
+  await page.close()
 })

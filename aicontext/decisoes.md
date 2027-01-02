@@ -1,3 +1,20 @@
+## 2026-12-31 — Diagnóstico do Playwright sem texto das páginas (Spec 005, CA-48, P4b)
+
+- **Só linhas refeitas são publicadas:** a mensagem de erro, o trace, a captura e o JSON do Playwright citam a página. A CI passa a publicar apenas arquivo, linha, modo, projeto, navegador, resultado e duração, com valores de listas fechadas. Filtrar a saída foi rejeitado: um filtro só tira o que alguém previu.
+- **Consequência:** uma falha na CI diz onde, e não o que foi lido. Para ver o valor, é preciso repetir o caso localmente. Trace e captura deixam de existir, também à mão.
+- **Títulos dos testes preservados:** eles identificam cada caso no inventário, e trocá-los por hash quebraria a comparação com a base. Em vez disso, um teste proíbe texto da página no nome.
+- **Relatório recusado inteiro:** o executor confere os nomes antes de gravar. Trocar só o título recusado foi rejeitado: a identidade mudaria no inventário e o job poderia passar. O custo é ficar sem o relatório daquele job até o nome ser corrigido.
+- **Log de Vitest e Node filtrado por linha:** aqui se perderia diagnóstico demais refazendo tudo, como no Playwright, e guardar o log até o fim o perderia num job cancelado. Só a linha com texto de página sai, e o reconhecimento pende para tirar a mais. É uma segunda barreira: os testes que leem os arquivos já não escrevem o valor.
+- **Leitura antes do Prettier, e não exclusão:** tirar os JSON de texto do Prettier acabaria com o eco, mas também com a conferência de formato deles. Um passo antes dele recusa o arquivo malformado sem citá-lo.
+- **Frase curta é distintiva, palavra não:** o limite de 8 caracteres deixava passar uma frase como `Rá Ix`. Agora bastam duas palavras e 4 letras, com a frase inteira separada das letras vizinhas. Abaixo disso, os bytes de um programa a teriam por acaso.
+- **Sem mudança:** seleção de testes, prazos, inventário, medições (versão 13) e contratos de release.
+
+## 2026-12-31 — Analisador de HTML no build da web (Spec 005, P4b)
+
+- **`parse5` 8.0.1 como dependência de desenvolvimento da web:** o build confere os textos de SEO no HTML gerado e insere nele o script do RUM. Com expressão regular, um `<h1>` ou `</head>` escrito numa descrição reprovava página certa ou punha o script dentro de um atributo. O `parse5` lê como o navegador e dá a posição de cada tag. É exato, só em `devDependencies`, e não vai para o navegador nem para o runtime.
+- **Custo:** cerca de 860 KB em disco com `entities`, sua única dependência. Os dois já estavam no lockfile como opcionais e deixam de ser. O pnpm também uniu `tldts-core` 7.4.2 à 7.6.10, que já estava lá e atende ao `^7.4.2` de `tldts`. Nenhum pacote novo entrou.
+- **Alternativas rejeitadas:** `happy-dom`, que não dá posições e pediria analisar a página de novo a cada `</head>`; e um analisador próprio, que seria nosso para manter.
+
 ## 2026-12-31 — Propriedade repetida no conteúdo versionado (Spec 005, RG4, P4b)
 
 - **Repetição recusada (decisão do proprietário):** o `JSON.parse` fica com a última ocorrência e descarta as outras em silêncio, então um texto revisado podia sumir da página sem erro no build. A [regra e o diagnóstico](modulos/portfolio.md#conteúdo-versionado) ficam no guia. A mensagem aponta linha e coluna, e não o caminho do campo, porque o caminho pode conter uma chave livre, com texto privado, e o log do build é público.

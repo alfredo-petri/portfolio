@@ -8,6 +8,7 @@ import { join } from "node:path"
 import { after, before, describe, it } from "node:test"
 
 import { TEST_CONTENT_MARK } from "../../../../apps/web/src/server/content-mark.ts"
+import { checkoutSeoSha256 } from "../../../../scripts/release-content.mts"
 import { serializeReleaseDescriptor } from "../../../../scripts/release-descriptor.mts"
 import { readImageState } from "../../../../scripts/release-e2e-stack.mts"
 import { buildReleaseImages } from "../../../compose/test/helpers/fixture.mts"
@@ -19,11 +20,33 @@ import {
 import {
   docker,
   dockerJson,
-  fatalProbeError,
+  NODE_IMAGE,
+  pullPinned,
+  ROOT,
   uniqueName,
-  unixRequestScript,
-  waitFor,
 } from "../helpers/containers.mts"
+import {
+  type Answer,
+  askDestinations,
+  askWeb,
+  copyBuild,
+  layerDigests,
+  logsOf,
+  saveImage,
+  waitForWeb,
+} from "../helpers/web-answer.mts"
+import {
+  answerProblems,
+  buildProblems,
+  expectedOf,
+  pathsOfPages,
+  type Route,
+  ROUTES,
+} from "../helpers/web-build.mts"
+import { imageTextProblems, installedPackages } from "../helpers/web-layers.mts"
+import { commonTexts, placesIn, readOrigin } from "../helpers/web-texts.mts"
+
+const SITE = "https://alfredopetri.dev.br"
 
 const HARDENED = [
   ...["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"],
@@ -37,6 +60,22 @@ describe("web image with test content (CA-40)", { timeout: 600_000 }, () => {
   const renamed = `portfolio-web:${uniqueName("renamed")}`
   const containers: string[] = []
   let labels: Record<string, string> = {}
+
+  const sandbox = mkdtempSync(join(tmpdir(), "portfolio-test-image-"))
+  // What the image delivers and has to say, read once.
+  let read: { dist: string; expected: ReturnType<typeof expectedOf> } | undefined
+  const files = () => {
+    read ??= {
+      dist: copyBuild(image, sandbox),
+      expected: expectedOf(
+        readOrigin(ROOT, "test"),
+        readOrigin(ROOT, "site"),
+        commonTexts(ROOT),
+        SITE
+      ),
+    }
+    return read
+  }
 
   const environment = (mode: string): string[] =>
     Object.entries({
@@ -59,6 +98,7 @@ describe("web image with test content (CA-40)", { timeout: 600_000 }, () => {
     for (const name of containers) docker(["rm", "-f", "-v", name], { allowFailure: true })
     // Only the name of this test: the image is measured afterwards.
     docker(["rmi", "-f", renamed], { allowFailure: true })
+    rmSync(sandbox, { recursive: true, force: true })
   })
 
   it("has its own title and label, and the user and entry point of the release", () => {
@@ -77,7 +117,7 @@ describe("web image with test content (CA-40)", { timeout: 600_000 }, () => {
     )
     const files = docker([
       ...["run", "--rm", ...HARDENED, "--entrypoint", "sh", image, "-ec"],
-      `ls dist/server/${TEST_CONTENT_MARK}; find / -xdev -name content -not -path '*/node_modules/*' -not -path '/proc/*' -not -path '/usr/*' 2>/dev/null || true`,
+      `ls dist/server/${TEST_CONTENT_MARK}; find / -xdev \\( -name content -o -name seo \\) -not -path '*/node_modules/*' -not -path '/proc/*' -not -path '/usr/*' 2>/dev/null || true`,
     ]).stdout
     assert.equal(files.trim(), `dist/server/${TEST_CONTENT_MARK}`, "the image has no source files")
   })
@@ -100,53 +140,81 @@ describe("web image with test content (CA-40)", { timeout: 600_000 }, () => {
     const name = uniqueName("web-test-content")
     containers.push(name)
     docker(["run", "-d", "--name", name, ...HARDENED, ...environment("isolated"), image])
-    const get = (path: string) => {
-      const { stdout } = docker([
-        ...["exec", name, "node", "--input-type=module", "-e"],
-        unixRequestScript("GET", path),
-      ])
-      const { status, headers, bodyBase64 } = JSON.parse(stdout) as {
-        status: number
-        headers: Record<string, string>
-        bodyBase64: string
-      }
-      return { status, headers, html: Buffer.from(bodyBase64, "base64").toString("utf8") }
-    }
-    await waitFor(
-      () => {
-        const running = docker(["inspect", "-f", "{{.State.Running}}", name]).stdout.trim()
-        if (running !== "true") {
-          throw fatalProbeError(docker(["logs", name], { allowFailure: true }).stderr)
-        }
-        return get("/health/ready").status === 200 ? true : undefined
-      },
-      15_000,
-      "web with test content"
+    await waitForWeb(name, "isolated")
+    const { dist, expected } = files()
+    const answers = Object.fromEntries(
+      ROUTES.map((route) => [route, askWeb(name, route)])
+    ) as Record<Route, Answer>
+    const version = labels["org.opencontainers.image.version"] ?? ""
+    // Only the place of what is wrong, never a page (CA-48).
+    const marks = (["/", "/pt-br", "/missing"] as const).flatMap((route) => {
+      const html = answers[route].body.toString("utf8")
+      const [once, rum] = [
+        html.split('<meta name="content-source" content="test">').length === 2,
+        /src="\/_astro\/rum-client\.[0-9a-f]+\.js"/.test(html),
+      ]
+      return [
+        ...(once ? [] : [`${route}: the mark of the content is not there once`]),
+        ...(rum ? [] : [`${route}: there is no RUM`]),
+      ]
+    })
+    assert.deepEqual(
+      [
+        ...marks,
+        ...answerProblems(answers, dist, expected, { version, indexed: false }),
+        ...askDestinations(name, pathsOfPages(dist, SITE)),
+        ...placesIn(logsOf(name), expected.sought).map((place) => `${place}, in the log`),
+      ],
+      []
     )
-    for (const [path, status] of [
-      ["/", 200],
-      ["/pt-br", 200],
-      ["/missing", 404],
-    ] as const) {
-      const page = get(path)
-      assert.equal(page.status, status, path)
-      assert.equal(page.headers["x-robots-tag"], "noindex", path)
-      assert.equal(page.html.match(/<meta name="content-source" content="test">/g)?.length, 1)
-      assert.match(page.html, /src="\/_astro\/rum-client\.[0-9a-f]+\.js"/, path)
+  })
+
+  it("has every invented SEO text in its place and none of the site, in its files, layers and configuration (CA-48)", () => {
+    const { dist, expected } = files()
+    assert.deepEqual(buildProblems(dist, expected), [])
+    const saved = saveImage(image, sandbox)
+    try {
+      // Only the bytes of the pinned base and of the installed packages are known.
+      pullPinned(NODE_IMAGE)
+      const originals = { base: layerDigests(NODE_IMAGE), candidates: installedPackages(ROOT) }
+      assert.deepEqual(imageTextProblems(saved, image, expected, originals), [])
+    } finally {
+      rmSync(saved, { recursive: true, force: true })
     }
   })
 
+  // Also with the SEO texts of the site or with their hashes, without which the release is not built (CA-48).
   it("is not built without its files, instead of using the ones of the site", () => {
     const empty = mkdtempSync(join(tmpdir(), "portfolio-no-content-"))
+    const testContent = join(ROOT, "apps/web/test/content")
+    const testSeo = join(ROOT, "apps/web/test/seo")
+    const WEB_SEO_SHA256 = checkoutSeoSha256(ROOT)
+    const cases: [target: string, options: Parameters<typeof buildReleaseImages>[1], RegExp][] = [
+      [TEST_CONTENT_IMAGE, {}, /content\/\w+\.json/],
+      [TEST_CONTENT_IMAGE, { testContent: empty, testSeo }, /content\/\w+\.json/],
+      [TEST_CONTENT_IMAGE, { testContent }, /pt-BR\.json: cannot be read/],
+      [TEST_CONTENT_IMAGE, { testContent, testSeo: empty }, /pt-BR\.json: cannot be read/],
+      [
+        TEST_CONTENT_IMAGE,
+        { testContent, testSeo: join(ROOT, "apps/web/seo") },
+        /needs the files of apps\/web\/test\/seo in place of seo: en\.json, pt-BR\.json/,
+      ],
+      // The right hashes, so that only their presence is wrong.
+      [
+        TEST_CONTENT_IMAGE,
+        { testContent, testSeo, args: { WEB_SEO_SHA256 } },
+        /test SEO texts are not of the checkout/,
+      ],
+      ["runtime-web", { args: { WEB_SEO_SHA256: "" } }, /WEB_SEO_SHA256.*did not complete/],
+    ]
     try {
-      for (const options of [{}, { testContent: empty }]) {
-        const target = `${TEST_CONTENT_IMAGE}:${uniqueName("absent")}`
+      for (const [target, options, problem] of cases) {
+        const tag = `${target}:${uniqueName("absent")}`
         assert.throws(
-          () =>
-            buildReleaseImages({ [TEST_CONTENT_IMAGE]: target }, { ...options, descriptorText }),
-          /content\/\w+\.json/
+          () => buildReleaseImages({ [target]: tag }, { ...options, descriptorText }),
+          problem
         )
-        assert.notEqual(docker(["image", "inspect", target], { allowFailure: true }).status, 0)
+        assert.notEqual(docker(["image", "inspect", tag], { allowFailure: true }).status, 0)
       }
     } finally {
       rmSync(empty, { recursive: true, force: true })

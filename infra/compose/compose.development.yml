@@ -186,6 +186,9 @@ services:
           path: ../../apps/web/src
           target: /src/apps/web/src
         - action: sync
+          path: ../../apps/web/seo
+          target: /src/apps/web/seo
+        - action: sync
           path: ../../packages/runtime-config/src
           target: /src/packages/runtime-config/src
         - action: sync

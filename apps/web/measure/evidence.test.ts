@@ -37,15 +37,15 @@ const BUILD = `1.2.3+${"d".repeat(40)}`
 const URL_OF = "http://127.0.0.1:1/"
 /** What the browser reads in the right page. */
 const SHOWN = { title: "A title", description: "A description", heading: "A heading" }
-const messagesOf = ({ title, description, heading }: typeof SHOWN) => {
-  const messages = { metadata: { title, description }, home: { heading } }
-  return { en: messages, "pt-BR": messages }
+const textsOf = (home: typeof SHOWN) => {
+  const seo = { en: { locale: "en", home }, "pt-BR": { locale: "pt-BR", home } } as const
+  return { seo: { real: seo, test: seo }, messages: { en: {}, "pt-BR": {} } }
 }
 const PAGES: SitePages = {
   home: { en: "/", "pt-BR": "/pt-br" },
   ...{ about: {}, experience: {}, projects: {}, blog: {}, contact: {} },
 }
-const plan = planOf({ real: PAGES, test: PAGES }, messagesOf(SHOWN))
+const plan = planOf({ real: PAGES, test: PAGES }, textsOf(SHOWN))
 const scenarioOf = (id: string): Scenario => {
   const found = [...plan.rf1, ...plan.rf2].find((scenario) => scenario.id === id)
   if (!found) throw new Error("no scenario")
@@ -693,7 +693,7 @@ describe("texts that the plan expects, once they leave the measurement", () => {
     heading: `${SECRET} heading`,
   }
   const { title, description, heading } = TEXTS
-  const synthetic = planOf({ real: PAGES, test: PAGES }, messagesOf(TEXTS))
+  const synthetic = planOf({ real: PAGES, test: PAGES }, textsOf(TEXTS))
   const own = synthetic.rf2.find(({ id }) => id === scenario.id)
   if (!own) throw new Error("no scenario")
   /** What a browser reads in the right page. */
@@ -737,6 +737,9 @@ describe("texts that the plan expects, once they leave the measurement", () => {
         [],
         [heading, heading],
         [heading, ""],
+        // One that was not shown as it was built.
+        [null],
+        [heading, null],
         [heading.slice(0, 9), heading.slice(9)],
         [title],
       ].map((headings): [Partial<PageState>, string] => [{ headings }, "visible headings are"]),
@@ -786,9 +789,9 @@ describe("body of a page that has one", () => {
   const [summary = [], one = [], two = []] = BODY
   const about = { en: "/about", "pt-BR": "/pt-br/sobre" }
   const pages: SitePages = { ...PAGES, about }
-  const { rf2: scenarios } = planOf({ real: pages, test: pages }, messagesOf(SHOWN), {
+  const { rf2: scenarios } = planOf({ real: pages, test: pages }, textsOf(SHOWN), {
     ...EXPECTATIONS,
-    about: { heading: "home.heading", islands: ["ThemeToggle"], body: () => BODY },
+    about: { texts: () => SHOWN, islands: ["ThemeToggle"], body: () => BODY },
   })
   const own = scenarios.find(({ id }) => id === "real about en light")
   if (!own) throw new Error("no scenario")

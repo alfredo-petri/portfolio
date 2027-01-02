@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
 import {
   cpSync,
@@ -9,13 +9,25 @@ import {
   rmSync,
   statSync,
   existsSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, relative, resolve } from "node:path"
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
+
+import { t } from "../i18n/messages.ts"
+import { LOCALES } from "../i18n/routes.ts"
+import { readPages } from "../server/pages.ts"
+import { astroEnvironment, copyApp, exitStatusOf } from "../test/app-copy.ts"
+import { astroCacheOf, checkoutBuild } from "../test/checkout-build.ts"
+import { unpublishedParts } from "../test/published.ts"
+import { headingsOf, isNotFoundPage } from "../test/seo.ts"
+import { discoveryFile } from "./discovery-files.ts"
+import { allElements, parsePage } from "./html.ts"
+import { openSeoFiles } from "./seo-origin.ts"
+import { seoProblems } from "./seo-output.ts"
+import { readSeo } from "./seo-texts.ts"
 
 const APP = resolve(import.meta.dirname, "../..")
 const ROOT = resolve(APP, "../..")
@@ -35,52 +47,38 @@ const RELEASED_RUM_NOTE =
   " route literals, SHA-256 error fingerprints and no `deployment.environment`, cookies, referrer, PII or CORS. The Playwright suite drives the real Node wrapper and RUM gateway in `production`, `preview` and `isolated` modes, runs Firefox and WebKit against a real HTTP server to verify the same-origin `Origin` header without cookie or referer, and measures the Home JavaScript budget with RUM enabled (102,945 B gzip). The browser script uses CORS mode on the same URL to preserve `Origin`, bounds error batches (20 spans, up to 3 sends), clamps timestamps to the D-059 window, checks `PerformanceObserver.supportedEntryTypes` and a prior visible state before sending CLS (background loads never shown send no CLS), uses CLS session windows, skips LCP on hidden loads and discards LCP entries after the first hidden (including records taken while hiding), and reports updated INP/CLS after returning to the tab; the P3s aggregation criterion uses the last `web_vital.value` per `service.instance.id` and metric.\n\nAlso apply the web wrapper review findings: only a missing file (including `ENAMETOOLONG`) answers 404 (other open or read errors answer 500 with `no-store`), raw `#` in the request target answers 400 without `Location`, `/_server-islands/*` answers the bilingual 404 on GET and POST, shutdown tests drain by events and pass the release file in both spawn branches (pending after 250 ms without it), descriptor checks poll until zero with a deadline on both client roots and a file larger than the socket buffer, aborts cover the 404 page, no TCP listener is asserted, a second process on the same socket exits with code 1 naming `WEB_SOCKET_PATH` while the first keeps serving, and test sockets stay in `tmpdir()`."
 // Served by the Node wrapper at runtime from the same computed origin; static builds emit them.
 const RUNTIME_GENERATED_FILES = ["robots.txt", "sitemap-0.xml", "sitemap-index.xml"] as const
-const BUILD_KEYS = [
-  "WEB_ADAPTER",
-  "WEB_RUM",
-  "WEB_CONTENT",
-  "VERCEL",
-  "VERCEL_ENV",
-  "VERCEL_GIT_COMMIT_SHA",
-  "GITHUB_SHA",
-  "SERVICE_VERSION",
-  "SERVICE_COMMIT_SHA",
-  "PUBLIC_ORIGIN",
-  "NODE_ENV",
-]
 
-const buildEnv = (extraEnv: Record<string, string>): NodeJS.ProcessEnv => {
-  const base = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => !BUILD_KEYS.includes(key))
-  )
-  return { ...base, ASTRO_TELEMETRY_DISABLED: "1", ...extraEnv }
+/** The command itself, and not pnpm, so that the limit ends the build. */
+const runBuild = (app: string, outDir: string, env: Record<string, string>, timeout: number) => {
+  const own = app === APP ? checkoutBuild(outDir) : { args: ["build", "--outDir", outDir], env: {} }
+  const result = spawnSync(join(app, "node_modules/.bin/astro"), own.args, {
+    cwd: app,
+    env: astroEnvironment({ ...env, ...own.env }),
+    encoding: "utf8",
+    timeout,
+    killSignal: "SIGKILL",
+  })
+  return { status: exitStatusOf(result), stderr: result.stderr }
 }
 
+// These two build the checkout. Its output may quote the site, so a failure does not show it.
 const build = (name: string, extraEnv: Record<string, string>, timeout = 30_000): string => {
   const outDir = join(OUT, name)
-  execFileSync("pnpm", ["exec", "astro", "build", "--outDir", outDir], {
-    cwd: APP,
-    env: buildEnv(extraEnv),
-    stdio: "pipe",
-    timeout,
-  })
+  const { status } = runBuild(APP, outDir, extraEnv, timeout)
+  if (status !== 0) throw new Error(`the build ${name} failed (exit ${status})`)
   return outDir
 }
 
-const buildFailure = (name: string, extraEnv: Record<string, string>): string => {
-  try {
-    execFileSync("pnpm", ["exec", "astro", "build", "--outDir", join(OUT, name)], {
-      cwd: APP,
-      env: buildEnv(extraEnv),
-      stdio: "pipe",
-    })
-  } catch (error) {
-    const failure = error as { status?: number; stderr?: Buffer | string }
-    expect(failure.status).not.toBe(0)
-    return String(failure.stderr ?? "")
-  }
-  throw new Error("Expected the build to fail")
+const expectBuildRefusal = (name: string, extraEnv: Record<string, string>, problem: RegExp) => {
+  const { status, stderr } = runBuild(APP, join(OUT, name), extraEnv, 25_000)
+  expect(status).not.toBe(0)
+  expect(problem.test(stderr), `says ${problem}`).toBe(true)
 }
+
+/** Whether a page has a text. A failure of these only says that, and never writes the page. */
+const has = (file: string, text: string): boolean => readFileSync(file, "utf8").includes(text)
+const sameBytes = (left: string, right: string): boolean =>
+  readFileSync(left).equals(readFileSync(right))
 
 const walk = (root: string): string[] => {
   const files: string[] = []
@@ -106,7 +104,7 @@ const withPreview = async <T>(outDir: string, use: (origin: string) => Promise<T
   const args = ["preview", "--ignore-lock", "--outDir", outDir, "--host", "127.0.0.1"]
   const server = spawn(join(APP, "node_modules/.bin/astro"), [...args, "--port", "0"], {
     cwd: APP,
-    env: buildEnv({ NO_COLOR: "1" }),
+    env: astroEnvironment({ NO_COLOR: "1" }),
     stdio: ["ignore", "pipe", "pipe"],
     detached: true,
   })
@@ -136,28 +134,44 @@ const withPreview = async <T>(outDir: string, use: (origin: string) => Promise<T
 const HTTP_PATHS = ["/", "/pt-br", "/blog", "/pt-br/blog"]
 
 /** What a visitor gets, without following a redirect that could hide the first answer. */
-const answersOf = (outDir: string) =>
+const responsesOf = (outDir: string) =>
   withPreview(outDir, async (origin) => {
-    const answers: Record<string, unknown> = {}
+    const responses: [path: string, status: number, html: string][] = []
     for (const path of HTTP_PATHS) {
       const response = await fetch(new URL(path, origin), {
         redirect: "manual",
         signal: AbortSignal.timeout(10_000),
       })
-      const html = await response.text()
-      answers[path] = {
-        status: response.status,
-        lang: /<html lang="([^"]+)"/.exec(html)?.[1],
-        headings: [...html.matchAll(/<h1[^>]*>([^<]*)<\/h1>/g)].map(([, text]) => text?.trim()),
-      }
+      responses.push([path, response.status, await response.text()])
     }
-    return answers
+    return responses
   })
 
-const NOT_FOUND = { status: 404, lang: "en", headings: ["Page not found", "Página não encontrada"] }
+/** The heading of the home of the checkout, only to compare: no failure may write it. */
+const ownSeo = (locale: "en" | "pt-BR") => readSeo(openSeoFiles(join(APP, "seo")))[locale]
+const ownHeading = (locale: "en" | "pt-BR"): string => ownSeo(locale).home.heading
+const NOT_FOUND_TITLES = LOCALES.map((locale) => t(locale, "notFound.title"))
+
+/**
+ * Which page each answer is. The status says what it has to be: a 404 is told by the catalogs and a home by its
+ * heading, so the same words in both change nothing.
+ */
+const answersOf = (responses: Awaited<ReturnType<typeof responsesOf>>, headingOf = ownHeading) =>
+  Object.fromEntries(
+    responses.map(([path, status, html]) => {
+      const lang = /<html lang="([^"]+)"/.exec(html)?.[1]
+      const headings = headingsOf(html, headingOf(lang === "pt-BR" ? "pt-BR" : "en"))
+      const isHome = headings.length === 1 && headings[0] === "its own"
+      const found = isHome ? "home" : "another page"
+      const missing = isNotFoundPage(html, NOT_FOUND_TITLES) ? "not found" : "another page"
+      return [path, { status, lang, page: status === 404 ? missing : found }]
+    })
+  )
+
+const NOT_FOUND = { status: 404, lang: "en", page: "not found" }
 const STATIC_ANSWERS = {
-  "/": { status: 200, lang: "en", headings: ["Alfredo - Portfolio"] },
-  "/pt-br": { status: 200, lang: "pt-BR", headings: ["Alfredo - Portfolio"] },
+  "/": { status: 200, lang: "en", page: "home" },
+  "/pt-br": { status: 200, lang: "pt-BR", page: "home" },
   "/blog": NOT_FOUND,
   "/pt-br/blog": NOT_FOUND,
 }
@@ -197,13 +211,26 @@ describe("web build with WEB_ADAPTER=node", () => {
     expect(existsSync(join(staticOut, "server"))).toBe(false)
   })
 
+  it("keeps the cache of Astro next to each output, where no other build replaces it", () => {
+    for (const out of [staticOut, nodeOut]) {
+      expect(existsSync(join(astroCacheOf(out), "vite-sync")), out).toBe(true)
+    }
+  })
+
   it("matches the complete file list and bytes of the static production build", () => {
     const client = join(nodeOut, "client")
     const staticFiles = walk(staticOut)
     expect(walk(client)).toEqual(staticFiles)
     expect(staticFiles).toEqual(expect.arrayContaining([...RUNTIME_GENERATED_FILES]))
     for (const file of staticFiles) {
-      expect(readFileSync(join(client, file)), file).toEqual(readFileSync(join(staticOut, file)))
+      expect(sameBytes(join(client, file), join(staticOut, file)), file).toBe(true)
+    }
+    // The last check of the build and the one of the image know these files by their bytes.
+    const pages = readPages(join(nodeOut, "server"))
+    for (const file of RUNTIME_GENERATED_FILES) {
+      expect(readFileSync(join(staticOut, file), "utf8"), file).toBe(
+        discoveryFile(file, ORIGIN, pages)
+      )
     }
   })
 
@@ -214,27 +241,50 @@ describe("web build with WEB_ADAPTER=node", () => {
     expect(files).not.toContain("pages.json")
     for (const page of pages) {
       const html = readFileSync(join(staticOut, page), "utf8")
-      expect(html, page).not.toMatch(/<form|<article|Content-Security-Policy|rum-client/i)
-      expect(html, page).not.toMatch(/about|sobre|projects|projetos|blog|contact|contato/)
+      // By the elements and where they lead: a text of the site may mention any page. A failure here does
+      // not write the page.
+      const isPublished = (path: string) =>
+        ["/", "/pt-br"].includes(path) || files.includes(path.slice(1))
+      expect(unpublishedParts(html, ORIGIN, isPublished), page).toEqual([])
+      expect(
+        unpublishedParts(html, ORIGIN, () => false),
+        page
+      ).toContain("a href")
+      expect(files.some((file) => file.includes("rum-client"))).toBe(false)
     }
-    for (const home of ["index.html", "pt-br/index.html"]) {
+    for (const [home, locale] of [
+      ["index.html", "en"],
+      ["pt-br/index.html", "pt-BR"],
+    ] as const) {
       const html = readFileSync(join(staticOut, home), "utf8")
-      expect(html, home).toMatch(/<h1[^>]*>Alfredo - Portfolio<\/h1>/)
-      expect(html.match(/<nav/g), home).toHaveLength(1)
+      const seo = ownSeo(locale)
+      expect(headingsOf(html, seo.home.heading), home).toEqual(["its own"])
+      expect(seoProblems(html, seo, "home", ORIGIN), home).toEqual([])
+      const navs = allElements(parsePage(html)).filter(({ tagName }) => tagName === "nav")
+      expect(navs.length, home).toBe(1)
     }
     const locations = readFileSync(join(staticOut, "sitemap-0.xml"), "utf8").match(/<loc>[^<]*/g)
     expect(locations).toEqual([`<loc>${ORIGIN}/`, `<loc>${ORIGIN}/pt-br`])
   })
 
   it("answers over HTTP with both homes and a real 404 where the blog will be", async () => {
-    expect(await answersOf(staticOut)).toEqual(STATIC_ANSWERS)
+    const responses = await responsesOf(staticOut)
+    expect(answersOf(responses)).toEqual(STATIC_ANSWERS)
+    // A home with the words of the 404 as its heading does not change which page the 404 is.
+    const same = answersOf(responses, () => NOT_FOUND_TITLES[0] ?? "")
+    expect([same["/blog"], same["/pt-br/blog"]]).toEqual([NOT_FOUND, NOT_FOUND])
 
-    // The control: the same build with a page that should not be there yet.
-    const early = join(OUT, "static-early-blog")
-    cpSync(staticOut, early, { recursive: true })
-    mkdirSync(join(early, "blog"))
-    cpSync(join(early, "index.html"), join(early, "blog/index.html"))
-    expect(await answersOf(early)).toEqual({ ...STATIC_ANSWERS, "/blog": STATIC_ANSWERS["/"] })
+    // The controls: the same build with a page that should not be there yet, and with a home as its 404.
+    const wrong = join(OUT, "static-wrong-pages")
+    cpSync(staticOut, wrong, { recursive: true })
+    mkdirSync(join(wrong, "blog"))
+    cpSync(join(wrong, "index.html"), join(wrong, "blog/index.html"))
+    cpSync(join(wrong, "index.html"), join(wrong, "404.html"))
+    expect(answersOf(await responsesOf(wrong))).toEqual({
+      ...STATIC_ANSWERS,
+      "/blog": STATIC_ANSWERS["/"],
+      "/pt-br/blog": { ...NOT_FOUND, page: "another page" },
+    })
   }, 60_000)
 
   it("records the published pages for the server, outside the public files (CA-17)", () => {
@@ -262,29 +312,14 @@ describe("web build with WEB_ADAPTER=node", () => {
       name: string,
       mutate: (app: string) => void = () => {}
     ): { name: string; bytes: Buffer } => {
-      const root = join(CSS_TMP, name)
-      const app = join(root, "apps", "web")
-      mkdirSync(app, { recursive: true })
-      const excluded = new Set(["node_modules", "dist", ".astro", "test-results", ".cache"])
-      cpSync(APP, app, {
-        recursive: true,
-        filter: (source) => {
-          const rel = relative(APP, source)
-          const first = rel.split(/[\\/]/)[0] ?? ""
-          return rel === "" || !excluded.has(first)
-        },
-      })
-      symlinkSync(join(APP, "node_modules"), join(app, "node_modules"))
-      cpSync(join(ROOT, "package.json"), join(root, "package.json"))
+      const app = copyApp(join(CSS_TMP, name))
       writeFileSync(join(app, "src", "rum", "css-probe.ts"), `export const probe = "${cssProbe}"\n`)
       mutate(app)
       const out = join(CSS_TMP, `${name}-out`)
-      execFileSync(join(app, "node_modules", ".bin", "astro"), ["build", "--outDir", out], {
-        cwd: app,
-        env: buildEnv({ VERCEL_ENV: "production", VERCEL_GIT_COMMIT_SHA: COMMIT }),
-        stdio: "pipe",
-        timeout: 60_000,
-      })
+      const env = { VERCEL_ENV: "production", VERCEL_GIT_COMMIT_SHA: COMMIT }
+      const { status, stderr } = runBuild(app, out, env, 60_000)
+      // All the texts of a copy are invented, so here the output can be shown.
+      expect(status, stderr).toBe(0)
       const cssFiles = walk(out).filter((file) => file.endsWith(".css"))
       expect(cssFiles, name).toHaveLength(1)
       const cssFile = cssFiles[0]
@@ -351,9 +386,9 @@ describe("web build with WEB_ADAPTER=node", () => {
     }
     for (const root of [staticOut, join(nodeOut, "client")]) {
       for (const page of ["index.html", "pt-br/index.html", "404.html"]) {
-        expect(readFileSync(join(root, page), "utf8"), page).not.toContain("rum/v1/traces")
+        expect(has(join(root, page), "rum/v1/traces"), page).toBe(false)
       }
-      expect(scriptText(root)).not.toContain("rum/v1/traces")
+      expect(scriptText(root).includes("rum/v1/traces")).toBe(false)
       expect(walk(root).some((file) => file.includes("rum-client"))).toBe(false)
     }
 
@@ -380,26 +415,24 @@ describe("web build with WEB_ADAPTER=node", () => {
     const nodeRumClient = join(nodeRum, "client")
     for (const root of [staticRum, nodeRumClient]) {
       for (const page of ["index.html", "pt-br/index.html", "404.html"]) {
-        expect(readFileSync(join(root, page), "utf8"), page).toContain("module")
+        expect(has(join(root, page), "module"), page).toBe(true)
       }
-      expect(scriptText(root)).toContain("rum/v1/traces")
+      expect(scriptText(root).includes("rum/v1/traces")).toBe(true)
     }
     expect(walk(staticRum)).toEqual(walk(nodeRumClient))
     for (const file of walk(staticRum)) {
-      expect(readFileSync(join(staticRum, file)), file).toEqual(
-        readFileSync(join(nodeRumClient, file))
-      )
+      expect(sameBytes(join(staticRum, file), join(nodeRumClient, file)), file).toBe(true)
     }
-    expect(readFileSync(join(staticRum, "index.html"))).not.toEqual(
-      readFileSync(join(staticOut, "index.html"))
-    )
-    expect(
-      buildFailure("invalid-rum-flag", {
+    expect(sameBytes(join(staticRum, "index.html"), join(staticOut, "index.html"))).toBe(false)
+    expectBuildRefusal(
+      "invalid-rum-flag",
+      {
         WEB_RUM: "on",
         VERCEL_ENV: "production",
         VERCEL_GIT_COMMIT_SHA: COMMIT,
-      })
-    ).toMatch(/Invalid WEB_RUM/)
+      },
+      /Invalid WEB_RUM/
+    )
   }, 120_000)
 
   it.each([
@@ -461,7 +494,7 @@ describe("web build with WEB_ADAPTER=node", () => {
   ])(
     "refuses %s",
     (name, env, expected) => {
-      expect(buildFailure(name.replaceAll(" ", "-"), env)).toMatch(expected)
+      expectBuildRefusal(name.replaceAll(" ", "-"), env, expected)
     },
     30_000
   )
@@ -474,7 +507,7 @@ describe("web build with WEB_ADAPTER=node", () => {
     })
     expect(walk(other)).toEqual(walk(staticOut))
     for (const file of walk(staticOut)) {
-      expect(readFileSync(join(other, file)), file).toEqual(readFileSync(join(staticOut, file)))
+      expect(sameBytes(join(other, file), join(staticOut, file)), file).toBe(true)
     }
     expect(existsSync(join(other, "client"))).toBe(false)
     expect(existsSync(join(other, "server"))).toBe(false)
@@ -483,17 +516,16 @@ describe("web build with WEB_ADAPTER=node", () => {
   it("uses only the explicit version and commit metadata in Docker builds", () => {
     const pages = ["index.html", "pt-br/index.html", "404.html"]
     for (const page of pages) {
-      const html = readFileSync(join(nodeOut, "client", page), "utf8")
-      expect(html).toContain(`name="version" content="${VERSION}+${COMMIT}"`)
-      expect(html).not.toContain(OTHER_COMMIT)
+      const file = join(nodeOut, "client", page)
+      expect(has(file, `name="version" content="${VERSION}+${COMMIT}"`), page).toBe(true)
+      expect(has(file, OTHER_COMMIT), page).toBe(false)
     }
     for (const page of ["index.html", "pt-br/index.html"]) {
-      const html = readFileSync(join(nodeOut, "client", page), "utf8")
-      expect(html).not.toContain('name="robots"')
-      expect(html).toContain(`<link rel="canonical" href="${ORIGIN}`)
+      const file = join(nodeOut, "client", page)
+      expect(has(file, 'name="robots"'), page).toBe(false)
+      expect(has(file, `<link rel="canonical" href="${ORIGIN}`), page).toBe(true)
     }
-    expect(readFileSync(join(nodeOut, "client", "404.html"), "utf8")).toContain(
-      '<meta name="robots" content="noindex">'
-    )
+    const notFound = join(nodeOut, "client", "404.html")
+    expect(has(notFound, '<meta name="robots" content="noindex">')).toBe(true)
   })
 })

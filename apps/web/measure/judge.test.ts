@@ -4,6 +4,7 @@ import { sitePages } from "../src/content/pages.ts"
 import { parseContent } from "../src/content/schema.ts"
 import { routeForPath } from "../src/rum/contract.ts"
 import { emptyContent } from "../src/test/content.ts"
+import { inventedSeo } from "../src/test/seo.ts"
 import { readTestContent } from "../src/test/test-content.ts"
 import { readMessages } from "./current-plan.ts"
 import { problemsOf } from "./judge.ts"
@@ -31,12 +32,17 @@ const BASES = {
 const IMAGES = `1.2.3+${"d".repeat(40)}`
 const BUILDS = { static: `1.2.3+${"a".repeat(40)}`, real: IMAGES, test: IMAGES }
 const NOW = new Date("2026-12-29T12:00:00Z")
+/** Each content has its own texts, so that one in the place of another is noticed. */
+const TEXTS = {
+  seo: { real: inventedSeo("site"), test: inventedSeo("test") },
+  messages: readMessages(),
+}
 const plan = planOf(
   {
     real: sitePages(parseContent(emptyContent(), NOW)),
     test: sitePages(readTestContent(NOW)),
   },
-  readMessages()
+  TEXTS
 )
 
 const pageOf = ({ surface, path, theme, expected }: Scenario): PageEvidence => ({
@@ -324,9 +330,10 @@ describe("samples of RF1 (CA-35)", () => {
 describe("proof of what the pages show (CA-35)", () => {
   it("is never a text as the browser read it, even when it is the right one", () => {
     const [title, description, heading] = ["A title", "A description", "A heading"]
-    const texts = { metadata: { title, description }, home: { heading } }
+    const home = { title, description, heading }
+    const seo = { en: { locale: "en", home }, "pt-BR": { locale: "pt-BR", home } } as const
     const pages = sitePages(parseContent(emptyContent(), NOW))
-    const own = planOf({ real: pages, test: pages }, { en: texts, "pt-BR": texts })
+    const own = planOf({ real: pages, test: pages }, { ...TEXTS, seo: { real: seo, test: seo } })
     // Their types already forbid it, but a file has no types.
     const asRead = <T extends { readonly page: PageEvidence | null }>(sample: T): T => ({
       ...sample,
@@ -372,15 +379,39 @@ describe("proof of what the pages show (CA-35)", () => {
     ])
   })
 
+  it("is of the content of its image, unless both have the same text (CA-48)", () => {
+    const pages = sitePages(parseContent(emptyContent(), NOW))
+    const problemsWith = (test: typeof TEXTS.seo.test) => {
+      const own = planOf({ real: pages, test: pages }, { ...TEXTS, seo: { ...TEXTS.seo, test } })
+      // The image with test content shows what the real one has to, in everything else as it should.
+      const shown = new Map(own.rf2.map((scenario) => [scenario.id, scenario.expected]))
+      const rf2 = own.rf2.map((scenario) => {
+        const other = shown.get(scenario.id.replace("test ", "real ")) ?? scenario.expected
+        const { title, description, heading } = other
+        const page = { ...pageOf(scenario), title, description, headings: [heading] }
+        return { ...rf2Of(scenario), page }
+      })
+      return problemsOf({
+        ...{ plan: { ...own, rf1: [] }, bases: BASES, builds: BUILDS },
+        ...{ rf1: [], rf2, rum: [] },
+      }).filter((problem) => !problem.startsWith("RUM "))
+    }
+    const problems = problemsWith(TEXTS.seo.test)
+    expect(problems).toHaveLength(12)
+    expect(problems.every((problem) => problem.startsWith("RF2 test home "))).toBe(true)
+    expect(problemsWith(TEXTS.seo.real)).toEqual([])
+  })
+
   it("is enough with the body of the plan, and refuses any other one", () => {
     const pages = {
       ...sitePages(parseContent(emptyContent(), NOW)),
       about: { en: "/about", "pt-BR": "/pt-br/sobre" },
     }
-    const own = planOf({ real: pages, test: pages }, readMessages(), {
+    const own = planOf({ real: pages, test: pages }, TEXTS, {
       ...EXPECTATIONS,
       about: {
         ...{ heading: "nav.about", islands: ["ThemeToggle"] },
+        texts: () => ({ title: "About title", description: "About description" }),
         body: (source, locale) => [["paragraph", `Invented ${source} text in ${locale}.`]],
       },
     })

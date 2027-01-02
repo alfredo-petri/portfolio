@@ -1,12 +1,9 @@
 ---
-import { t } from "@/i18n/messages"
-import type { Locale } from "@/i18n/routes"
-
 interface Props {
-  locale: Locale
+  heading: string
 }
 
-const { locale } = Astro.props
+const { heading } = Astro.props
 ---
 
-<h1 class="text-3xl font-semibold tracking-tight">{t(locale, "home.heading")}</h1>
+<h1 class="text-3xl font-semibold tracking-tight">{heading}</h1>

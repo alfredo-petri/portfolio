@@ -16,8 +16,11 @@ export interface PageState {
   readonly title: string
   readonly description: string | null
   readonly canonical: string | null
-  /** Only the headings that a person would see. */
-  readonly headings: readonly string[]
+  /**
+   * Only the headings that a person would see, as they were built. `null` is one that is shown in another way,
+   * or with a part that nobody sees: it has no text to prove.
+   */
+  readonly headings: readonly (string | null)[]
   /** `null` when nothing read it, which refuses any page that has to show one. */
   readonly body: PageBody | null
   readonly theme: string
@@ -32,6 +35,20 @@ export interface PageState {
 /** Runs in the page, serialized, so it must not reference anything outside its own body. */
 export function readPageState(): PageState {
   const [navigation] = performance.getEntriesByType("navigation") as PerformanceNavigationTiming[]
+  const isSeen = (element: Element) =>
+    element.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+    element.getBoundingClientRect().height > 0
+  // What is shown has the spaces together, and no other difference is taken: a style could make a wrong
+  // heading look like the right one.
+  const together = (text: string) => text.replaceAll(/[ \t\n\f\r]+/g, " ").replaceAll(/^ | $/g, "")
+  const headingText = (heading: HTMLElement) => {
+    const { textContent, innerText } = heading
+    const parts = [...heading.querySelectorAll("*")]
+    return together(textContent) === together(innerText) &&
+      parts.every((part) => together(part.textContent) === "" || isSeen(part))
+      ? textContent
+      : null
+  }
   const meta = (name: string) =>
     [...document.querySelectorAll<HTMLMetaElement>(`meta[name="${name}"]`)].map(
       ({ content }) => content
@@ -41,16 +58,13 @@ export function readPageState(): PageState {
     status: navigation?.responseStatus ?? 0,
     redirects: navigation?.redirectCount ?? -1,
     lang: document.documentElement.lang,
-    title: document.title,
+    // As it was written: `document.title` takes spaces out, and the plan keeps them.
+    title: document.querySelector("head > title")?.textContent ?? "",
     description: meta("description")[0] ?? null,
     canonical: document.querySelector<HTMLLinkElement>('link[rel="canonical"]')?.href ?? null,
     headings: [...document.querySelectorAll<HTMLElement>("main h1")]
-      .filter(
-        (heading) =>
-          heading.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
-          heading.getBoundingClientRect().height > 0
-      )
-      .map((heading) => heading.innerText),
+      .filter(isSeen)
+      .map(headingText),
     // The home has none yet. The first page with a body has to be read here, in this same visit.
     body: null,
     theme: document.documentElement.classList.contains("dark") ? "dark" : "light",
