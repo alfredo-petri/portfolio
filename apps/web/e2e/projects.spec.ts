@@ -307,7 +307,7 @@ const startProjectsSite = (projects: Record<string, unknown>[]) =>
     defer(cleanup)
     const app = copyApp(join(root, "copy"), { projects })
     // The RUM is measured elsewhere: without it, this copy has no request of its own to make.
-    const build = await buildNodeWeb(app, { rum: false })
+    const build = buildNodeWeb(app, { rum: false })
     /** The exact addresses of the files that the build wrote for the browser, pages apart. */
     const assets = new Set(
       readdirSync(build.clientDir, { recursive: true, encoding: "utf8" })

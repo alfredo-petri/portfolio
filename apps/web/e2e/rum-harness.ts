@@ -39,6 +39,48 @@ const BUILD_KEYS = [
   "NODE_ENV",
 ]
 
+/** For a `beforeAll` that builds, with time to also start what it serves and to undo a failure. */
+export const BUILD_HOOK_TIMEOUT_MS = 150_000
+
+const messageOf = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error)
+
+/**
+ * Starts things that are closed together. `defer` takes how to undo each one, and the last one goes
+ * first. If one does not start, the others are undone before the error goes on.
+ */
+export const startTogether = async <T extends object>(
+  start: (defer: (undo: () => unknown) => void) => Promise<T>
+): Promise<T & { close: () => Promise<void> }> => {
+  const undos: (() => unknown)[] = []
+  const undoAll = async (): Promise<void> => {
+    const failures: unknown[] = []
+    for (const undo of undos.reverse()) {
+      try {
+        await undo()
+      } catch (error) {
+        failures.push(error)
+      }
+    }
+    if (failures.length > 0) {
+      throw new AggregateError(failures, failures.map(messageOf).join("; "))
+    }
+  }
+  let closing: Promise<void> | undefined
+  const close = () => (closing ??= undoAll())
+  try {
+    const started = await start((undo) => {
+      undos.push(undo)
+    })
+    return { ...started, close }
+  } catch (error) {
+    await close().catch((failure: unknown) => {
+      throw new AggregateError([error, failure], `${messageOf(error)}; ${messageOf(failure)}`)
+    })
+    throw error
+  }
+}
+
 export type WebBuild = {
   outDir: string
   clientDir: string
@@ -48,7 +90,7 @@ export type WebBuild = {
 }
 
 /** `app` may be a disposable copy of the web, with other pages or content. */
-export const buildNodeWeb = (app = APP): WebBuild => {
+export const buildNodeWeb = (app = APP, { rum = true }: { rum?: boolean } = {}): WebBuild => {
   // Always below the app, where the build finds its packages.
   const cache = app === APP ? CACHE : app
   mkdirSync(cache, { recursive: true })
@@ -62,7 +104,8 @@ export const buildNodeWeb = (app = APP): WebBuild => {
       ...base,
       ASTRO_TELEMETRY_DISABLED: "1",
       WEB_ADAPTER: "node",
-      WEB_RUM: "true",
+      // Without the RUM the flag has to be absent: the build refuses any other value.
+      ...(rum ? { WEB_RUM: "true" } : {}),
       PUBLIC_ORIGIN: ORIGIN,
       SERVICE_VERSION: VERSION,
       SERVICE_COMMIT_SHA: COMMIT,
