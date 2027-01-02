@@ -1,0 +1,156 @@
+---
+import type { SiteContent } from "@/content/schema"
+
+interface Props {
+  profile: SiteContent["profile"]["en"]
+  fallbackTitle: string
+}
+
+const { profile, fallbackTitle } = Astro.props
+
+const TRAIL =
+  "M230 384C274 364 326 386 368 370S438 348 420 330S346 318 352 298S430 284 430 262S378 244 386 224S446 210 442 190S412 174 422 160S456 148 452 132S452 108 470 62"
+const STOPS = [
+  [230, 384],
+  [420, 330],
+  [430, 262],
+  [442, 190],
+] as const
+---
+
+{profile === null ? (
+  <h1 class="text-3xl font-semibold tracking-tight">{fallbackTitle}</h1>
+) : (
+  <div class="grid grid-cols-1 gap-8 md:gap-10">
+    <div class="grid grid-cols-1 gap-4">
+      <h1 class="text-3xl font-semibold tracking-tight text-balance break-words sm:text-4xl lg:text-5xl">
+        {profile.headline}
+      </h1>
+      <p class="text-muted-foreground max-w-prose text-lg break-words">{profile.introduction}</p>
+    </div>
+    {/* Narrow screens crop the sides: the sun, the trail and the summit stay between x 180 and 780. */}
+    <svg
+      aria-hidden="true"
+      focusable="false"
+      viewBox="0 0 960 400"
+      width="960"
+      height="400"
+      preserveAspectRatio="xMidYMax slice"
+      fill="none"
+      class="border-border from-background to-muted pointer-events-none block aspect-3/2 h-auto w-full overflow-hidden rounded-lg border bg-linear-to-b sm:aspect-12/5"
+    >
+      <g class="fill-primary">
+        <circle cx="290" cy="104" r="80" opacity="0.08" />
+        <circle cx="290" cy="104" r="54" opacity="0.14" />
+        <circle cx="290" cy="104" r="30" opacity="0.5" />
+      </g>
+
+      <path
+        class="far"
+        d="M0 236L70 196L128 214L210 158L268 190L330 168L420 214L540 200L618 164L690 196L760 148L842 200L900 176L960 204V400H0Z"
+      />
+      <path class="fill-background" opacity="0.5" d="M0 246Q240 214 480 236T960 226V300H0Z" />
+      <path
+        class="near"
+        d="M0 276L88 226L150 250L232 204L300 246L640 252L716 200L784 238L868 190L960 244V400H0Z"
+      />
+
+      <path
+        class="massif fill-chart-2"
+        d="M150 340L226 268L262 278L318 204L346 214L404 128L424 134L470 62L508 112L528 108L584 186L612 180L676 256L704 250L800 340V400H150Z"
+      />
+      <path
+        class="fill-chart-4"
+        d="M470 62L508 112L528 108L584 186L612 180L676 256L704 250L800 340V400H520L498 330L522 286L480 232L496 186L462 138L476 108Z"
+      />
+      <path
+        class="fill-chart-3"
+        d="M318 204L346 214L334 262L356 310L322 372H286L304 306L296 262ZM404 128L424 134L416 176L436 226L410 282L392 232L398 180ZM612 180L584 186L572 240L590 290L566 350L612 320L604 260L620 222Z"
+      />
+
+      <path
+        class="fill-chart-1"
+        d="M470 62L424 134L404 128L376 169L392 166L398 186L414 160L428 188L440 156L452 178L462 138L476 108ZM318 204L296 233L306 228L314 236L326 222L338 230L346 214Z"
+      />
+      <path
+        class="fill-chart-1"
+        opacity="0.75"
+        d="M470 62L508 112L528 108L552 141L536 140L526 164L512 138L500 168L486 172L462 138L476 108ZM612 180L584 186L590 204L602 196L612 212L622 200L634 206Z"
+      />
+
+      <path
+        class="fill-chart-5"
+        d="M0 330L90 306L190 334L300 352L430 340L560 360L690 336L820 312L960 338V400H0ZM96 316l9-32 9 32zM118 321l8-26 8 26zM204 342l8-28 8 28zM224 346l10-36 10 36zM742 330l8-30 8 30zM760 326l10-34 10 34zM784 322l7-24 7 24zM870 328l9-32 9 32z"
+      />
+
+      <g stroke-linecap="round" stroke-linejoin="round">
+        <path class="stroke-chart-5" stroke-width="9" d={TRAIL} />
+        <path class="trail stroke-primary" stroke-width="4" pathLength="1" d={TRAIL} />
+      </g>
+      <g class="fill-chart-5 stroke-primary" stroke-width="3">
+        {STOPS.map(([x, y]) => (
+          <circle class="stop" cx={x} cy={y} r="6" />
+        ))}
+      </g>
+      <g class="summit">
+        <path class="stroke-foreground" stroke-width="2.5" d="M470 62V30" />
+        <path class="fill-primary" d="M470 30L494 38L470 46Z" />
+        <circle class="fill-chart-5 stroke-primary" stroke-width="3" cx="470" cy="62" r="6" />
+      </g>
+    </svg>
+  </div>
+)}
+
+<style>
+  .far {
+    fill: color-mix(in oklab, var(--foreground) 12%, var(--background));
+  }
+
+  .near {
+    fill: color-mix(in oklab, var(--foreground) 22%, var(--background));
+  }
+
+  /* The drawing is already complete without these rules, which only replay the climb once. */
+  @media (prefers-reduced-motion: no-preference) {
+    .trail {
+      animation: intro-trail 1.4s ease-in-out backwards;
+    }
+
+    .stop,
+    .summit {
+      animation: intro-appear 0.3s ease-out backwards;
+    }
+
+    .stop:nth-of-type(2) {
+      animation-delay: 0.5s;
+    }
+
+    .stop:nth-of-type(3) {
+      animation-delay: 0.7s;
+    }
+
+    .stop:nth-of-type(4) {
+      animation-delay: 0.9s;
+    }
+
+    .summit {
+      animation-delay: 1.2s;
+    }
+  }
+
+  @keyframes intro-trail {
+    from {
+      stroke-dasharray: 0 2;
+    }
+
+    to {
+      stroke-dasharray: 1 2;
+    }
+  }
+
+  @keyframes intro-appear {
+    from {
+      opacity: 0;
+    }
+  }
+</style>
