@@ -1,0 +1,71 @@
+---
+import ProjectGrid from "@/features/projects/components/ProjectGrid.astro"
+import type { ProjectCardLabels } from "@/features/projects/labels"
+import type { ProjectView } from "@/features/projects/projects"
+
+/** The page chooses, limits and authorizes the items of its language. All of them appear here. */
+interface Props {
+  specialties: { heading: string; items: readonly string[] }
+  projects: {
+    heading: string
+    items: readonly ProjectView[]
+    labels: ProjectCardLabels
+    cta: { label: string; href: string }
+  }
+  experiences: {
+    heading: string
+    items: readonly { label: string; href: string; summary: string }[]
+  }
+}
+
+const { specialties, projects, experiences } = Astro.props
+const sectionClass = "mt-12 grid min-w-0 grid-cols-1 gap-6 wrap-anywhere first:mt-0"
+const headingClass = "text-2xl font-semibold tracking-tight"
+const linkClass =
+  "text-foreground decoration-primary focus-visible:outline-foreground inline-block min-h-6 min-w-6 rounded-md underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2"
+---
+
+{specialties.items.length > 0 && (
+  <section aria-labelledby="home-specialties" class={sectionClass}>
+    <h2 id="home-specialties" class={headingClass}>
+      {specialties.heading}
+    </h2>
+    <ul role="list" class="flex flex-wrap gap-2">
+      {specialties.items.map((specialty) => (
+        <li class="border-border max-w-full rounded-md border px-3 py-1 text-sm">{specialty}</li>
+      ))}
+    </ul>
+  </section>
+)}
+{projects.items.length > 0 && (
+  <section aria-labelledby="home-projects" class={sectionClass}>
+    <h2 id="home-projects" class={headingClass}>
+      {projects.heading}
+    </h2>
+    <ProjectGrid projects={projects.items} labels={projects.labels} headingLevel={3} />
+    <p>
+      <a href={projects.cta.href} class:list={[linkClass, "font-medium"]}>
+        {projects.cta.label}
+      </a>
+    </p>
+  </section>
+)}
+{experiences.items.length > 0 && (
+  <section aria-labelledby="home-experiences" class={sectionClass}>
+    <h2 id="home-experiences" class={headingClass}>
+      {experiences.heading}
+    </h2>
+    <ul role="list" class="divide-border border-border divide-y border-y">
+      {experiences.items.map(({ label, href, summary }) => (
+        <li class="grid grid-cols-1 gap-1 py-4">
+          <h3 class="text-lg leading-snug font-semibold tracking-tight">
+            <a href={href} class={linkClass}>
+              {label}
+            </a>
+          </h3>
+          <p class="text-muted-foreground max-w-prose text-sm leading-relaxed">{summary}</p>
+        </li>
+      ))}
+    </ul>
+  </section>
+)}
