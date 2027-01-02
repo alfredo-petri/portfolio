@@ -1,0 +1,19 @@
+---
+import about from "./scenes/about.svg?raw"
+import contact from "./scenes/contact.svg?raw"
+import experience from "./scenes/experience.svg?raw"
+import home from "./scenes/home.svg?raw"
+import projects from "./scenes/projects.svg?raw"
+
+// As text: an SVG imported as a component also leaves a copy of the file in the build.
+const SCENES = { home, about, experience, projects, contact }
+
+interface Props {
+  /** Once per page: the IDs inside each drawing are fixed. */
+  scene: keyof typeof SCENES
+}
+
+const markup = SCENES[Astro.props.scene].replace(' xmlns="http://www.w3.org/2000/svg"', "").trim()
+---
+
+<Fragment set:html={markup} />

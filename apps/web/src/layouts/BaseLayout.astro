@@ -35,13 +35,16 @@ const { locale, routeId } = Astro.props
         <ThemeToggle client:load label={t(locale, "theme.label")} />
       </div>
     </SiteHeader>
-    <main
-      id="main"
-      tabindex="-1"
-      class="mx-auto w-full max-w-5xl flex-1 px-4 py-8 focus:outline-none md:px-6"
-    >
-      <slot />
-    </main>
+    {/* As wide as the page without the scrollbar: the scenes measure it to reach both edges. */}
+    <div class="@container flex flex-1 flex-col">
+      <main
+        id="main"
+        tabindex="-1"
+        class="mx-auto w-full max-w-5xl flex-1 px-4 py-8 focus:outline-none md:px-6"
+      >
+        <slot />
+      </main>
+    </div>
     <footer class="border-border text-muted-foreground border-t">
       <p class="mx-auto max-w-5xl px-4 py-6 text-sm md:px-6">{t(locale, "metadata.title")}</p>
     </footer>

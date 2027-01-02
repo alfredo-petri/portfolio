@@ -2,6 +2,8 @@
 import { t } from "@/i18n/messages"
 import type { Locale } from "@/i18n/routes"
 
+import Landscape from "./landscape/Landscape.astro"
+
 interface Props {
   locale: Locale
 }
@@ -10,3 +12,4 @@ const { locale } = Astro.props
 ---
 
 <h1 class="text-3xl font-semibold tracking-tight">{t(locale, "home.heading")}</h1>
+<Landscape scene="home" />
