@@ -197,8 +197,10 @@ hash_sql="select md5(string_agg(hash, ',' order by id)) from drizzle.__drizzle_m
 [ "$(run_psql "$SOURCE" -Atc "$rate_limit_sql")" = "u,1" ] || fail "the source rate limit table is not ready"
 
 # One transaction of the backup login exports the snapshot, reads the counts in it and stays open for
-# as long as pg_dump uses it. The session ends when descriptor 3 closes.
+# as long as pg_dump uses it. The session ends when descriptor 3 closes. Its output files are created
+# here because the loop below may read them before the background session gets to open them.
 mkfifo -m 600 "$WORKDIR/snapshot.in"
+: >"$WORKDIR/snapshot.out" 2>"$WORKDIR/snapshot.err"
 run_role_psql portfolio_backup "$backup_password" "$SOURCE" -At \
   <"$WORKDIR/snapshot.in" >"$WORKDIR/snapshot.out" 2>"$WORKDIR/snapshot.err" &
 snapshot_session=$!

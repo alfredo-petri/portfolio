@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 import { redactSecrets, skipsBackupDrill } from "./testing/backup-drill.ts"
 
@@ -15,7 +15,7 @@ const TEST_TIMEOUT_MS = DRILL_TIMEOUT_MS + 30_000
 
 // `tamper` is SQL that the script runs on the restored database before comparing it.
 const runDrill = (tamper?: string, env: NodeJS.ProcessEnv = {}) => {
-  const tempRoot = mkdtempSync(join(tmpdir(), "portfolio-backup-test-"))
+  const tempRoot = mkdtempSync(resolve(tmpdir(), "portfolio-backup-test-"))
   try {
     const result = spawnSync("sh", tamper ? [SCRIPT, tamper] : [SCRIPT], {
       encoding: "utf8",
@@ -31,6 +31,25 @@ const runDrill = (tamper?: string, env: NodeJS.ProcessEnv = {}) => {
     }
   } finally {
     rmSync(tempRoot, { recursive: true, force: true })
+  }
+}
+
+// Puts a substitute in front of a command of the script. SHIM_RECORD tells it where to record that
+// it ran. TMPDIR is relative and has a space and a literal `$`, all of them valid in a path.
+const withShim = (
+  command: string,
+  source: string,
+  check: (env: NodeJS.ProcessEnv, record: string) => void
+) => {
+  const root = mkdtempSync(resolve(tmpdir(), "portfolio shim $USER-"))
+  const record = join(root, "record")
+  writeFileSync(join(root, command), source, { mode: 0o755 })
+  vi.stubEnv("TMPDIR", relative(process.cwd(), root))
+  try {
+    check({ PATH: `${root}:${process.env.PATH}`, SHIM_RECORD: record }, record)
+  } finally {
+    vi.unstubAllEnvs()
+    rmSync(root, { recursive: true, force: true })
   }
 }
 
@@ -82,30 +101,55 @@ describe.skipIf(skipsBackupDrill(process.env))("CA22 backup and restore", () => 
 
   // Rootless Docker picks the published port without seeing the ones in use on the host.
   it("tries another port when the chosen one is taken", { timeout: TEST_TIMEOUT_MS }, () => {
-    const bin = mkdtempSync(join(tmpdir(), "portfolio-docker-shim-"))
-    const refused = join(bin, "refused")
-    writeFileSync(
-      join(bin, "docker"),
+    withShim(
+      "docker",
       `#!/bin/sh
 PATH="\${PATH#*:}"
-if [ "$3 $4" = "run -d" ] && [ ! -e "${refused}" ]; then
-  : >"${refused}"
+if [ "$3 $4" = "run -d" ] && [ ! -e "$SHIM_RECORD" ]; then
+  : >"$SHIM_RECORD"
   echo "listen tcp4 127.0.0.1:33290: bind: address already in use" >&2
   exit 125
 fi
 exec docker "$@"
 `,
-      { mode: 0o755 }
-    )
-    try {
-      const result = runDrill(undefined, { PATH: `${bin}:${process.env.PATH}` })
+      (env, refused) => {
+        const result = runDrill(undefined, env)
 
-      expect(existsSync(refused)).toBe(true)
-      expect(result).toMatchObject({ status: 0, stderr: "", leftovers: [] })
-    } finally {
-      rmSync(bin, { recursive: true, force: true })
-    }
+        expect(existsSync(refused)).toBe(true)
+        expect(result).toMatchObject({ status: 0, stderr: "", leftovers: [] })
+      }
+    )
   })
+
+  // The session creates its files only after it opens its input. Here that input resolves through
+  // the threads of the script's own process, so the script opens it and its background session
+  // cannot, not even as root. The files are then never there unless the script made them.
+  it(
+    "does not count on the snapshot session to create the files it polls",
+    { timeout: TEST_TIMEOUT_MS },
+    () => {
+      withShim(
+        "mkfifo",
+        `#!/bin/sh
+set -eu
+for path; do :; done
+: >"$path.sink"
+ln -s "/proc/self/task/$PPID/root$path.sink" "$path"
+printf '%s' "$path" >"$SHIM_RECORD"
+`,
+        (env, intercepted) => {
+          const { stderr, ...outcome } = runDrill(undefined, env)
+          expect(outcome).toEqual({ status: 1, signal: null, stdout: "", leftovers: [] })
+          expect(stderr).toContain("the backup login could not read the source snapshot")
+
+          // Only the session complains, about its input. The script finds every file that it reads.
+          const input = readFileSync(intercepted, "utf8")
+          const fileErrors = stderr.split("\n").filter((line) => line.includes(dirname(input)))
+          expect(fileErrors).toEqual([expect.stringContaining(input)])
+        }
+      )
+    }
+  )
 
   it.each([
     [
