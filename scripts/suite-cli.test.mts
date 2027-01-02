@@ -107,7 +107,9 @@ const reportsScript = [
   "  const files = []",
   "  const common = { project: unit.project, part: unit.part, exitCode: 0, durationMs: 1, context }",
   "  const slice = project.division.kind === 'slices'",
-  "  const distributedTitle = slice ? 'synthetic distributed' : 'synthetic ' + unit.part",
+  // A new file can move the others to another shard, as in the CI, and the name of a test does not follow it.
+  "  const isShard = project.division.kind === 'shards'",
+  "  const distributedTitle = slice ? 'synthetic distributed' : isShard ? 'synthetic' : 'synthetic ' + unit.part",
   "  const exclusiveOutcomes = (file, outcomeContext) => slice ? (project.exclusive ?? []).filter((rule) => !rule.file || rule.file === file).map((rule) => ({ file, groups: [...rule.groups], title: rule.title, context: outcomeContext, status: rule.parts.includes(unit.part) ? 'passed' : 'skipped' })) : []",
   "  if (project.runner === 'vitest') {",
   "    const setup = []",

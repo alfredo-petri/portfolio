@@ -177,19 +177,23 @@ describe("test projects of the repository", () => {
         ["test-image", ["test-image-runtime", "test-image"]],
       ]
     )
+    const tooling = jobs.filter((job) => projectsOf(job).includes("tooling"))
     assert.deepEqual(
-      jobs.filter((job) => projectsOf(job).includes("tooling")),
-      [
-        {
-          name: "tooling",
-          units: [{ project: "tooling", part: "1/1", files: byFile.get("tooling") ?? [], env: {} }],
-          install: true,
-          docker: false,
-          postgres: false,
-          postgresImage: false,
-          timeout: 10,
-        },
-      ]
+      tooling.map(({ units, ...job }) => ({ ...job, parts: units.map(({ part }) => part) })),
+      ["1/2", "2/2"].map((part) => ({
+        ...{ name: `tooling ${part}`, parts: [part], install: true, docker: false },
+        ...{ postgres: false, postgresImage: false, timeout: 10 },
+      }))
+    )
+    const files = tooling.flatMap(({ units }) => units.flatMap((unit) => unit.files))
+    assert.deepEqual(files.sort(), [...(byFile.get("tooling") ?? [])].sort())
+    // The two that start the most processes never share a part.
+    const heavy = ["scripts/suite-cli.test.mts", "scripts/suite-report.test.mts"]
+    assert.ok(
+      tooling.every(
+        ({ units }) =>
+          heavy.filter((file) => units.some(({ files: own }) => own.includes(file))).length === 1
+      )
     )
     assert.equal(PROJECTS.find(({ name }) => name === "tooling")?.concurrency, 1)
     // Each job uploads its report under its slug, so two equal ones would lose one of them.

@@ -3251,7 +3251,10 @@ describe("real runner evidence and stable context dimensions", () => {
           ".filter((file) => TEST_FILE.test(file))",
           '.filter((file) => file.includes("page-text-probe"))',
         ],
-        ['    name: "tooling",\n', '    name: "tooling",\n    job: "fast",\n'],
+        [
+          '    include: ["scripts/*.test.mts"],\n    division: { kind: "shards", total: 2 },\n',
+          '    job: "fast",\n    include: ["scripts/*.test.mts"],\n    division: { kind: "shards", total: 1 },\n',
+        ],
       ] as const) {
         assert.equal(source.split(before).length, 2, before)
         source = source.replace(before, after)
