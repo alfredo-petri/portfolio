@@ -990,7 +990,8 @@ test("counts each body that arrived, and not the ones that the browser kept", as
       close()
     }
   }
-  const twice = 'await loaded("/file.js"); await loaded("/file.js"); ready()'
+  // The same for all of them: it is a script of the page too, and the totals below have its size.
+  const twice = `${ASKS_AGAIN}; await loaded("/file.js"); await loaded("/file.js"); ready()`
 
   const kept = await measure("kept", twice)
   expect([kept.hits, kept.title]).toEqual([1, "2,true"])
@@ -1008,7 +1009,7 @@ test("counts each body that arrived, and not the ones that the browser kept", as
     [1, 1],
   ])
   const etag = await measure("etag", twice)
-  expect([etag.hits, etag.title]).toEqual([1, "2,true"])
+  expect([etag.hits, etag.revalidated, etag.title]).toEqual([1, 1, "2,true"])
   expect(etag.counts).toEqual([[1, 2]])
   expect(etag.total).toBe(kept.total)
   // Compressed on the way, as the test Nginx sends them, or with a mark that the browser takes out.
@@ -1026,6 +1027,11 @@ test("counts each body that arrived, and not the ones that the browser kept", as
 /** The scripts that wait for the whole document have had their turn. */
 const LOADED =
   'if (document.readyState !== "complete") await new Promise((done) => addEventListener("load", done))'
+/**
+ * For a case that counts what the server is asked for: it starts in a task after the `load` event, and not
+ * at any moment of the load, when the browser seems to run a `no-cache` script again without asking.
+ */
+const ASKS_AGAIN = `${LOADED}; await new Promise((done) => setTimeout(done))`
 
 /** Its effect tells how it ran: a module has no `this`. */
 const MODE = "window.times = (window.times ?? 0) + (this === undefined ? 10 : 1)"
@@ -2427,12 +2433,18 @@ test("tells what the browser read of each answer, and not only its bytes", async
   const digest = (text: string) => createHash("sha256").update(text).digest("hex")
   const measure = async (
     start: string,
-    answer: (hit: number, etag: string | undefined) => [number, Record<string, string>, string]
+    answer: (hit: number, etag: string | undefined) => [number, Record<string, string>, string],
+    before = ""
   ) => {
     let hits = 0
+    const { promise: released, resolve: release } = Promise.withResolvers<undefined>()
     const { origin, close } = await serve((request, response) => {
-      if (request.url === "/") response.writeHead(200, HTML).end(application("", "", start))
-      else if (request.url !== "/file.js") response.writeHead(200, JS).end("export {}")
+      if (request.url === "/") response.writeHead(200, HTML).end(application("", before, start))
+      else if (request.url === "/held") void released.then(() => response.writeHead(204).end())
+      else if (request.url === "/release") {
+        release(undefined)
+        response.writeHead(204).end()
+      } else if (request.url !== "/file.js") response.writeHead(200, JS).end("export {}")
       else {
         hits += 1
         const [status, headers, body] = answer(hits, request.headers["if-none-match"])
@@ -2517,14 +2529,18 @@ test("tells what the browser read of each answer, and not only its bytes", async
   expect([...importing.problems, ...importing.refused]).toEqual([])
   expect(importing.asked.every((paths) => paths.includes("/caf%C3%A9.js"))).toBe(true)
 
-  // The third answer has no body, and two had come by then.
+  // The third answer has no body, and two had come by then. The image keeps the page loading until the
+  // script starts, so that it always starts before the end of the load.
   const doubt = await measure(
-    'for (const _ of [1, 2, 3]) await loaded("/file.js"); ready()',
+    `void fetch("/release"); ${ASKS_AGAIN}
+    for (const _ of [1, 2, 3]) await loaded("/file.js")
+    ready()`,
     (hit, etag) => [
       etag === '"2"' ? 304 : 200,
       { etag: `"${Math.min(hit, 2)}"`, "cache-control": "no-cache" },
       `${COUNTER} /*${hit}*/`,
-    ]
+    ],
+    '<img src="/held" alt="">'
   )
   expect([doubt.hits, doubt.sample.page?.title]).toEqual([3, "3,true"])
   expect(doubt.files).toHaveLength(2)
