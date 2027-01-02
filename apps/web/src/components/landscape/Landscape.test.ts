@@ -16,7 +16,7 @@ const render = (scene: Scene) => renderPage(Landscape, "/", { scene })
 
 const attributesOf = async (scene: Scene) =>
   [...(await render(scene)).querySelectorAll("*")].flatMap((element) =>
-    [...element.attributes].map(({ name, value }) => ({ name, value }))
+    [...element.attributes].map(({ name, value }) => ({ name, value: value ?? "" }))
   )
 
 const idsOf = async (scene: Scene) =>
