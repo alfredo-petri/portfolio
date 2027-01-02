@@ -20,6 +20,12 @@ const ROUTES = {
   contact: { en: "/contact", "pt-BR": "/pt-br/contato" },
 }
 
+/**
+ * Routes whose Astro page is shown in the versions of a pull request, in the place of the one from here. Each page
+ * adds its own, one for each language. Production has all of these pages until they are replaced together.
+ */
+export const ASTRO_ROUTES = []
+
 const SHOWCASE_DIR = dirname(fileURLToPath(import.meta.url))
 const ROOT = dirname(SHOWCASE_DIR)
 
@@ -64,8 +70,29 @@ const sitemap = () => {
   )
 }
 
+/**
+ * The listed routes that keep their Astro page. Only the `preview` of Vercel has them: any other environment, or none,
+ * is as production. A wrong list stops them all, so that it is noticed before the merge.
+ */
+const keptRoutes = (outDir, routes, environment) => {
+  const known = Object.values(ROUTES).flatMap((page) => Object.values(page))
+  for (const [index, route] of routes.entries()) {
+    if (!known.includes(route)) throw new Error(`The route ${route} is not one of the showcase`)
+    if (routes.indexOf(route) !== index) throw new Error(`The route ${route} is listed twice`)
+    if (!existsSync(join(outDir, route, "index.html"))) {
+      throw new Error(`The route ${route} has no Astro page`)
+    }
+  }
+  return environment === "preview" ? routes : []
+}
+
 /** Renders everything before the first write, so a refused page leaves `outDir` as it was. */
-export const buildShowcase = (outDir, data, { version, preview }) => {
+export const buildShowcase = (
+  outDir,
+  data,
+  { version, preview, astroRoutes = [], environment = undefined }
+) => {
+  const kept = keptRoutes(outDir, astroRoutes, environment)
   const sans = readFont("Geist Variable", "geist")
   const fonts = [sans, readFont("Geist Mono Variable", "geist-mono")]
   const css =
@@ -80,10 +107,11 @@ export const buildShowcase = (outDir, data, { version, preview }) => {
       if (typeof html !== "string" || html === "") {
         throw new Error(`Showcase page ${page} (${locale}) has no HTML`)
       }
-      return { file: join(outDir, route, "index.html"), html }
+      return { route, file: join(outDir, route, "index.html"), html }
     })
   )
-  for (const { file, html } of pages) {
+  for (const { route, file, html } of pages) {
+    if (kept.includes(route)) continue
     mkdirSync(dirname(file), { recursive: true })
     writeFileSync(file, html)
   }
@@ -106,6 +134,8 @@ const main = () => {
   buildShowcase(outDir, readJson(join(SHOWCASE_DIR, "content.json")), {
     version: `${readJson(join(ROOT, "package.json")).version}+${sha}`,
     preview: process.env.VERCEL_ENV !== "production",
+    astroRoutes: ASTRO_ROUTES,
+    environment: process.env.VERCEL_ENV,
   })
 }
 

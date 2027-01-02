@@ -1,9 +1,19 @@
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
-import { join, relative, resolve, sep } from "node:path"
+import { dirname, join, relative, resolve, sep } from "node:path"
 import { describe, it } from "node:test"
 import { pathToFileURL } from "node:url"
 import { runInNewContext } from "node:vm"
@@ -340,6 +350,58 @@ const runTheme = (
     nextFrame: () => {
       for (const frame of frames.splice(0)) frame()
     },
+  }
+}
+
+const ASTRO_PAGE = "<!doctype html><title>An Astro page</title>"
+
+/**
+ * Runs the command of Vercel in a copy, over what Astro would have left, with these routes in the list. Gives how it
+ * ended and every file that it left.
+ */
+const runOnVercel = (
+  routes: readonly string[],
+  environment: string | undefined,
+  astro: readonly string[] = PAGES.map(({ route }) => route)
+): { status: number | null; stderr: string; files: Map<string, string> } => {
+  const copy = mkdtempSync(join(tmpdir(), "portfolio-showcase-vercel-"))
+  const web = join(copy, "apps/web")
+  const write = (file: string, text: string) => {
+    mkdirSync(dirname(join(copy, file)), { recursive: true })
+    writeFileSync(join(copy, file), text)
+  }
+  try {
+    for (const file of ["render.mjs", "scenes.mjs", "scenes", "style.css"]) {
+      cpSync(join(root, "showcase", file), join(copy, "showcase", file), { recursive: true })
+    }
+    const source = readFileSync(join(root, "showcase/build.mjs"), "utf8")
+    const list = /^export const ASTRO_ROUTES = \[[^\]]*\]$/m
+    check(list.test(source), "list-missing")
+    write(
+      "showcase/build.mjs",
+      source.replace(list, `export const ASTRO_ROUTES = ${JSON.stringify(routes)}`)
+    )
+    write("showcase/content.json", JSON.stringify(createContent(SPECIAL)))
+    write("package.json", JSON.stringify({ version: "9.8.7" }))
+    write("apps/web/package.json", "{}")
+    symlinkSync(join(root, "apps/web/node_modules"), join(web, "node_modules"))
+    write("apps/web/dist/sitemap-index.xml", "the index of Astro")
+    for (const route of astro) write(`apps/web/dist/${fileOf(route)}`, ASTRO_PAGE)
+    const env: NodeJS.ProcessEnv = { ...process.env, VERCEL_GIT_COMMIT_SHA: "4f2c9e1" }
+    delete env.VERCEL_ENV
+    if (environment !== undefined) env.VERCEL_ENV = environment
+    const { status, stderr } = spawnSync(process.execPath, [join(copy, "showcase/build.mjs")], {
+      env,
+      encoding: "utf8",
+    })
+    const dist = join(web, "dist")
+    const files = readdirSync(dist, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => join(entry.parentPath, entry.name))
+      .map((file) => [relative(dist, file).split(sep).join("/"), readFileSync(file, "latin1")])
+    return { status, stderr, files: new Map(files as [string, string][]) }
+  } finally {
+    rmSync(copy, { recursive: true, force: true })
   }
 }
 
@@ -1151,6 +1213,56 @@ describe("provisional static showcase", () => {
         "catalog-pt-order"
       )
     })
+  })
+
+  it("leaves the listed routes to Astro only in the versions of a pull request", () => {
+    const listed = ["/", "/pt-br/sobre"]
+    const isAstro = (files: Map<string, string>) =>
+      PAGES.filter(({ route }) => files.get(fileOf(route)) === ASTRO_PAGE).map(({ route }) => route)
+    const preview = runOnVercel(listed, "preview")
+    assert.equal(preview.status, 0, "preview-failed")
+    assert.deepEqual(isAstro(preview.files), listed)
+    // The other files are the ones of a list without routes, also the sitemap with the ten of them.
+    const whole = runOnVercel([], "preview")
+    assert.deepEqual(isAstro(whole.files), [])
+    for (const [file, bytes] of whole.files) {
+      if (listed.some((route) => fileOf(route) === file)) continue
+      check(preview.files.get(file) === bytes, `preview-other: ${file}`)
+    }
+    check(preview.files.size === whole.files.size, "preview-files")
+    for (const environment of ["production", undefined, "", "development", "Preview"]) {
+      const name = environment ?? "absent"
+      const covered = runOnVercel(listed, environment)
+      assert.equal(covered.status, 0, `failed: ${name}`)
+      assert.deepEqual(isAstro(covered.files), [], name)
+      // Byte by byte what is published without the list.
+      const before = runOnVercel([], environment)
+      check(covered.files.size === before.files.size, `files: ${name}`)
+      for (const [file, bytes] of before.files) {
+        check(covered.files.get(file) === bytes, `${name}: ${file}`)
+      }
+    }
+  })
+
+  it("stops before writing when a listed route is unknown, repeated or not built by Astro", () => {
+    const built = PAGES.map(({ route }) => route).filter((route) => route !== "/about")
+    for (const environment of ["preview", "production", undefined]) {
+      for (const [routes, problem] of [
+        [["/blog"], /route \/blog is not one of the showcase/],
+        [["/projects/"], /route \/projects\/ is not one of the showcase/],
+        [["/projects", "/", "/projects"], /route \/projects is listed twice/],
+        [["/", "/about"], /route \/about has no Astro page/],
+      ] as const) {
+        const name = `${environment ?? "absent"}: ${routes.join()}`
+        const { status, stderr, files } = runOnVercel(routes, environment, built)
+        assert.notEqual(status, 0, name)
+        assert.match(stderr, problem, name)
+        check(!files.has("showcase.css"), `wrote: ${name}`)
+        for (const route of built) {
+          check(files.get(fileOf(route)) === ASTRO_PAGE, `changed ${route}: ${name}`)
+        }
+      }
+    }
   })
 
   it("runs after the web build on Vercel and stays out of the Docker context", () => {
