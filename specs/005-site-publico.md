@@ -4,7 +4,9 @@
 
 **Emenda aprovada para implementação em 2027-01-01:** [identidade visual e controles](#identidade-visual-e-controles), com o [aceite](#roteiro-de-acessibilidade-e-movimento) e a [transição da vitrine](#entregas-visuais-e-transição).
 
-**Ajustes decididos pelo proprietário em 2027-01-01**, depois de ver a vitrine no ar: [o que mudou e o que foi substituído](#ajustes-de-2027-01-01). Valem na vitrine e, no cabeçalho (chip, `switch` e ordem), também nas páginas em Astro, com o mesmo comportamento. As cenas e a composição de Contato chegam ao Astro com a [fatia de cada página](#entregas-visuais-e-transição).
+**Ajustes decididos pelo proprietário em 2027-01-01**, depois de ver a vitrine no ar: [o que mudou e o que foi substituído](#ajustes-de-2027-01-01). Valem na vitrine e, no cabeçalho (chip, `switch` e ordem), também nas páginas em Astro, com o mesmo comportamento. As cenas e a composição de Contato chegam ao Astro com a [fatia de cada página](#entregas-visuais-e-transição), salvo a cena da Home, que entrou antes.
+
+**Andamento, registrado pela sessão principal:** a cena da Home entrou antes da P4d, com a página atual do Astro. As outras continuam com a sua fatia: Sobre e Experiência na P4b, Projetos na P4c e Contato na P4d.
 
 **Bibliotecas lidas nas tags:** [Scriptum v0.7.0](https://github.com/alfredo-petri/scriptum/tree/v0.7.0/docs) e [Morpheus v0.9.0](https://github.com/alfredo-petri/morpheus/tree/v0.9.0/docs). Onde um guia interno discorda da tag, vale a tag ([divergências](#divergências-encontradas)).
 
