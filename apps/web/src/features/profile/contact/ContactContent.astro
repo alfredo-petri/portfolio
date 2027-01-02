@@ -1,0 +1,53 @@
+---
+import type { SiteContent } from "@/content/schema"
+import type { Locale } from "@/i18n/routes"
+
+import ContactChannels from "./ContactChannels.astro"
+
+type Channels = NonNullable<SiteContent["site"]["channels"][Locale]>
+
+interface Props {
+  copy: { heading: string; body: string }
+  channels: Channels
+  labels: Record<Channels[number]["kind"], string>
+}
+
+const { copy, channels, labels } = Astro.props
+---
+
+{channels.length > 0 && (
+  <section aria-labelledby="contact-channels" class="flex flex-col gap-4">
+    <h2 id="contact-channels" class="text-2xl font-semibold tracking-tight break-words">
+      {copy.heading}
+    </h2>
+    <p class="text-muted-foreground max-w-prose break-words">{copy.body}</p>
+    <ContactChannels channels={channels} labels={labels} />
+    <svg
+      aria-hidden="true"
+      focusable="false"
+      width="320"
+      height="96"
+      viewBox="0 0 320 96"
+      fill="none"
+      class="pointer-events-none mt-4 h-auto w-full max-w-sm"
+    >
+      <path
+        d="M0 92 70 60l40 14 80-54 46 38 28-14 56 48"
+        stroke-width="1.5"
+        stroke-linejoin="round"
+        class="stroke-border"
+      />
+      <path d="m172 32 18-12 16 13-9-3-7 6-8-6Z" class="fill-muted" />
+      <path
+        d="M8 92c52-8 88-4 120-22s40-22 62-50"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-dasharray="1 6"
+        class="stroke-muted-foreground"
+      />
+      <circle cx="8" cy="92" r="2.5" class="fill-muted-foreground" />
+      <circle cx="128" cy="70" r="2.5" class="fill-muted-foreground" />
+      <circle cx="190" cy="20" r="4" class="fill-primary" />
+    </svg>
+  </section>
+)}
