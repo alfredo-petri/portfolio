@@ -10,7 +10,16 @@
 @source not "../../measure";
 @source not "../../e2e-content";
 
-@custom-variant dark (&:is(.dark *));
+@custom-variant dark {
+  &:is(.dark *) {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    &:is(:root:not([data-theme-preference]) *) {
+      @slot;
+    }
+  }
+}
 
 @theme inline {
   --color-background: var(--background);
@@ -91,7 +100,8 @@
   --sidebar-ring: oklch(0.715 0.143 215.2); /* cyan-500 */
 }
 
-.dark {
+/* One list for the theme that a script applied and for the one of the system without scripts. */
+@utility dark-tokens {
   --background: oklch(0.145 0 0);
   --foreground: oklch(0.985 0 0);
   --card: oklch(0.205 0 0);
@@ -123,6 +133,23 @@
   --sidebar-accent-foreground: oklch(0.985 0 0);
   --sidebar-border: oklch(1 0 0 / 10%);
   --sidebar-ring: oklch(0.789 0.154 211.5); /* cyan-400 */
+}
+
+.dark {
+  @apply dark-tokens;
+}
+
+/* The head script always marks the preference, so this never competes with a chosen theme. */
+:root:not([data-theme-preference]) {
+  color-scheme: light dark;
+
+  [data-theme-controls] {
+    display: none;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    @apply dark-tokens;
+  }
 }
 
 @layer base {

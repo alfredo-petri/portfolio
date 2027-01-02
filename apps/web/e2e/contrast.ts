@@ -3,10 +3,11 @@ import type { Locator } from "@playwright/test"
 /**
  * WCAG contrast ratio between an element's text color and its effective background, computed in
  * the browser. axe-core leaves color-contrast "inapplicable" on these pages in some runs, so the
- * critical text is measured directly as well.
+ * critical text is measured directly as well. With `surface`, it compares the background of the
+ * element itself, as the track of a switch, with what is behind it.
  */
-export const contrastRatio = (locator: Locator) =>
-  locator.evaluate((element) => {
+export const contrastRatio = (locator: Locator, surface = false) =>
+  locator.evaluate((element, ofSurface) => {
     const canvas = document.createElement("canvas")
     canvas.width = canvas.height = 1
     const context = canvas.getContext("2d", { willReadFrequently: true })
@@ -32,11 +33,11 @@ export const contrastRatio = (locator: Locator) =>
       return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
     }
     const [lighter, darker] = [
-      luminance(toRgba(getComputedStyle(element).color)),
-      luminance(background(element)),
+      luminance(ofSurface ? background(element) : toRgba(getComputedStyle(element).color)),
+      luminance(background(ofSurface ? element.parentElement : element)),
     ].sort((a, b) => b - a)
     return ((lighter ?? 0) + 0.05) / ((darker ?? 0) + 0.05)
-  })
+  }, surface)
 
 export interface IndicatorContrast {
   readonly kind: "outline" | "box-shadow"

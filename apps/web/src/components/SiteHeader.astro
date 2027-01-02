@@ -14,41 +14,30 @@ interface Props {
 
 const { locale, routeId, pages } = Astro.props
 const target = languageTarget(locale, pages[routeId])
-// Rendered after the switcher, whose focus position is then the same in both languages (RG3).
-const links = navigationLinks(pages, locale)
+// Rendered after the controls, so that the language keeps its place in the focus order with menus
+// of any size (RG3). The reversed row puts the controls on the right; without room for both, the
+// menu takes the next line.
+const links = [
+  { id: "home", href: localizePath("home", locale) } as const,
+  ...navigationLinks(pages, locale),
+]
 const warningId = target.untranslated ? "language-warning" : undefined
 ---
 
-<header class="border-border border-b">
-  <div class="mx-auto flex h-14 max-w-5xl items-center justify-between gap-4 px-4 md:px-6">
-    <nav aria-label={t(locale, "nav.label")}>
-      <a
-        href={localizePath("home", locale)}
-        aria-current={routeId === "home" ? "page" : undefined}
-        class="rounded-md px-2 py-1 font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
-      >
-        {t(locale, "nav.home")}
-      </a>
-    </nav>
-    <div class="flex h-8 items-center gap-2">
+<header class="border-border border-b wrap-anywhere">
+  <div class="mx-auto flex max-w-5xl flex-row-reverse flex-wrap items-center gap-x-6 gap-y-1 px-4 py-2 md:px-6">
+    <div class="flex max-w-full min-w-0 items-center gap-3">
       <LanguageSwitcher locale={locale} target={target} describedBy={warningId} />
       <slot name="actions" />
     </div>
-  </div>
-  {warningId && (
-    <p id={warningId} class="text-muted-foreground mx-auto max-w-5xl px-6 pb-2 text-sm md:px-8">
-      {t(locale, "language.untranslated")}
-    </p>
-  )}
-  {links.length > 0 && (
-    <nav aria-label={t(locale, "nav.pages")} class="mx-auto max-w-5xl px-4 pb-2 md:px-6">
-      <ul class="flex flex-wrap gap-2">
+    <nav aria-label={t(locale, "nav.label")} class="flex-auto">
+      <ul class="-ml-2 flex flex-wrap gap-x-2">
         {links.map(({ id, href }) => (
           <li>
             <a
               href={href}
               aria-current={routeId === id ? "page" : undefined}
-              class="text-muted-foreground hover:text-foreground aria-[current=page]:text-foreground inline-block rounded-md px-2 py-1 text-sm aria-[current=page]:underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
+              class="text-muted-foreground hover:text-foreground aria-[current=page]:text-foreground inline-flex min-h-11 min-w-11 items-center rounded-md px-2 text-sm aria-[current=page]:font-semibold aria-[current=page]:underline underline-offset-4 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-foreground"
             >
               {t(locale, `nav.${id}`)}
             </a>
@@ -56,5 +45,10 @@ const warningId = target.untranslated ? "language-warning" : undefined
         ))}
       </ul>
     </nav>
+  </div>
+  {warningId && (
+    <p id={warningId} class="text-muted-foreground mx-auto max-w-5xl px-4 pb-2 text-sm md:px-6">
+      {t(locale, "language.untranslated")}
+    </p>
   )}
 </header>

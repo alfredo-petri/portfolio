@@ -1,29 +1,38 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useLayoutEffect, useRef, useState } from "react"
 
 import {
   applyTheme,
+  choosePreference,
   DARK_QUERY,
+  pagePreference,
   parsePreference,
+  type ResolvedTheme,
   resolveTheme,
+  shownTheme,
+  THEME_HYDRATED_EVENT,
   THEME_STORAGE_KEY,
   type ThemePreference,
 } from "./theme"
 
 const DISABLE_TRANSITIONS = "*,*::before,*::after{transition:none!important}"
 
-const readPreference = (): ThemePreference => {
+/** The saved choice, or `undefined` when the storage cannot be read. */
+const readPreference = (): ThemePreference | undefined => {
   try {
     return parsePreference(window.localStorage.getItem(THEME_STORAGE_KEY))
   } catch {
-    return "system"
+    return undefined
   }
 }
 
-const writePreference = (preference: ThemePreference): void => {
+/** Saves the choice, or removes it to follow the system. Tells whether the storage took it. */
+const savePreference = (preference: ThemePreference): boolean => {
   try {
-    window.localStorage.setItem(THEME_STORAGE_KEY, preference)
+    if (preference === "system") window.localStorage.removeItem(THEME_STORAGE_KEY)
+    else window.localStorage.setItem(THEME_STORAGE_KEY, preference)
+    return true
   } catch {
-    // Storage can be blocked; the choice still applies to the current page.
+    return false
   }
 }
 
@@ -40,32 +49,61 @@ const withoutTransitions = (change: () => void): void => {
 
 const systemPrefersDark = (): boolean => window.matchMedia(DARK_QUERY).matches
 
+/**
+ * The server knows neither the saved value nor the system. The browser starts from what the head
+ * script left on the page, ARIA state included, so that its first render matches the markup.
+ */
+const initialTheme = (): ResolvedTheme =>
+  typeof document === "undefined" ? "light" : shownTheme(document.documentElement)
+
 export const useTheme = () => {
-  // Starts as "system" to match the server render; the saved value is read after hydration.
-  const [preference, setPreferenceState] = useState<ThemePreference>("system")
+  const [theme, setTheme] = useState(initialTheme)
+  // A choice that the storage refused stays on the page, also when the page cache brings it back.
+  const unsaved = useRef(false)
 
-  useEffect(() => {
-    setPreferenceState(readPreference())
+  const update = useCallback((preference: ThemePreference) => {
+    const root = document.documentElement
+    const next = resolveTheme(preference, systemPrefersDark())
+    setTheme(next)
+    const apply = () => applyTheme(root, next, preference)
+    if (shownTheme(root) === next) apply()
+    else withoutTransitions(apply)
   }, [])
 
-  useEffect(() => {
-    if (preference !== "system") return
+  // A layout effect, as the key press that makes React hydrate runs its handler right after the
+  // commit: a later effect would read the saved value over the choice that was just made.
+  // The listener comes first and stays with and without a choice, so that no system change is lost
+  // between removing it and the next render. The head script leaves last, with the page right.
+  useLayoutEffect(() => {
+    const root = document.documentElement
     const media = window.matchMedia(DARK_QUERY)
-    const follow = () =>
-      withoutTransitions(() =>
-        applyTheme(document.documentElement, resolveTheme("system", media.matches))
-      )
+    const load = () => {
+      const saved = unsaved.current ? undefined : readPreference()
+      update(saved ?? pagePreference(root))
+    }
+    const follow = () => {
+      if (pagePreference(root) === "system") update("system")
+    }
+    const restore = ({ persisted }: PageTransitionEvent) => {
+      if (persisted) load()
+    }
     media.addEventListener("change", follow)
-    return () => media.removeEventListener("change", follow)
-  }, [preference])
+    window.addEventListener("pageshow", restore)
+    load()
+    document.dispatchEvent(new Event(THEME_HYDRATED_EVENT))
+    return () => {
+      media.removeEventListener("change", follow)
+      window.removeEventListener("pageshow", restore)
+    }
+  }, [update])
 
-  const setPreference = useCallback((next: ThemePreference) => {
-    setPreferenceState(next)
-    writePreference(next)
-    withoutTransitions(() =>
-      applyTheme(document.documentElement, resolveTheme(next, systemPrefersDark()))
-    )
-  }, [])
+  /** Changes to the opposite of the theme on the page, which is what the person sees. */
+  const invertTheme = useCallback(() => {
+    const next = shownTheme(document.documentElement) === "dark" ? "light" : "dark"
+    const preference = choosePreference(next, systemPrefersDark())
+    unsaved.current = !savePreference(preference)
+    update(preference)
+  }, [update])
 
-  return { preference, setPreference }
+  return { theme, invertTheme }
 }

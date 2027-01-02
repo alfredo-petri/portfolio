@@ -9,4 +9,4 @@ Refine the alpine scenes and header controls of the provisional pages on Vercel,
 - **Contact:** the question leads the page, each channel is a large link that shows its address, LinkedIn comes first, and the landscape closes the page from edge to edge.
 - **Scenes:** About has its own scene, and no scene has waypoints or animation.
 
-Texts, addresses and metadata stay the same, and so do the Astro pages.
+Texts, addresses and metadata stay the same.

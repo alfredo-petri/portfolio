@@ -4,7 +4,7 @@
 
 **Emenda aprovada para implementação em 2027-01-01:** [identidade visual e controles](#identidade-visual-e-controles), com o [aceite](#roteiro-de-acessibilidade-e-movimento) e a [transição da vitrine](#entregas-visuais-e-transição).
 
-**Ajustes decididos pelo proprietário em 2027-01-01**, depois de ver a vitrine no ar: [o que mudou e o que foi substituído](#ajustes-de-2027-01-01). Valem já na vitrine; as páginas em Astro os recebem depois, com o mesmo comportamento.
+**Ajustes decididos pelo proprietário em 2027-01-01**, depois de ver a vitrine no ar: [o que mudou e o que foi substituído](#ajustes-de-2027-01-01). Valem na vitrine e, no cabeçalho (chip, `switch` e ordem), também nas páginas em Astro, com o mesmo comportamento. As cenas e a composição de Contato chegam ao Astro com a [fatia de cada página](#entregas-visuais-e-transição).
 
 **Bibliotecas lidas nas tags:** [Scriptum v0.7.0](https://github.com/alfredo-petri/scriptum/tree/v0.7.0/docs) e [Morpheus v0.9.0](https://github.com/alfredo-petri/morpheus/tree/v0.9.0/docs). Onde um guia interno discorda da tag, vale a tag ([divergências](#divergências-encontradas)).
 
@@ -516,7 +516,7 @@ No HTML, os controles vêm antes do menu. É a única ordem que mantém RG3 com 
 
 **Contato.** O `h1`, com o nome da página, é um rótulo pequeno acima da pergunta, que é o `h2` e a maior voz da página. Depois vêm o texto e os canais, e a cena encerra a página. Cada canal é um bloco inteiro clicável, com nome e endereço visíveis e seta só quando leva a outro site. LinkedIn vem primeiro, maior e preenchido; sem ele, o destaque é do primeiro canal da lista. A ordem dos demais é a do conteúdo. Ordem e preenchimento indicam o peso, não só a cor. Funciona com 1, 2 ou 3 canais.
 
-**Idioma (RG3).** No chip `EN | PT-BR`, a ordem é fixa. O idioma atual é texto distinguível sem cor. Só o outro é link HTML, com `lang` e `hreflang` do destino e nome acessível com o código visível e o nome completo do idioma. É o segundo foco nativo, logo depois do salto para `main`. Até receber estes ajustes, o cabeçalho em Astro mantém o link da Home e o idioma como terceiro foco. O trilho do chip tem a altura do trilho do `switch`, cerca de 28 px; a área de toque do link tem ao menos 44 × 44 px e não invade os alvos vizinhos. Sem equivalente, nomear também a saída de RG3 no texto visível do link e associar o aviso de falta de tradução só quando couber.
+**Idioma (RG3).** No chip `EN | PT-BR`, a ordem é fixa. O idioma atual é texto distinguível sem cor. Só o outro é link HTML, com `lang` e `hreflang` do destino e nome acessível com o código visível e o nome completo do idioma. É o segundo foco nativo, logo depois do salto para `main`. O trilho do chip tem a altura do trilho do `switch`, cerca de 28 px; a área de toque do link tem ao menos 44 × 44 px e não invade os alvos vizinhos. Sem equivalente, nomear também a saída de RG3 no texto visível do link e associar o aviso de falta de tradução só quando couber.
 
 **Tema.** Substituir o `<select>` da vitrine e o menu Radix do Astro pelo mesmo `switch`, único controle de tema. Da [002, R6](002-web-astro.md#tema), muda só o menu. Manter a ilha `ThemeToggle` no Astro.
 
