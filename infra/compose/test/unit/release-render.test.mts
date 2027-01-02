@@ -194,6 +194,8 @@ type Scene = {
   listed?: Answer
   cid?: string
   lingers?: boolean
+  // What the client does before it says whether that container is still there.
+  asking?: string
   // A change in the copy of start-guard.py, which gets shorter phases, and what its folder has before it.
   guard?: (python: string) => string
   state?: (directory: string) => void
@@ -464,7 +466,7 @@ case "$*" in
   "--context test run --rm --pull never --cidfile ${root}/state/probe-"*".cid --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --user postgres --entrypoint grep --mount type=volume,src=${DATABASE},dst=/var/lib/postgresql,readonly,volume-nocopy "*" -qx 18 /var/lib/postgresql/18/docker/PG_VERSION") echo probe >> ${calls}; recorded probe
     [ ! -e "$8" ] || exit 125
     printf '%s' ${quote(scene.cid ?? CID)} > "$8"; ${scene.probing?.(root) ?? ":"}; ${probed} ;;
-  "--context test ps --all --no-trunc --quiet --filter id=${CID}") echo gone >> ${calls}; ${reply({ out: scene.lingers ? `${CID}\n` : "" })} ;;
+  "--context test ps --all --no-trunc --quiet --filter id=${CID}") echo gone >> ${calls}; ${scene.asking ?? ":"}; ${reply({ out: scene.lingers ? `${CID}\n` : "" })} ;;
   ${quote(`${ofProject} --filter health=healthy ${servicesOf}`)}) echo healthy >> ${calls}; recorded healthy; ${scene.looking?.(root) ?? ":"}; ${reply({ out: every, ...scene.healthy })} ;;
   ${quote(`${ofProject} ${servicesOf}`)}) echo listed >> ${calls}; ${reply({ out: every, ...scene.listed })} ;;
 ${standIn.cases}
@@ -3180,6 +3182,10 @@ describe("a start and its record (Spec 004, 8.5, B2)", () => {
       "no identifier": { volume: refused, cid: "" },
       "another text": { volume: refused, cid: SENTINEL },
       "a container that is still there": { volume: refused, lingers: true },
+      // The second answer comes after the wait for it ended, and the stage has time left.
+      "an answer that is slower than the wait": {
+        ...{ volume: refused, lingers: true, asking: "/bin/sleep 2" },
+      },
       "a client that failed without one": { volume: { probe: { status: 125 } }, cid: "" },
     })) {
       const { status, stderr, calls, left } = run("up", {}, undefined, scene)

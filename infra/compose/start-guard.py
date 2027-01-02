@@ -927,16 +927,16 @@ class Start:
             return False
         if not CONTAINER.fullmatch(known):
             return False
-        cut, end = PHASES["probe"]
-        cut = min(cut, self.guard.now() + GOING)
+        # Only the end of the phase cuts a client. A cut by this shorter wait would count as that end.
+        until = min(PHASES["probe"][0], self.guard.now() + GOING)
         listing = [*self.engine, "ps", "--all", "--no-trunc", "--quiet", "--filter", f"id={known}"]
         while True:
-            listed = self.guard.run(listing, cut, end)
+            listed = self.guard.run(listing, *PHASES["probe"])
             if not listed.answered() or listed.status != 0 or listed.stderr:
                 return False
             if not listed.stdout:
                 return True
-            if self.guard.now() + TICK >= cut:
+            if self.guard.now() + TICK >= until:
                 return False
             time.sleep(TICK)
 
