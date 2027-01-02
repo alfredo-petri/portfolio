@@ -375,6 +375,15 @@ describe("images that portfolio.service starts (CA-40)", { timeout: 120_000 }, (
       ["a # and spaces in quotes", 'X="a # b" # $OTHER', "a # b"],
       ["several lines", "X='one\ntwo $OTHER'", "one\ntwo $OTHER"],
       ["an escape", String.raw`X="a\tb"`, "a\tb"],
+      // Compose writes a long text in several lines of YAML, and the markers make any text longer.
+      ["a space after the only $", "X='$OTHER b'", "$OTHER b"],
+      ["two $ and quotes", `X='a $OTHER \${OTHER} "b" # c'`, 'a $OTHER ${OTHER} "b" # c'],
+      ["a long text", `X='${"word $OTHER ".repeat(30)}'`, "word $OTHER ".repeat(30)],
+      [
+        "long lines",
+        `X='${"a $OTHER b ".repeat(20)}\n\n  c $OTHER d'`,
+        `${"a $OTHER b ".repeat(20)}\n\n  c $OTHER d`,
+      ],
     ] as const) {
       it(`keeps ${name}, with the variable defined`, async () => {
         place({ "api.env": `OTHER=defined\n${text}\n` })
@@ -579,9 +588,9 @@ esac`
       assert.ok(status === 0 && stderr === "", "it ends well and says nothing")
       assert.ok(stdout === `${VOLUME}\n${alone.stdout}.`, "the volume and the same text, whole")
 
-      // The project, the two readings that prove the $, and the two of the frozen text.
+      // The project, the three readings that prove the $, and the two of the frozen text.
       const calls = client.calls()
-      assert.equal(calls.length, 5)
+      assert.equal(calls.length, 6)
       assert.ok(calls.at(-2)?.endsWith(MOUNTS), "the mounts are the ones of the frozen text")
       assert.ok(calls.at(-1)?.endsWith(AGAIN), "the last question is about the frozen text")
       assert.ok(

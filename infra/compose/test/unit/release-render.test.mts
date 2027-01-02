@@ -129,6 +129,9 @@ const GOOD: Record<Reading, string> = {
   whole: `${EVERY.map(imageOf).join("\n")}\n`,
 }
 
+// What Compose tells in JSON of the project of GOOD.render, as far as these tests look at it.
+const TOLD = `${JSON.stringify({ name: "portfolio", services: { "api-a": { environment: { TOKEN: SENTINEL } } } }, null, 2)}\n`
+
 const PROJECT = "--context test compose --project-name portfolio --project-directory /opt/portfolio"
 // The restoration names the Docker by its address, and asks for the project of its three jobs.
 const HOSTED = PROJECT.replace("--context test", "--host unix:///run/test.sock")
@@ -150,8 +153,10 @@ type Scene = {
   observeCopies?: boolean
   // What Compose does with a marker in a variable named ACTIVE or CONTROL, the ones that it expands.
   client?: string
-  // The answer of the last reading, the one of the marked copies. @MARK@ stands for its marker.
+  // The answers in JSON: the one of the marked copies, where @MARK@ stands for the marker, and the one of
+  // the project that the first reading gave.
   verify?: Answer
+  same?: Answer
   source?: (compose: string) => string | Buffer
   // The names of the files of --env-file, and the one of -f, in the place of the usual ones.
   named?: (etc: string) => readonly string[]
@@ -334,7 +339,7 @@ const run = (
       mount: mountOf(answers.render?.out ?? GOOD.render),
     }
     const answer = (reading: Reading) => reply({ out: good[reading], ...answers[reading] })
-    const verified = reply({ out: GOOD.render, ...scene.verify }).replaceAll("@MARK@", `'"$mark"'`)
+    const verified = reply({ out: TOLD, ...scene.verify }).replaceAll("@MARK@", `'"$mark"'`)
     const derived = `${PROJECT} --env-file /dev/null -f -`
     const calls = join(root, "calls")
     const { volume } = scene
@@ -408,7 +413,12 @@ configure() {
   if [ "$stage" = control ]; then
     for file in $files; do stage="control \${file%%:*}"; done
   elif [ -n "$marked" ]; then stage=verify
+  elif [ "$previous" = json ]; then stage=same
   fi
+  case "$stage $previous" in
+    "verify json" | "same json" | "render config" | control*config) ;;
+    *) echo "unexpected form of $stage" >> ${calls}; exit 97 ;;
+  esac
   echo "$stage" >> ${calls}
   echo "$stage" > ${root}/seen/$number.stage
   while IFS= read -r line; do
@@ -423,6 +433,7 @@ LINES
   case $stage in
     control*) echo "name: ${SENTINEL}"; exit 0 ;;
     verify) ${verified} ;;
+    same) ${reply({ out: TOLD, ...scene.same })} ;;
   esac
   ${answer("render")}
 }
@@ -475,8 +486,8 @@ ${standIn.cases}
     echo "unexpected pull arguments" >> ${calls}; exit 97 ;;
   ${quote(`${derived} up -d --pull never --remove-orphans ${PRODUCT.join(" ")}`)}) echo up >> ${calls}; echo $PPID > ${root}/guarding; recorded up; closed; keep up; : > ${root}/upped; ${scene.starting?.(root) ?? ":"}; ${started} ;;
   ${quote(`${HOSTED} --env-file /dev/null -f - --profile * config --images`)}) echo whole >> ${calls}; closed; keep whole; parses; ${answer("whole")} ;;
-  "${PROJECT} --env-file "*" --profile * config") configure "$@" ;;
-  "${HOSTED} --env-file "*" --profile * config") configure "$@" ;;
+  "${PROJECT} --env-file "*" --profile * config" | "${PROJECT} --env-file "*" --profile * config --format json") configure "$@" ;;
+  "${HOSTED} --env-file "*" --profile * config" | "${HOSTED} --env-file "*" --profile * config --format json") configure "$@" ;;
   *) echo "unexpected $*" >> ${calls}; exit 97 ;;
 esac
 `,
@@ -1590,7 +1601,9 @@ describe("one capture of each file (Spec 004, 8.5)", () => {
 describe("a $ that Compose replaces without a word (Spec 004, 8.5)", () => {
   const replaced = (file: string, line: number) =>
     `${file}, line ${line}: Compose would replace the $ there, so use single quotes`
+  // What is asked until the markers say where a $ is replaced, and the whole of it when none is.
   const ONE = ["render", "control env_file", "verify"]
+  const WHOLE = [...ONE, "same"]
   const PROVED =
     "Compose did not prove that it tells when it replaces a $, so no file with one is accepted"
   const literal = { "api.env": `LITERAL='${SENTINEL} $B'\n` }
@@ -1619,7 +1632,7 @@ describe("a $ that Compose replaces without a word (Spec 004, 8.5)", () => {
       ["two $B'", "two $<>B'"],
     ] as const
     const text = pairs.map(([line]) => line).join("\n")
-    const { seen } = passes({ files: { "api.env": text } }, ONE, "every form")
+    const { seen } = passes({ files: { "api.env": text } }, WHOLE, "every form")
     assert.ok(seen[0]?.texts.includes(text), "the real project comes from the bytes of the file")
     const copy = seen[2]?.texts.find((own) => own.startsWith("ONE=")) ?? ""
     assert.equal(copy.replaceAll(MARKER, "<>"), pairs.map(([, line]) => line).join("\n"))
@@ -1634,7 +1647,7 @@ describe("a $ that Compose replaces without a word (Spec 004, 8.5)", () => {
       "signoz.env": String.raw`ONE='\$B' # "$B"` + "\n\n",
       "api.env": String.raw`X="\\\$B $$B"` + "\n",
     }
-    const before = ["render", "control --env-file", "control env_file", "verify"]
+    const before = ["render", "control --env-file", "control env_file", "verify", "same"]
     const { seen, etc, arguments: args } = passes({ files }, before, "two files")
     const [first, last] = [seen[0], seen[3]]
     assert.ok(first && last)
@@ -1651,25 +1664,40 @@ describe("a $ that Compose replaces without a word (Spec 004, 8.5)", () => {
       .replaceAll("/etc/portfolio", etc)
       .replaceAll(/- path: \S+\n {8}required: false/g, "- path: COPY\n        required: true")
     assert.deepEqual([plain(first.given), plain(last.given)], [project, project])
-    const readings = args.split("\n").filter((line) => line.endsWith(" --profile * config"))
+    const readings = args
+      .split("\n")
+      .filter((line) => line.startsWith(`${PROJECT} --env-file /proc/`))
     const command = `${PROJECT} --env-file COPY --env-file COPY -f - --profile * config`
-    assert.deepEqual([plain(readings[0] ?? ""), plain(readings[3] ?? "")], [command, command])
+    // In JSON, because Compose divides the long lines of YAML, and a marker makes a line longer.
+    assert.deepEqual(
+      [plain(readings[0] ?? ""), plain(readings[3] ?? "")],
+      [command, `${command} --format json`]
+    )
+    // The last one has no file: it reads again the same text that goes on.
+    assert.deepEqual(
+      [plain(readings[4] ?? ""), seen[4]?.given, seen[4]?.texts],
+      [`${PROJECT} --env-file COPY -f - --profile * config --format json`, GOOD.render, [""]]
+    )
   })
 
   it("proves each way of giving a file by itself, with the same command", () => {
     const portfolio = { "portfolio.env": "LITERAL='$B'\n" }
-    passes({ files: literal }, ONE, "env_file")
-    passes({ files: portfolio }, ["render", "control --env-file", "verify"], "--env-file")
-    const both = ["render", "control --env-file", "control env_file", "verify"]
+    passes({ files: literal }, WHOLE, "env_file")
+    passes({ files: portfolio }, ["render", "control --env-file", "verify", "same"], "--env-file")
+    const both = ["render", "control --env-file", "control env_file", "verify", "same"]
     const { seen, arguments: args } = passes({ files: { ...literal, ...portfolio } }, both, "both")
     for (const { stage, texts } of seen.filter((own) => own.stage.startsWith("control"))) {
       const marked = texts.filter((text) => text !== "")
       assert.equal(marked.length, 1, `${stage}: one file, with one marker`)
       assert.equal(marked[0]?.replaceAll(MARKER, "<>"), "DEFINED=1\nCONTROL=$<>DEFINED\n")
     }
-    const readings = args.split("\n").filter((line) => line.endsWith(" --profile * config"))
+    const readings = args
+      .split("\n")
+      .filter((line) => line.startsWith(`${PROJECT} --env-file /proc/`))
     const shape = readings.map((line) => line.replaceAll(/\/proc\/\d+\/fd\/\d+/g, "COPY"))
-    assert.deepEqual(new Set(shape).size, 1, shape.join("\n"))
+    const command = `${PROJECT} --env-file COPY -f - --profile * config`
+    const json = `${command} --format json`
+    assert.deepEqual(shape, [command, command, command, json, json])
   })
 
   it("refuses a $ that Compose replaces, with the file and the line and nothing else", () => {
@@ -1715,7 +1743,7 @@ describe("a $ that Compose replaces without a word (Spec 004, 8.5)", () => {
   for (const [name, text] of Object.entries(FORMS)) {
     it(`takes the refusal of Compose with ${name}, alone in its line`, () => {
       const client = `say "${text}"`
-      passes({ files: literal, client }, ONE, "the control")
+      passes({ files: literal, client }, WHOLE, "the control")
       stops({ files: active, client }, replaced("api.env", 2), ONE, "the last reading")
     })
   }
@@ -1743,41 +1771,55 @@ describe("a $ that Compose replaces without a word (Spec 004, 8.5)", () => {
     })
   }
 
-  it("takes a last reading that is the same project, with the markers where the $ is literal", () => {
-    const project = (value: string) =>
-      GOOD.render.replace("      TOKEN: ", () => `      OWN: '${value}'\n      TOKEN: `)
-    const real = project("$$B")
-    const scene = { files: literal, verify: { out: project("$$@MARK@B") } }
+  it("takes the same project, with the markers where the $ is literal", () => {
+    const project = (value: string) => TOLD.replace(SENTINEL, () => value)
+    const scene = {
+      files: literal,
+      verify: { out: project("$$@MARK@B and $$@MARK@C") },
+      same: { out: project("$$B and $$C") },
+    }
     for (const mode of MODES) {
-      const { status, stderr, given } = run(mode, { render: { out: real } }, undefined, scene)
+      const { status, stderr, given } = run(mode, {}, undefined, scene)
       assert.deepEqual([status, stderr], [0, ""], mode)
+      const real = GOOD.render
       assert.deepEqual(given, { images: real, postgres: real, up: mode === "up" ? real : "" }, mode)
     }
   })
 
+  const UNCONFIRMED = "Compose did not confirm that it keeps every $ of the environment files"
+  const FAILED: Record<string, Answer> = {
+    "a status": { status: 1 },
+    "a warning": { err: `level=warning msg="${SENTINEL}"\n` },
+    "a blank warning": { err: "\n" },
+  }
+  const PARTS: Record<string, Answer> = {
+    nothing: { out: "" },
+    "a blank line": { out: "\n" },
+    "only its name": { out: '{"name": "portfolio"}\n' },
+    "a cut in the middle": { out: TOLD.slice(0, TOLD.indexOf("TOKEN")) },
+    "no last line break": { out: TOLD.trimEnd() },
+    "another value": { out: TOLD.replace(SENTINEL, "other") },
+    "one more space in a value": { out: TOLD.replace(SENTINEL, `${SENTINEL} `) },
+    "a value in two lines": { out: TOLD.replace(SENTINEL, String.raw`${SENTINEL}\n`) },
+  }
+
   it("refuses a last reading that failed, warned, or ended well with nothing or a part", () => {
-    const says = "Compose did not confirm that it keeps every $ of the environment files"
-    const whole = GOOD.render
-    const without = (name: string) => render(EVERY.filter((other) => other !== name))
-    for (const [name, verify] of Object.entries<Answer>({
-      "a status": { status: 1 },
-      "a warning": { err: `level=warning msg="${SENTINEL}"\n` },
-      "a blank warning": { err: "\n" },
-      nothing: { out: "" },
-      "a blank line": { out: "\n" },
-      "only its name": { out: "name: portfolio\n" },
-      "a cut in the middle": { out: whole.slice(0, whole.indexOf("  worker:")) },
-      "no service of the product": { out: without("api-a") },
-      "no job": { out: without("heartbeat") },
-      "no volume": { out: render(EVERY, "") },
-      "a value less": { out: whole.replace(/^ {6}TOKEN: .*\n/m, "") },
-      "another value": { out: whole.replace(SENTINEL, "other") },
-    })) {
-      assert.notDeepEqual(
-        { out: whole, err: "", status: 0, ...verify },
-        { out: whole, err: "", status: 0 }
-      )
-      stops({ files: literal, verify }, says, ONE, name)
+    for (const [name, verify] of Object.entries(FAILED)) {
+      stops({ files: literal, verify }, UNCONFIRMED, ONE, name)
+    }
+    for (const [name, verify] of Object.entries(PARTS)) {
+      assert.notEqual(verify.out, TOLD, name)
+      stops({ files: literal, verify }, UNCONFIRMED, WHOLE, name)
+    }
+  })
+
+  it("refuses when the project that goes on is not the one of that reading", () => {
+    for (const [name, same] of Object.entries({ ...FAILED, ...PARTS })) {
+      stops({ files: literal, same }, UNCONFIRMED, WHOLE, name)
+    }
+    // Two answers that are alike and say nothing do not prove anything.
+    for (const out of ["", "\n"]) {
+      stops({ files: literal, verify: { out }, same: { out } }, UNCONFIRMED, WHOLE, "both empty")
     }
   })
 
@@ -2170,7 +2212,7 @@ describe("the project that the restoration asks for (Spec 004, 8.5)", () => {
     const files = { "api.env": `LITERAL='${SENTINEL} $B'\n` }
     gives(WHOLE, DATABASE, "a marker", {
       scene: { files },
-      before: ["render", "control env_file", "verify"],
+      before: ["render", "control env_file", "verify", "same"],
     })
   })
 

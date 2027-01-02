@@ -22,7 +22,9 @@ Compose replaces a $ of an environment file without a word when it knows the var
 value that another one hides. Only Compose knows its own quotes, comments and escapes, so it is asked:
 a second set of copies has a variable that nobody has wherever a name starts, and Compose must refuse
 it. Before that, a small project of this file proves that this Compose does refuse, and how it says it.
-Nothing of those readings goes on.
+When it refuses none, that reading without its marks has to be the same project that goes on. Both are
+compared in JSON: Compose divides the long lines of YAML, and a mark makes a line longer. Nothing of
+those readings goes on.
 
 Nothing that Compose says goes on either, because it may repeat a secret. Only the standard library is
 used, as in the evaluator and in the Nginx sanitizer.
@@ -81,6 +83,7 @@ OTHER_FILE = re.compile(
 NAME = re.compile(rb"\$(?=[A-Za-z_{]|\xc5\xbf|\xe2\x84\xaa)")
 CONTROL = b"DEFINED=1\nCONTROL=$DEFINED\n"
 CONTROL_PROJECT = b"services:\n  control:\n    image: control\n"
+JSON = ("--format", "json")
 
 # The volume of the database in portfolio.env, in the one form that systemd and Compose read alike. The
 # names are the ones of postgres-volume.sh.
@@ -297,12 +300,12 @@ class Command:
         if "--project-directory" not in self.project:
             self.project += ["--project-directory", os.path.dirname(os.path.abspath(self.file))]
 
-    def config(self, env_files, project):
+    def config(self, env_files, project, form=()):
         """Every profile, so that the files of the services that do not start are read too."""
         files = [word for path in env_files for word in ("--env-file", path)]
         options = [*self.project, *files, "-f", "-", "--profile", "*"]
         return subprocess.run(
-            [*self.start, *options, "config"], input=project, capture_output=True, check=False
+            [*self.start, *options, "config", *form], input=project, capture_output=True, check=False
         )
 
 
@@ -497,9 +500,9 @@ def read(arguments):
     # An empty copy gives the same as an absent file. Without --env-file, Compose would look for a .env.
     empty = freeze(b"")
 
-    def config(copies):
+    def config(copies, form=()):
         project = ENV_FILE.sub(lambda found: env_file(copies[os.fsdecode(found[1])]), source)
-        return command.config([copies[path] for path in command.env_files] or [empty], project)
+        return command.config([copies[path] for path in command.env_files] or [empty], project, form)
 
     copies = {path: freeze(contents[path]) if contents[path] else empty for path in paths}
     real = config(copies)
@@ -523,16 +526,23 @@ def read(arguments):
             prove(command, marks, empty, given_by_option)
     if changed:
         given = {path: freeze(marked[path]) for path in changed}
-        result = config({**copies, **given})
+        result = config({**copies, **given}, JSON)
         found = marks.found(result, {paths.index(path) + 1: copy for path, copy in given.items()})
         if found and 0 < found[0] <= len(paths):
             raise Refusal(
                 f"{label(paths[found[0] - 1])}, line {found[1]}: "
                 "Compose would replace the $ there, so use single quotes"
             )
-        # Ending well is not enough: only the same whole project shows that every file was read.
-        if result.returncode != 0 or result.stderr or marks.take(result.stdout) != real.stdout:
-            raise Refusal("Compose did not confirm that it keeps every $ of the environment files")
+        # Ending well is not enough: only the same whole project shows that every file was read. The other
+        # side is the text that goes on, and not the files again, so it is proved too.
+        unconfirmed = Refusal("Compose did not confirm that it keeps every $ of the environment files")
+        if result.returncode != 0 or result.stderr:
+            raise unconfirmed
+        same = command.config([empty], real.stdout, JSON)
+        if same.returncode != 0 or same.stderr or not same.stdout.strip():
+            raise unconfirmed
+        if marks.take(result.stdout) != same.stdout:
+            raise unconfirmed
 
     sys.stdout.buffer.write(first)
     sys.stdout.buffer.write(real.stdout)
