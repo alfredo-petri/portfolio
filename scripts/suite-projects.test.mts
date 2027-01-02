@@ -23,6 +23,7 @@ import {
   RUNBOOK_PARTS,
   runbookProject,
   shard,
+  slug,
 } from "./suite-projects.mts"
 
 const cleanGitEnvironment = (): NodeJS.ProcessEnv =>
@@ -164,6 +165,35 @@ describe("test projects of the repository", () => {
         assert.equal(count, 1, `${configured.name} ${file}`)
       }
     }
+
+    const projectsOf = (job: (typeof jobs)[number]) => job.units.map((unit) => unit.project)
+    assert.deepEqual(
+      jobs
+        .filter((job) => new Set(projectsOf(job)).size > 1)
+        .map((job) => [job.name, projectsOf(job)]),
+      [
+        ["fast", ["functional", "dom", "process"]],
+        ["images", ["images", "e2e"]],
+        ["test-image", ["test-image-runtime", "test-image"]],
+      ]
+    )
+    assert.deepEqual(
+      jobs.filter((job) => projectsOf(job).includes("tooling")),
+      [
+        {
+          name: "tooling",
+          units: [{ project: "tooling", part: "1/1", files: byFile.get("tooling") ?? [], env: {} }],
+          install: true,
+          docker: false,
+          postgres: false,
+          postgresImage: false,
+          timeout: 10,
+        },
+      ]
+    )
+    assert.equal(PROJECTS.find(({ name }) => name === "tooling")?.concurrency, 1)
+    // Each job uploads its report under its slug, so two equal ones would lose one of them.
+    assert.equal(new Set(jobs.map(({ name }) => slug(name))).size, jobs.length)
   })
 
   it("keeps compose and deploy in five parts and infra in two", () => {
@@ -927,7 +957,7 @@ describe("workflow of the product CI", () => {
     // The tests of the other jobs do not build it, and the ones of its job use what was prepared.
     const repository = new Repository(ROOT)
     const assignments = classify(readSources())
-    const builds = /TEST_CONTENT_IMAGE\]|testContent:|release-test-image/
+    const builds = /TEST_CONTENT_IMAGE\]|testContent:|testSeo:|release-test-image/
     for (const { name, job } of PROJECTS) {
       if (job === "test-image") continue
       for (const file of assignments.get(name) ?? []) {

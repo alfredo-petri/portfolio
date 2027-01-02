@@ -35,6 +35,9 @@ import {
 import { type Needs, readProducer, verifyMeasurements } from "./measurement.mts"
 import { affectedTests, changedFiles, verifyPushCheckout } from "./suite-changes.mts"
 import { leaveLinksUnread, pathKind } from "./suite-files.mts"
+import { closeReports, dropReport, keepReport, withoutPageTexts } from "./suite-names.mts"
+import { type Close, closedText, closeOutput, readClose } from "./suite-output.mts"
+import { playwrightStart } from "./suite-playwright-privacy.mts"
 import {
   classify,
   divide,
@@ -76,6 +79,7 @@ import {
   parsePlaywright,
   parseVitest,
   planProblems,
+  playwrightPlace,
   renderReport,
   unitContext,
   unitProblems,
@@ -157,7 +161,8 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
   })
 }
 
-const execute = (args: readonly string[], env: Record<string, string | undefined>) =>
+// With `close`, what the process says goes on line by line, without the texts of the pages.
+const execute = (args: readonly string[], env: Record<string, string | undefined>, close?: Close) =>
   new Promise<number>((done, reject) => {
     throwIfInterrupted()
     const child = spawn(process.execPath, args, {
@@ -167,13 +172,16 @@ const execute = (args: readonly string[], env: Record<string, string | undefined
           (entry): entry is [string, string] => typeof entry[1] === "string"
         )
       ),
-      stdio: "inherit",
+      stdio: close ? ["inherit", "pipe", "pipe"] : "inherit",
     })
     current = child
+    const said = close ? closeOutput(child, close) : Promise.resolve()
+    // It is told when the process ends, and not before.
+    said.catch(() => {})
     child.once("error", reject)
     child.once("close", (code) => {
       current = undefined
-      done(code ?? 1)
+      said.then(() => done(code ?? 1), reject)
     })
   })
 
@@ -295,15 +303,20 @@ const evidenceJson = (path: string): unknown => {
   }
 }
 
-const runUnit = async (unit: Unit): Promise<UnitReport> => {
+const runUnit = async (unit: Unit, close?: Close): Promise<UnitReport> => {
   throwIfInterrupted()
   const project = runnerOf(unit)
-  const env = childEnv(project, unit)
   const context = unitContext(project, unit)
   if (project.needs.postgresImage) await pullPinned(POSTGRES_IMAGE)
   throwIfInterrupted()
   const directory = mkdtempSync(join(tmpdir(), "portfolio-suite-"))
   const output = join(directory, "results")
+  // The reporter of Vitest for GitHub writes in it by itself, with names of tests.
+  const summary = join(directory, "summary")
+  const env = {
+    ...childEnv(project, unit),
+    ...(close && process.env.GITHUB_STEP_SUMMARY ? { GITHUB_STEP_SUMMARY: summary } : {}),
+  }
   const startedAt = Date.now()
   console.log(`\n${unit.project} ${unit.part}: ${unit.files.length} files`)
   try {
@@ -334,7 +347,8 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
           PORTFOLIO_SUITE_VITEST_REPORTER_EVIDENCE: join(directory, "vitest-reporter.jsonl"),
           PORTFOLIO_SUITE_VITEST_CASE_EVIDENCE: join(directory, "vitest-cases.jsonl"),
           NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --conditions=development`.trim(),
-        }
+        },
+        close
       )
     } else if (project.runner === "node") {
       const destination = `${output}-${outputs.length}`
@@ -345,16 +359,17 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
           ...["--test-reporter=./scripts/suite-reporter.mts"],
           ...[`--test-reporter-destination=${destination}`, ...unit.files],
         ],
-        env
+        env,
+        close
       )
       throwIfInterrupted()
       outputs.push(existsSync(destination) ? readFileSync(destination, "utf8") : "")
     } else {
       if (!project.playwright) throw new Error(`${project.name} does not say what starts it`)
-      exitCode = await execute([project.playwright.entry], {
-        ...env,
-        PORTFOLIO_E2E_REPORT_DIR: directory,
-      })
+      exitCode = await execute(playwrightStart(project.playwright.entry, directory), env)
+    }
+    if (close && existsSync(summary)) {
+      summarize(closedText(readFileSync(summary, "utf8"), close))
     }
     throwIfInterrupted()
     const read = () => (existsSync(output) ? readFileSync(output, "utf8") : undefined)
@@ -386,7 +401,10 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
         cases: evidenceLines(join(directory, "vitest-cases.jsonl")),
       }
       evidence = { vitest: vitestEvidence }
-      files = text === undefined ? [] : parseVitest(text, context, vitestEvidence)
+      files =
+        text === undefined
+          ? []
+          : withoutPageTexts(ROOT, () => parseVitest(text, context, vitestEvidence))
     } else {
       files = text === undefined ? [] : parseNode(text, context)
     }
@@ -406,12 +424,12 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
 }
 
 // Every unit runs, even after a failure, so that one round shows all of them.
-const runUnits = async (units: readonly Unit[]): Promise<UnitReport[]> => {
+const runUnits = async (units: readonly Unit[], close?: Close): Promise<UnitReport[]> => {
   const reports: UnitReport[] = []
   throwIfInterrupted()
   for (const unit of units) {
     throwIfInterrupted()
-    const report = await runUnit(unit)
+    const report = await runUnit(unit, close)
     throwIfInterrupted()
     reports.push(report)
   }
@@ -429,8 +447,12 @@ const annotate = (problems: readonly string[]): void => {
   }
 }
 
-const errorText = (error: unknown): string => {
-  const text = error instanceof Error ? error.message : String(error)
+export const errorText = (error: unknown): string => {
+  const text = (error instanceof Error ? error.message : String(error)).replaceAll(
+    // The parser quotes what it reads, as an inventory with the titles of Playwright.
+    /(?:Unexpected token|")[^]* is not valid JSON/g,
+    "invalid JSON"
+  )
   return text.trim().length > 0 ? text : "unknown error"
 }
 
@@ -448,14 +470,17 @@ export const assertRunbookSweepAllowed = (
   }
 }
 
+const reportPath = (name: string): string => join(REPORTS, `${slug(name)}.json`)
+
 const runReport = async (name: string, units: readonly Unit[]): Promise<boolean> => {
   assertRunbookSweepAllowed(units)
+  dropReport(ROOT, reportPath(name))
   const own = reportUnits(units)
   const ran = new Set(own.flatMap(({ files }) => files))
   for (const file of units.flatMap(({ files }) => files)) {
     if (!ran.has(file)) console.log(`${file} is not in this report: only the Product CI runs it`)
   }
-  return report(name, own, await runUnits(own))
+  return report(name, own, await runUnits(own, readClose(ROOT)))
 }
 
 const runProjects = async (jobs: readonly Job[], names: readonly string[]): Promise<boolean> => {
@@ -478,10 +503,19 @@ const report = (name: string, planned: readonly Unit[], units: UnitReport[]): bo
     const project = runnerOf(unit)
     return own ? unitProblems(unit, own, declarations, project, unitContext(project, unit)) : []
   })
-  mkdirSync(join(ROOT, REPORTS), { recursive: true })
   const document: JobReport = { job: name, units }
-  writeFileSync(join(ROOT, REPORTS, `${slug(name)}.json`), `${JSON.stringify(document, null, 2)}\n`)
-  summarize(renderReport([document], problems))
+  // The problems and the summary have the names too, so none of them is said when the report is refused.
+  const kept = keepReport(
+    ROOT,
+    reportPath(name),
+    document,
+    planned.flatMap(({ files }) => files)
+  )
+  if (!kept.report) {
+    annotate(kept.problems)
+    return false
+  }
+  summarize(renderReport([kept.report], problems))
   annotate(problems)
   return problems.length === 0
 }
@@ -719,12 +753,19 @@ const runPush = async (): Promise<boolean> => {
   return runChangedFiles(changed, true)
 }
 
-const readReports = (directory: string): JobReport[] =>
+export const readReports = (directory: string): JobReport[] =>
   existsSync(directory)
     ? readdirSync(directory, { recursive: true, encoding: "utf8" })
         .filter((name) => name.endsWith(".json"))
         .sort()
-        .map((name) => JSON.parse(readFileSync(join(directory, name), "utf8")) as JobReport)
+        .map((name) => {
+          try {
+            return JSON.parse(readFileSync(join(directory, name), "utf8")) as JobReport
+          } catch {
+            // The parser quotes the text, which may have the one of a page.
+            throw new Error("a report of this run cannot be read as JSON")
+          }
+        })
     : []
 
 // `needs` of the final job: exactly the required ones, and anything but success, a skipped job
@@ -784,11 +825,13 @@ export const contextRuleFor = (context: {
 }
 
 const identityLabel = (problem: InventoryProblem): string =>
+  playwrightPlace(problem) ??
   `${problem.file} ${[...problem.groups, problem.title].join(" > ")}${problem.context.variant ? ` (variant ${problem.context.variant})` : ""}${problem.context.mode ? ` (mode ${problem.context.mode}, project ${problem.context.project ?? "?"})` : ""}${problem.context.slice ? ` (slice ${problem.context.slice})` : ""}`
 
 export const inventoryProblemText = (problems: readonly InventoryProblem[]): string[] =>
   problems.map((problem) => {
     const label = identityLabel(problem)
+    const place = playwrightPlace(problem)
     if (problem.kind === "expired-removal") {
       return `removal declaration for ${label} is already in the base; an old authorization cannot be reused for a new removal`
     }
@@ -799,14 +842,19 @@ export const inventoryProblemText = (problems: readonly InventoryProblem[]): str
       return `removal declaration for ${label} cannot target homonyms while ${problem.count} occurrence(s) still remain; remove all declared occurrences or keep the test`
     }
     if (problem.kind === "new-skip") {
+      if (place !== undefined) {
+        return `${place} has ${problem.count} test(s) skipped/todo without being skipped at the base; a new skip or todo does not count as executed`
+      }
       return `${problem.file} skipped/todo "${[...problem.groups, problem.title].join(" > ")}" without being skipped at the base; a new skip or todo does not count as executed`
     }
+    if (place !== undefined) return `${place} no longer runs ${problem.count} test(s)`
     return `${problem.file} no longer runs "${[...problem.groups, problem.title].join(" > ")}" (${problem.count} occurrence(s), ${problem.context.runner})`
   })
 
-const removedEntriesText = (problems: readonly InventoryProblem[]): string => {
-  const entries = problems
-    .filter(({ kind }) => kind === "removed" || kind === "ambiguous-removal")
+export const removedEntriesText = (problems: readonly InventoryProblem[]): string => {
+  const removed = problems.filter(({ kind }) => kind === "removed" || kind === "ambiguous-removal")
+  const entries = removed
+    .filter((problem) => playwrightPlace(problem) === undefined)
     .map((problem) => {
       const context = contextRuleFor(problem.context)
       return JSON.stringify({
@@ -817,9 +865,14 @@ const removedEntriesText = (problems: readonly InventoryProblem[]): string => {
         reason: "",
       })
     })
-  return entries.length === 0
-    ? ""
-    : ` If they were removed on purpose, declare them with a reason in "removals" of ${EXCEPTIONS_FILE}: ${entries.join(", ")}`
+  if (removed.length === 0) return ""
+  const declare = ` If they were removed on purpose, declare them with a reason in "removals" of ${EXCEPTIONS_FILE}`
+  // The identities of Playwright are read where they are kept, and never printed.
+  const kept =
+    entries.length < removed.length
+      ? "; copy the identities of the Playwright tests from the inventory of the base"
+      : ""
+  return `${declare}${kept}${entries.length > 0 ? `: ${entries.join(", ")}` : ""}`
 }
 
 const printPlan = (jobs: readonly Job[]): void => {
@@ -868,13 +921,21 @@ const main = async (args: string[]): Promise<boolean> => {
     case "job":
       return runJob(plan(), target)
     case "verify": {
-      const reports = readReports(resolve(target))
+      const planned = plan().flatMap(({ units }) => units.flatMap(({ files }) => files))
+      // A refused report is not shown nor counted, and the jobs and the measurements still say what is wrong.
+      const { problems: refused, reports } = closeReports(
+        ROOT,
+        readReports(resolve(target)),
+        planned
+      )
+      const isRefused = refused.length > 0
       const needs = JSON.parse(process.env.NEEDS ?? "{}") as Needs
       if (Object.keys(needs).length === 0) throw new Error("NEEDS has no job")
       const exceptions = readExceptions()
       const problems: string[] = [
+        ...refused,
         ...jobProblems(needs),
-        ...planProblems(plan(), reports, exceptions),
+        ...(isRefused ? [] : planProblems(plan(), reports, exceptions)),
       ]
       let measured = ""
       try {
@@ -963,7 +1024,7 @@ const main = async (args: string[]): Promise<boolean> => {
         problems.push(`the tested head cannot be certified for an inventory: ${errorText(error)}`)
       }
       let inventory: Inventory | undefined
-      if (head !== undefined && repository !== undefined) {
+      if (!isRefused && head !== undefined && repository !== undefined) {
         try {
           inventory = compileInventory(reports, {
             repository,
@@ -1013,7 +1074,7 @@ const main = async (args: string[]): Promise<boolean> => {
         mkdirSync(join(ROOT, INVENTORY), { recursive: true })
         writeFileSync(join(ROOT, INVENTORY, "inventory.json"), `${JSON.stringify(inventory)}\n`)
       }
-      const text = [renderReport(reports, problems), measured].filter(Boolean).join("\n\n")
+      const text = [renderReport(reports, problems, plan()), measured].filter(Boolean).join("\n\n")
       console.log(text)
       summarize(text)
       annotate(problems)
@@ -1054,7 +1115,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
       console.error(error.message)
       process.exitCode = 128 + (osConstants.signals[error.signal] ?? 0)
     } else {
-      console.error(error instanceof Error ? error.message : error)
+      console.error(errorText(error))
       process.exitCode = 2
     }
   }
