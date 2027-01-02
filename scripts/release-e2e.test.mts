@@ -476,7 +476,7 @@ describe("release E2E Playwright child lifecycle", () => {
         for (const text of [stdout(), stored]) {
           assert.match(
             text,
-            /^playwright production desktop chromium failed 1ms apps\/web\/e2e\/theme\.spec\.ts:1$/m
+            /^playwright production desktop chromium failed 1ms apps\/web\/e2e\/theme\.spec\.ts:1 route=unknown language=unknown theme=unknown reason=unknown$/m
           )
           assert.match(text, /^::error file=apps\/web\/e2e\/theme\.spec\.ts,line=1::/m)
         }

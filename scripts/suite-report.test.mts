@@ -4060,7 +4060,8 @@ describe("real runner evidence and stable context dimensions", () => {
     const holder = mkdtempSync(join(tmpdir(), "suite-path-copy-"))
     const root = join(holder, "código do portfólio")
     const env: NodeJS.ProcessEnv = {
-      ...process.env,
+      // The runner of GitHub has variables that the start of Playwright refuses, as the suite knows.
+      ...safeEnvironment(process.env),
       ASTRO_TELEMETRY_DISABLED: "1",
       NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --conditions=development`.trim(),
       PORTFOLIO_SUITE_VITEST_SETUP_EVIDENCE: join(holder, "setup.jsonl"),

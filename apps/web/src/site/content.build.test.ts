@@ -15,6 +15,7 @@ import { dirname, join, relative } from "node:path"
 
 import { afterAll, describe, expect, it, vi } from "vitest"
 
+import { t } from "../i18n/messages.ts"
 import { TEST_CONTENT_MARK } from "../server/content-mark.ts"
 import { PAGES_FILE, readPages } from "../server/pages.ts"
 import { sitemap } from "../server/sitemap.ts"
@@ -353,7 +354,7 @@ const addAssetUrlIsland = (app: string, sources: readonly string[]): void => {
   writeFileSync(
     join(app, "src/site/AssetUrlProbe.tsx"),
     `export default function AssetUrlProbe() {
-  return <div data-asset-url-probe="Theme">${links.join("")}</div>
+  return <div data-asset-url-probe="${t("en", "language.label")}">${links.join("")}</div>
 }\n`
   )
   const page = join(app, "src/pages/index.astro")
@@ -908,13 +909,15 @@ describe("builds with the test content (CA-40)", () => {
 
   it("keeps prerender SEO and unrelated JSON URLs in a browser island (CA-48)", () => {
     const invented = inventedSeo()
+    // A word of the interface, which the rest of the site can say by itself.
+    const word = t("en", "language.label")
     const seo = {
       ...invented,
-      en: { ...invented.en, home: { ...invented.en.home, title: "Theme" } },
+      en: { ...invented.en, home: { ...invented.en.home, title: word } },
     }
     const app = copyApp(join(TMP, "ordinary-json-urls"), {}, seo)
-    const small = '{"home":{"heading":"Theme"},"probe":"small"}'
-    const large = '{"label":"Theme","probe":"large"}' + " ".repeat(8192)
+    const small = JSON.stringify({ home: { heading: word }, probe: "small" })
+    const large = JSON.stringify({ label: word, probe: "large" }) + " ".repeat(8192)
     const file = join(app, "src/site/url-probe/seo/en.json")
     mkdirSync(dirname(file), { recursive: true })
     writeFileSync(file, small)
@@ -952,7 +955,7 @@ describe("builds with the test content (CA-40)", () => {
 
     const { status, html } = runBuild(app)
     expect(status).toBe(0)
-    expect(html("index.html").includes("<title>Theme</title>"), "renders the English title").toBe(
+    expect(html("index.html").includes(`<title>${word}</title>`), "renders the English title").toBe(
       true
     )
     expect(
@@ -987,7 +990,7 @@ describe("builds with the test content (CA-40)", () => {
     )
     expect(worker.length, "emits the worker").toBe(1)
     expect(
-      worker.some(([, file]) => file.includes("Theme") && file.includes("postMessage")),
+      worker.some(([, file]) => file.includes(word) && file.includes("postMessage")),
       "keeps the inline worker and its data"
     ).toBe(true)
     const name = worker[0]?.[0] ?? ""
