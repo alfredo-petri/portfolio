@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join, relative, resolve } from "node:path"
+import { join, relative, resolve, sep } from "node:path"
 import { pathToFileURL } from "node:url"
 
 import { after, before, describe, it } from "node:test"
@@ -169,6 +169,17 @@ describe("packaged runtime (T26)", () => {
       const files = walk(directory)
       for (const path of files) {
         const relativePath = relative(directory, path)
+        if (
+          directory === api &&
+          relativePath.startsWith(`dist${sep}`) &&
+          !relativePath.split(sep).includes("node_modules")
+        ) {
+          assert.equal(
+            relativePath.endsWith(".fixture.js"),
+            false,
+            `${relativePath} is a test fixture`
+          )
+        }
         const stats = lstatSync(path)
         if (stats.isSymbolicLink()) {
           const target = realpathSync(path)

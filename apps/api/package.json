@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@fastify/rate-limit": "^11.3.0",
+    "@modelcontextprotocol/server": "2.6.0",
     "@portfolio/access": "workspace:*",
     "@portfolio/contact": "workspace:*",
     "@portfolio/db": "workspace:*",
@@ -30,6 +31,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
     "@opentelemetry/sdk-logs": "^3.2.0",
     "@opentelemetry/sdk-metrics": "^3.2.0",
     "@opentelemetry/sdk-trace": "^3.2.0",

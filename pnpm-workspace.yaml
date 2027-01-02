@@ -16,3 +16,6 @@ overrides:
   ip-address@10.2.0: 10.7.8
   # Only its command line reports errors, and it would add a second OpenTelemetry line (T39).
   lighthouse@12.8.2>@sentry/node: "-"
+  # Both ask for ~1.9.0, which would add a second OpenTelemetry API next to 1.10.0 (T39).
+  "@modelcontextprotocol/server@2.6.0>@opentelemetry/api": 1.10.0
+  "@modelcontextprotocol/client@2.6.0>@opentelemetry/api": 1.10.0
