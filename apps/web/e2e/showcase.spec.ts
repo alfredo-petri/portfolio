@@ -488,6 +488,7 @@ test("keeps the text in place when the Geist arrives late (RF1)", async ({ page 
     release()
     await (await arrived).finished()
     await page.evaluate(() => document.fonts.ready.then(() => undefined))
+    expect(await usedFonts(page, "h1")).toEqual([expect.stringMatching(/\*$/)])
     expect(await layoutShifts(page)).toBe(0)
     expect(await title.boundingBox()).toEqual(before)
   } finally {

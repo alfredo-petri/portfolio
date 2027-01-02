@@ -19,17 +19,20 @@ A metáfora é **percurso e perspectiva**: a mesma cordilheira vista de lugares 
 
 ## Cores da interface
 
-Neutros puros e um acento. Os valores em código são OKLCH e ficam nos [tokens do site](../apps/web/src/styles/global.css); os hexadecimais abaixo servem para peças fora do código.
+Neutros puros e um acento. Os valores em código são OKLCH e ficam nos [tokens do site](../apps/web/src/styles/global.css); os hexadecimais abaixo servem para peças fora do código. Os tons de apoio, card e borda vêm dos tokens `--muted-foreground`, `--card` e `--border` de `showcase/style.css`, nas páginas provisórias publicadas; os do Astro ainda diferem (pendência abaixo).
 
 | Papel | Claro | Escuro | Uso |
 | --- | --- | --- | --- |
 | Fundo | `#ffffff` | `#0a0a0a` | Página. É também o céu das cenas do site |
 | Texto | `#0a0a0a` | `#fafafa` | Títulos, corpo, ação principal, foco |
 | Texto de apoio | `#5b5b5b` | `#ababab` | Descrições, metadados, menu |
+| Contorno de controle | `#5b5b5b` | `#ababab` | Borda de chip e canais secundários (não é o foco) |
 | Superfície discreta | `#f5f5f5` | `#262626` | Etiquetas, trilhos |
 | Card | `#ffffff` | `#141414` | Blocos com borda |
 | Borda | `#dedede` | `#2e2e2e` | Linhas de 1 px |
 | **Acento ciano** | `#00b8db` | `#00d3f2` | Sublinhado de link, item atual, `switch` ligado |
+
+O contorno de controle tem 6,79:1 sobre branco e 6,23:1 sobre `#f5f5f5`; no escuro, `#ababab` tem 8,62:1 sobre `#0a0a0a` e 6,59:1 sobre `#262626`, acima dos 3:1 de componente.
 
 **Regras do ciano**
 
@@ -38,9 +41,11 @@ Neutros puros e um acento. Os valores em código são OKLCH e ficam nos [tokens 
 - A ação principal é preenchida com a cor do texto: preto no claro, branco no escuro. Não com ciano.
 - Não criar segundo acento. Laranja e pêssego existem só como luz dentro das ilustrações.
 
+**Fora do site:** GitHub, LinkedIn, READMEs e imagem social não herdam as variáveis CSS do site. Exportar essas peças com os hexadecimais fixos destas tabelas, trocando cada `var(--...)` pela cor correspondente; o par claro e escuro de ilustração e céu vale só nas peças que têm as duas versões.
+
 ## Cores das ilustrações
 
-Azuis frios e dessaturados, com uma luz quente pequena. Cada cor é um par claro e escuro, guardado em `--alpine-*` no [CSS das cenas](../showcase/style.css), de uso exclusivo da arte. Para uma peça nova, partir destes tons representativos e copiar os valores exatos da cena mais próxima.
+Azuis frios e dessaturados, com uma luz quente pequena. Cada cor é um par claro e escuro, guardado em `--alpine-*` no [CSS das cenas](../showcase/style.css), de uso exclusivo da arte; texto e controles usam os tokens da interface. Para uma peça nova, partir destes tons representativos e copiar os valores exatos da cena mais próxima.
 
 | Papel | Dia | Noite |
 | --- | --- | --- |
@@ -109,9 +114,11 @@ Títulos curtos, alinhados à esquerda, em caixa normal. Sem caixa alta em frase
 | Projetos | Passagem de altitude: dois picos e um colo de neve | Fim de tarde | Lua descendente |
 | Contato | A outra margem do lago, de borda a borda no fim da página | Entardecer | Ocaso lunar |
 
+Em Sobre, Experiência e Projetos, retomar discretamente a paisagem sem competir com texto, datas, filtros e links. Contato encerra o percurso sem sugerir que uma mensagem foi enviada. Em Sobre e nos artigos, preservar a coluna de leitura; os artigos não têm cena. A metáfora não cria etapas de navegação nem muda rotas, telas ou ordem das seções.
+
 **Nunca incluir:** pontos ou marcos nas montanhas, trilha desenhada, bandeira, sol, lua, halo, estrelas, nuvens, pessoas, animais, construções, texto ou logotipo dentro da paisagem. Nada de textura fotográfica, contorno preto, brilho, 3D ou estilo aquarela.
 
-**Técnica:** SVG com formas simples, sem script, filtro ou endereço externo; IDs com prefixo `alpine-<peça>-`; cerca de 18 a 25 KB por cena. No site, a cena é decorativa e fica fora da leitura de tela. Não há animação.
+**Técnica:** SVG com formas simples, sem script, filtro ou endereço externo; IDs com prefixo `alpine-<peça>-`, para não colidir com âncoras, controles e outras cenas; cerca de 18 a 25 KB por cena. No site, a cena é decorativa e fica fora da leitura de tela. Não há animação, JavaScript decorativo obrigatório, captura da rolagem nem sobreposição ao texto; a impressão omite a cena. Conferir o [roteiro de acessibilidade e movimento](../specs/005-site-publico.md#roteiro-de-acessibilidade-e-movimento).
 
 ### Instrução pronta para uma cena nova
 
@@ -121,7 +128,7 @@ Usar só como ponto de partida. A peça final é vetor revisado, com as cores de
 
 ## Interface do site
 
-Publicada nas páginas provisórias; as páginas em Astro a adotam por etapas. O estado de cada uma fica no [design system](design-system.md#o-que-já-existe).
+Publicada nas páginas provisórias; as páginas em Astro a adotam por etapas. O estado de cada uma fica no [design system](design-system.md#páginas-e-cenas).
 
 - **Cabeçalho:** menu à esquerda; chip `EN | PT-BR` e `switch` de tema à direita, ambos com 28 px de altura visual e 44 px de área de toque. Sem nome do site como link e sem botão Auto.
 - **Tema:** segue o aparelho até a pessoa escolher. Claro e escuro têm o mesmo nível de acabamento.
@@ -207,6 +214,6 @@ Antes de aprovar uma peça:
 
 - [Design system](design-system.md): componentes, estados e acessibilidade
 - [Spec 005](../specs/005-site-publico.md#identidade-visual-e-controles): requisitos e decisões aprovadas
-- [Cenas em SVG](../showcase/scenes/) e [estilos da vitrine](../showcase/style.css): fonte dos desenhos e das cores atuais, com [cópia no Astro](design-system.md#o-que-já-existe) igual por teste
+- [Cenas em SVG](../showcase/scenes/) e [estilos da vitrine](../showcase/style.css): fonte dos desenhos e das cores atuais, com [cópia no Astro](design-system.md#páginas-e-cenas) igual por teste
 - [Tokens do site](../apps/web/src/styles/global.css): fonte dos valores em código
 - [Internacionalização](internacionalizacao.md): idiomas e revisão de textos
