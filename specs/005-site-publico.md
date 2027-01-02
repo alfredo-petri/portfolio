@@ -830,7 +830,7 @@ A P2 e a P3 já entregam validação, idempotência, limites de envio, eliminaç
 - **RA4.** Texto a 4,5:1, inclusive código e datas; links reconhecíveis sem depender de cor. *(navegador)*
 - **RA5.** Sem perda de conteúdo a 320 px de largura e a 200% de zoom. *(navegador)*
 - **RA6.** `prefers-reduced-motion` reduz animações e desliga rolagem suave. *(navegador)*
-- **RA7.** Na [direção alpina](../aicontext/design-system.md#direção-alpina-da-p4), a abertura da Home mostra uma montanha nevada junto à apresentação (RG7, RH1). Retomar o motivo discretamente em Sobre, Experiência e Projetos e concluir em Contato. Cenas estáticas e sem marcos, sem adiar leitura ou interação. Reservar espaço; a decoração não exige JS, não recebe foco, não intercepta controles nem transmite informação exclusiva. *(navegador)*
+- **RA7.** Na [direção alpina](../aicontext/identidade-visual.md#direção-de-arte-das-cenas), a abertura da Home mostra uma montanha nevada junto à apresentação (RG7, RH1). Retomar o motivo discretamente em Sobre, Experiência e Projetos e concluir em Contato. Cenas estáticas e sem marcos, sem adiar leitura ou interação. Reservar espaço; a decoração não exige JS, não recebe foco, não intercepta controles nem transmite informação exclusiva. *(navegador)*
 
 **Desempenho:**
 
@@ -1090,7 +1090,7 @@ Experiência em página própria e perfil, experiência e projetos em arquivos a
 
 **D4. Publicação.** Antes da tela administrativa, o operador usa os [comandos editoriais](#comandos-do-operador) com Markdown por idioma. Criar rascunho, confirmar publicação de uma revisão e abrir o canal são ações distintas.
 
-**D5. Identidade.** Manter as cores atuais do Hybrid na [direção alpina](../aicontext/design-system.md#direção-alpina-da-p4). A integração do Morpheus fica na P5.
+**D5. Identidade.** Manter as cores atuais do Hybrid na [direção alpina](../aicontext/identidade-visual.md#direção-de-arte-das-cenas). A integração do Morpheus fica na P5.
 
 **D6. Cópia pelo operador.** A cada alteração protegida, o comando guarda e confere a [prova cumulativa fora da VPS](#cópia-pelo-operador) no equipamento do operador. Um inventário independente determina a versão vigente. Sem comprovação de atualidade, o blog aguarda conferência. A recuperação dos demais serviços segue a 004, com o mesmo contrato de backup no R2.
 

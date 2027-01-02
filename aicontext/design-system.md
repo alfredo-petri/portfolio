@@ -16,7 +16,7 @@ A web usa [tokens CSS em OKLCH](../apps/web/src/styles/global.css), a Geist auto
 
 No padrão inicial, usar `border border-border bg-card rounded-lg p-4 md:p-6` nos cards e `bg-foreground text-background` na ação principal: o ciano com texto branco tem cerca de 2,4:1. O foco visível usa `focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground`: o anel `--ring` (ciano) tem cerca de 2,4:1 sobre branco no tema claro, abaixo dos 3:1 exigidos para indicador de foco (WCAG 2.2, 1.4.11); `--foreground` tem mais de 15:1 nos dois temas. O contorno não participa das transições do botão. Reservar `prose` do `@tailwindcss/typography` para o corpo do artigo. O [layout base](../apps/web/src/layouts/BaseLayout.astro) aplica o tema por classe em `<html>`; os componentes consomem tokens sem condicionais por modo.
 
-**Texto de link:** o `primary` (cyan-500 no claro) tem cerca de 2,4:1 sobre o fundo branco e não serve como cor de texto. Links de texto usam `text-foreground` com sublinhado `decoration-primary`, como na [página 404](../apps/web/src/pages/404.astro), sem alterar os tokens aprovados. A marca não tem segundo acento nem ciano escuro para texto.
+**Texto de link:** o `primary` (cyan-500 no claro) tem cerca de 2,4:1 sobre o fundo branco e não serve como cor de texto. Links de texto usam `text-foreground` com sublinhado `decoration-primary`, como na [página 404](../apps/web/src/pages/404.astro), sem alterar os tokens aprovados. A marca não tem segundo acento nem ciano escuro para texto. A variante `link` do `Button` ainda usa `text-primary` no texto e não segue esta regra; não usar até trocar para o padrão de link.
 
 **Tema:** um `switch` nativo na [ilha](../apps/web/src/theme/ThemeToggle.tsx), único controle de tema. Tem nome estável ("Dark mode" ou "Modo escuro") e fica ligado no escuro, seja o tema escolhido ou do sistema. Sem escolha salva, a página segue o sistema. Um acionamento inverte o tema da página: se o novo difere do sistema, salva; se coincide, remove a escolha (`choosePreference`, em [`theme.ts`](../apps/web/src/theme/theme.ts)). Uma escolha salva só muda por outro acionamento. Os valores antigos valem, e `system` equivale a não ter escolha. Se o armazenamento recusar gravar ou remover, a troca fica na página, inclusive ao voltar do cache de navegação. Trilho `muted-foreground` no claro e `primary` no escuro, com cursor `background` e ícone `foreground` nos dois: pelos tokens, cursor/trilho e trilho/página têm 4,73:1 no claro e 10,94:1 no escuro.
 
@@ -26,33 +26,22 @@ No padrão inicial, usar `border border-border bg-card rounded-lg p-4 md:p-6` no
 
 **Idioma:** chip `EN | PT-BR` em ordem fixa, com trilho de 28 px como o do `switch`. O atual é texto com `aria-current`, em cápsula `foreground` com peso maior; só o outro é link, sublinhado. O link tem 44 px de altura e de largura mínima, sem fundo, e a margem do chip reserva essa altura, também sem JavaScript, para o alvo não tocar o menu.
 
-**Cabeçalho do Astro:** os controles vêm antes do menu no HTML, e uma linha flexível invertida os coloca à direita, como na vitrine. O menu começa por Home e desce para a linha de baixo quando não cabe, sem ponto de quebra fixo. Um texto longo quebra dentro do próprio link, até no meio de uma palavra, sem rolagem horizontal; o trilho do chip cresce junto. O código do idioma atual nunca quebra.
+**Cabeçalho do Astro:** os controles vêm antes do menu no HTML, e uma linha flexível invertida os coloca à direita, como na vitrine. O menu começa por Home e desce para a linha de baixo quando não cabe, sem ponto de quebra fixo. Um texto longo quebra dentro do próprio link, até no meio de uma palavra, sem rolagem horizontal; o trilho do chip cresce junto. O código do idioma atual nunca quebra. Motivo da ordem na [Spec 005](../specs/005-site-publico.md#identidade-visual-e-controles).
 
 **Movimento:** com `prefers-reduced-motion: reduce`, uma regra global reduz animações e transições, inclusive as dos primitivos do shadcn/ui. A troca de tema suspende transições até o próximo frame.
 
-## Direção alpina da P4
+## Páginas e cenas
 
-Direção escolhida para o site público, com [spec e plano aprovados](../specs/005-site-publico.md#7-acessibilidade-e-desempenho). Na abertura da Home, uma composição original de montanhas e neve mostra o vale, o lago e os cumes. Usar Geist Sans e Mono, planos Zinc e um único acento ciano pelos tokens atuais, nos dois temas. Reservar o ciano de baixo contraste para detalhes decorativos. Morpheus fica para a P5.
+**Estado:** chip de idioma e `switch` de tema na vitrine e no Astro, à direita em todas as larguras, sem o nome do site no cabeçalho. São implementações separadas, com o mesmo comportamento, os mesmos nomes acessíveis e a mesma chave `theme`; no Astro valem as regras de primeira pintura e hidratação acima. A direção de arte e a composição estão na [identidade visual](identidade-visual.md); os requisitos, na [Spec 005](../specs/005-site-publico.md#identidade-visual-e-controles).
 
-Em Sobre, Experiência e Projetos, retomar discretamente a paisagem sem competir com texto, datas, filtros e links. Contato encerra o percurso sem sugerir que uma mensagem foi enviada. Em Sobre e nos artigos, preservar a coluna de leitura; os artigos não têm cena. A metáfora não cria etapas de navegação nem muda rotas, telas ou ordem das seções.
-
-As cenas são estáticas e não têm marcos nem trilha desenhada ([decisão de 2027-01-01](../specs/005-site-publico.md#ajustes-de-2027-01-01)). Sem JS decorativo obrigatório, captura da rolagem ou sobreposição ao texto. Conferir o [roteiro de acessibilidade e movimento](../specs/005-site-publico.md#roteiro-de-acessibilidade-e-movimento).
-
-### O que já existe
-
-A [identidade visual e os controles](../specs/005-site-publico.md#identidade-visual-e-controles) da Spec 005 detalham esta direção: fase da luz por página e tema, ordem do cabeçalho, composição de Contato e controle de tema.
-
-- **Na vitrine e no Astro:** chip de idioma e `switch` de tema, à direita em todas as larguras, sem o nome do site no cabeçalho. São implementações separadas, com o mesmo comportamento, os mesmos nomes acessíveis e a mesma chave `theme`. As regras de primeira pintura e hidratação acima são as do Astro.
 - **Só na vitrine (V1):** uma cena em cada uma das cinco páginas e a composição de Contato, nas [páginas provisórias da Vercel](modulos/portfolio.md#páginas-provisórias-na-vercel).
 - **No Astro:** a cena de Início, na Home. O componente `Landscape` já tem as cinco; cada página nova usa a sua, e a composição de Contato vem com a página.
 
 **Duas cópias até a P4d:** as imagens não recebem `showcase/`, então o Astro tem os próprios [SVG](../apps/web/src/components/landscape/scenes/) e [CSS](../apps/web/src/components/landscape/landscape.css). Mudar um desenho, recorte ou cor exige mudar os dois lados: [`showcase-parity.test.ts`](../apps/web/src/components/landscape/showcase-parity.test.ts) reprova qualquer diferença, menos o seletor do tema. No Astro, a arte segue `.dark` e, sem `data-theme-preference`, o sistema, como os tokens. O contêiner em volta de `main`, no layout base, dá à cena a largura da página sem a barra de rolagem.
 
-Nos dois, a cena é o último elemento da abertura, em fluxo, com proporção fixa no CSS e fora da árvore de acessibilidade. Cada cor da ilustração é um par claro e escuro em variáveis `--alpine-*`, de uso exclusivo da arte; texto e controles usam os tokens. Os IDs do SVG começam por `alpine-<página>-`, para não colidir com âncoras e controles. Abaixo de 30rem, as laterais são cortadas sem perder os cumes principais nem os reflexos; em Projetos, o corte deixa de fora os pinheiros e um cume menor. A impressão omite a cena.
+A cena é o último elemento da abertura, em fluxo, com proporção fixa no CSS. Abaixo de 30rem, as laterais são cortadas sem perder os cumes principais nem os reflexos; em Projetos, o corte deixa de fora os pinheiros e um cume menor.
 
-**Larguras:** a cena da Home ocupa a tela até 1440 px; as de Sobre, Experiência e Projetos têm no máximo 40rem, à direita; a de Contato vai de borda a borda em qualquer largura. Em Contato, as 76 unidades mais baixas do desenho são só terreno: o CSS as corta e as tira do fluxo para a paisagem assentar no rodapé. Se o desenho mudar, rever esse número em `style.css`. Em telas altas, o que cresce é o céu.
-
-**Cabeçalho:** o HTML traz os controles antes do menu, e uma linha flexível invertida os coloca à direita. Sem espaço, o menu desce para a linha de baixo, sem ponto de quebra fixo. Motivo da ordem na [Spec 005](../specs/005-site-publico.md#identidade-visual-e-controles).
+**Larguras:** a cena da Home ocupa a tela até 1440 px; as de Sobre, Experiência e Projetos têm no máximo 40rem, à direita; a de Contato vai de borda a borda em qualquer largura. Em Contato, as 76 unidades mais baixas do desenho são só terreno: o CSS as corta e as tira do fluxo para a paisagem assentar no rodapé. Se o desenho mudar, rever esse número em `style.css` e em [`landscape.css`](../apps/web/src/components/landscape/landscape.css). Em telas altas, o que cresce é o céu.
 
 ## Estados e acessibilidade
 
