@@ -16,6 +16,8 @@ interface Props {
 }
 
 const { locale, routeId } = Astro.props
+// The ID of each item of the experience is its anchor. It may be `main`, but never one with `_`.
+const mainId = routeId === "experience" ? "layout_main" : "main"
 const themeLabels = {
   label: t(locale, "theme.label"),
   light: t(locale, "theme.light"),
@@ -30,7 +32,7 @@ const themeLabels = {
     <SeoHead locale={locale} routeId={routeId} equivalents={pages[routeId]} />
   </head>
   <body class="bg-background text-foreground flex min-h-full flex-col">
-    <SkipLink locale={locale} />
+    <SkipLink locale={locale} target={mainId} />
     <SiteHeader locale={locale} routeId={routeId} pages={pages}>
       <!-- Reserves the button size so hydration can never shift the header (CLS 0). -->
       <div slot="actions" class="flex size-8 shrink-0 items-center justify-center">
@@ -38,7 +40,7 @@ const themeLabels = {
       </div>
     </SiteHeader>
     <main
-      id="main"
+      id={mainId}
       tabindex="-1"
       class="mx-auto w-full max-w-5xl flex-1 px-4 py-8 focus:outline-none md:px-6"
     >

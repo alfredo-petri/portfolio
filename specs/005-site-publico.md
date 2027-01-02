@@ -62,7 +62,7 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 | RG2 | A navegação lista só páginas publicadas no idioma atual, marca a atual com `aria-current` e funciona sem JavaScript. | navegador |
 | RG3 | O alternador é um link com `lang` e `hreflang` na mesma posição ordinal do foco nativo nos dois idiomas, mesmo com menus de tamanhos diferentes (002, CA-10). Com equivalente, leva a ele. Sem equivalente, leva à lista do blog (artigo) ou à Home do outro idioma e diz o destino. Só avisa que falta tradução em página publicada sem equivalente. | banco, navegador |
 | RG4 | Perfil, experiência, projetos e configuração do site ficam em `apps/web/content/`, fora de `src/`, validados com Zod no build. Arquivo inválido, ID repetido, slug repetido no mesmo idioma, URL fora de `https:`/`mailto:` ou chave desconhecida falham o build com o caminho do campo. Chaves desconhecidas são contadas no caminho do objeto, sem o nome, e a posição delas é omitida se for incerta. Propriedade repetida no mesmo objeto JSON também falha, inclusive com nomes que só ficam iguais depois de decodificar os escapes: a mensagem traz arquivo, linha e coluna da aspa de abertura de cada ocorrência posterior à primeira, sem nome, valor ou ordem no objeto. A mesma chave em objetos distintos é válida. | Node |
-| RG5 | Ausência de conteúdo localizado não é erro. Sem os [insumos mínimos](#insumos-para-publicação), a página estática desse idioma não é gerada, fica fora da navegação, sitemap e `hreflang`, e responde `404`. A Home segue RG7, o blog segue a tabela de estados e Contato segue RC1. O build lista as ausências sem publicar texto provisório. | Node |
+| RG5 | Ausência de conteúdo localizado não é erro. Sem os [insumos mínimos](#insumos-para-publicação), conforme a disponibilidade por ID e idioma do [contrato](#ampliação-para-sobre-e-experiência), a página estática desse idioma não é gerada, fica fora da navegação, sitemap e `hreflang`, e responde `404`. A Home segue RG7, o blog segue a tabela de estados e Contato segue RC1. O build lista as ausências sem publicar texto provisório. | Node |
 | RG6 | Toda string de interface nova entra nos dois catálogos tipados. O H1 da Home e os títulos, descrições e identidade usados em SEO ficam fora deles, nos [textos de SEO por origem](#textos-de-seo-por-origem) (P4b). | Node |
 | RG7 | As páginas atuais continuam iguais até haver conteúdo: sem ele, a Home mantém o título de hoje. | Node |
 | RG8 | A CI não depende de conteúdo pessoal. Uma segunda imagem da web, com conteúdo fictício e o mesmo código, serve aos testes e às medições, e não pode ser publicada ([imagens](#imagem-real-e-imagem-de-teste)). | Node, Docker |
@@ -79,7 +79,7 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 
 | ID | Requisito | Teste |
 | --- | --- | --- |
-| RS1 | Sobre exige perfil com `biography` não vazia. Foto com descrição localizada, especialidades, credenciais e links profissionais autorizados para a página são opcionais. Texto em `prose`, coluna de leitura de até 72 caracteres. | DOM, navegador |
+| RS1 | Sobre exige perfil com `biography` não vazia. Foto com descrição localizada, especialidades, credenciais e links profissionais autorizados para a página são opcionais. Texto em `prose`, coluna de leitura com largura de até 72ch, medida de largura e não contagem de caracteres por linha. | DOM, navegador |
 | RE1 | Experiência lista os itens do mais recente ao mais antigo. Ordem: fim, com atual antes de qualquer data; depois início; desempate pelo ID crescente. Só ano vale como janeiro para comparar com ano e mês. Mostra organização, cargo, período, resumo, resultados e tecnologias. Âncora igual ao ID nos dois idiomas. | DOM, navegador |
 | RE2 | O período usa `AAAA` ou `AAAA-MM`; sem fim (`null`), mostra "atual". O fim não pode ser anterior ao início, comparado na precisão comum aos dois, e nenhum pode estar depois do mês do build. `<time datetime>` leva o valor exato do arquivo; "atual" não usa `<time>`. | Node, DOM, navegador |
 
@@ -526,7 +526,7 @@ O repositório é público: aplicar os [critérios editoriais](#insumos-para-pub
 
 ### Textos de SEO por origem
 
-**Aprovado para a P4b; ainda não implementado.** Hoje `home.heading`, `metadata.title` e `metadata.description` ficam nos catálogos de interface, iguais na imagem real e na de teste. Isso vale até a [ativação conjunta](#ativação-dos-textos-de-seo).
+**Aprovado para a P4b; implementado na branch, com aceite pendente na CI.** A separação e a [ativação conjunta](#ativação-dos-textos-de-seo) estão no código da P4b, mas ainda não valem como entregues: faltam a prova bidirecional de CA-48, as imagens e os navegadores, que só rodam na CI. Até a integração, a `main` continua com `home.heading`, `metadata.title` e `metadata.description` nos catálogos de interface, iguais na imagem real e na de teste.
 
 **Motivo:** títulos, descrições e identidade são conteúdo do site, não interface. Nos catálogos, a imagem de teste levaria os textos reais, e a CI dependeria deles, contra RG8.
 
@@ -542,9 +542,9 @@ type SeoFile = {
 - **Sem mudança para o visitante:** a migração leva os três textos atuais de cada idioma sem alterar um byte. `home.title` continua sendo também o nome do site em `og:site_name`, no `WebSite` da Home e no rodapé. Nas próximas páginas, o título da página e o nome do site são valores separados.
 - **O que fica nos catálogos:** navegação, tema, idioma, acessibilidade, 404 e H1 genéricos, como "Experiência". As três chaves saem de lá na ativação, sem cópia nem valor de reserva.
 - **Sem empréstimo:** nada passa de um idioma, origem ou página para outro, nem do H1 para o título. Esses textos não publicam página: a disponibilidade continua só em RG5.
-- **Fora deste contrato:** título e descrição de Sobre e Experiência e a identidade de `Person`. Cada um entra com a sua página, por emenda aprovada que defina campos, obrigatoriedade e ausência. Até lá, chave desconhecida reprova.
+- **Fora da ativação:** título e descrição de Sobre e Experiência e a identidade de `Person`. Entram só na [ampliação](#ampliação-para-sobre-e-experiência), depois de CA-48. Até lá, o contrato tem apenas `locale` e `home`, e `about` ou `experience` reprova como chave desconhecida.
 
-**Validação.** Os dois idiomas são obrigatórios. Recusar arquivo ausente ou ilegível, sintaxe inválida, tipo errado, campo ausente ou em branco, `locale` diferente do nome do arquivo, chave desconhecida e propriedade repetida no mesmo objeto, inclusive por escape, nos termos de RG4. A repetição é procurada no texto, logo depois da sintaxe e antes de usar qualquer valor. Texto aceito não é aparado nem normalizado: aspas, HTML e `</script>` são válidos e cabe a cada saída escapá-los.
+**Validação.** Os dois idiomas são obrigatórios. Recusar arquivo ausente ou ilegível, sintaxe inválida, tipo errado, campo ausente ou em branco, `locale` diferente do nome do arquivo, chave desconhecida e propriedade repetida no mesmo objeto, inclusive por escape, nos termos de RG4. A repetição é procurada no texto, logo depois da sintaxe e antes de usar qualquer valor. Recusar também texto com U+0000 ou com surrogate sem par, que o HTML em UTF-8 não preserva; a mensagem diz só o arquivo e o campo. Texto aceito não é aparado nem normalizado: aspas, HTML, `</script>`, par válido e U+FFFD escrito de propósito são válidos e cabe a cada saída escapá-los.
 
 **Um leitor, duas mensagens.** Build e [plano das medições](#8-matriz-de-testes) usam a mesma função pura, sem pacotes instalados e sem Zod, porque o job `ci` julga sem instalar nada.
 
@@ -579,9 +579,56 @@ Nenhuma das duas repete valor, nome de chave desconhecida, caminho do sistema ou
 
 1. **Leitor puro:** função, contrato e testes com textos inventados em memória. Nada o usa, e o site continua lendo os catálogos.
 2. **Ativação, em um só conjunto:** os quatro arquivos, a remoção das três chaves, as páginas, a prova de origem e consumo, o plano, o Dockerfile, o `.dockerignore`, os scripts de build (`docker buildx build` e Bake) e os testes que copiam o aplicativo. Metade disso deixaria textos em dois lugares ou uma imagem com origem misturada. No mesmo conjunto, a medição passa a ler o que o DOM guarda: `document.title` apara e junta espaços, então preferir o `textContent` de `<title>` e documentar a normalização do HTML que ainda for necessária. O leitor não muda por isso.
-3. **Sobre e Experiência:** só depois da ativação, com a emenda de cada página. Nenhum texto real novo é versionado antes de a prova bidirecional de CA-48 passar.
+3. **Sobre e Experiência:** só depois da ativação e de a prova bidirecional de CA-48 passar, conforme a [ampliação](#ampliação-para-sobre-e-experiência). Nenhum texto real novo é versionado antes disso.
 
 A reversão é do conjunto inteiro, porque o passo 2 não muda dados persistidos, URLs nem formato de release.
+
+#### Ampliação para Sobre e Experiência
+
+**Aprovada para implementação; ainda não implementada.** É o passo 3 da [ativação](#ativação-dos-textos-de-seo) e só começa depois de CA-48 passar. Não muda a ativação da Home nem autoriza publicar conteúdo: cada item e versão segue os [critérios editoriais](#insumos-para-publicação), fora do build.
+
+Cada arquivo mantém `locale` e `home` obrigatórios e passa a aceitar somente mais dois blocos:
+
+```ts
+type SeoFile = {
+  locale: Locale
+  home: { heading: string; title: string; description: string }
+  about?: { title: string; description: string; person: { name: string } }
+  experience?: { title: string; description: string }
+}
+```
+
+- **Destino:** `title` e `description` de cada bloco saem sem alteração na página, no Open Graph e no Twitter. `home.title` continua sendo o nome do site. Nada é herdado ou concatenado.
+- **H1:** genérico, do catálogo tipado. Reusar `nav.about` e `nav.experience` só se o texto for idêntico; senão, criar chave própria. A rota vem do [registro](#rotas-e-urls) e não se repete no JSON.
+
+**Ordem:** conteúdo válido (RG4) → disponibilidade por ID e idioma (RG5) → conferência do SEO → geração. Metadados não criam nem suprimem página. Sem autorização para um campo mínimo, omitir a versão e o bloco dela; não completar com tradução nem tratar erro de arquivo como ausência.
+
+**Disponibilidade e geração são distintas.** O mínimo de conteúdo local, tabela de [insumos mínimos](#insumos-para-publicação) e abaixo, decide se a página existe naquela origem e idioma, com a rota habilitada em `sitePages`. O bloco de SEO decide se ela é gerada: falta de bloco com corpo válido é **erro**, nunca `404`.
+
+- **Sobre:** perfil válido com `biography` não vazia torna a página disponível. `headline` e `introduction` são obrigatórios e não brancos em todo perfil presente, mas não aparecem em Sobre, e a Home não muda por isso. Perfil só com biografia é erro de conteúdo. Perfil `null`, ou válido com biografia omitida ou `[]`, é ausência.
+- **Experiência:** ao menos um item válido com texto no idioma torna a página disponível. Lista vazia, ou só com versões `null` no idioma, é ausência.
+
+O bloco de SEO é obrigatório se, e somente se, a página estiver disponível naquela origem e idioma. Omiti-lo com o mínimo presente reprova o build; emiti-lo sem o mínimo também. A tabela vale só para entradas válidas:
+
+| Mínimo local | Bloco omitido | Bloco completo |
+| --- | --- | --- |
+| Não | Ausência legítima: listar no build, `404` bilíngue, fora de menu, sitemap e equivalentes | Erro: SEO sem página |
+| Sim | Erro: falta o SEO | `200` direto no caminho registrado |
+
+Omitir é não ter a chave. Bloco `null`, parcial, em branco, com chave extra ou de tipo errado sempre reprova.
+
+**`Person`, só em Sobre:** `person.name` é explícito em cada versão e exatamente igual nas duas, se ambas existirem na mesma origem. Nunca buscar o nome no par. Emitir um único JSON-LD, escapado por `jsonForScript`, com exatamente `@context` (`https://schema.org`), `@type` (`Person`) e `name`. Foto de perfil e imagem social têm autorizações distintas por idioma, e nenhuma delas permite ligar a imagem a `Person`. Experiência não tem JSON-LD; `WebSite` continua só na Home.
+
+**Leitura e conferência cruzada:** build e plano usam as mesmas funções puras, sem dependências, nesta ordem: sintaxe → chave repetida no texto original, já decodificada, em qualquer profundidade → forma fechada → presença dos blocos e igualdade do nome. As regras de texto e de [diagnóstico](#textos-de-seo-por-origem) são as mesmas da ativação.
+
+**Forma do conteúdo no plano:** antes de montar os mapas, o plano confere nas duas origens a forma que consome, sem pacotes instalados.
+
+- `profile` e o `text` de cada experiência têm as chaves próprias `en` e `pt-BR`, cada uma `null` ou objeto completo.
+- `experience` é lista. Conferir ID, início, fim explícito ou `null`, tecnologias e resultados não vazios, textos obrigatórios não brancos, opcionais presentes e os pares de foto e de link. O rótulo do link vem de chave conhecida do catálogo.
+- Idioma omitido, estrutura inválida ou falha de leitura param o plano, mesmo que mapa e SEO também omitam a versão. Nunca convertê-los em `null`, `[]` ou ausência.
+- O build conserva a validação integral com Zod, inclusive datas, URLs e unicidade.
+
+**Não mudam:** API, `SiteContent`, orçamentos, barreiras da imagem de teste, release e RUM, que até a P4i continua a classificar as duas páginas como `not_found`.
 
 ### Portas editoriais
 
@@ -845,6 +892,56 @@ A P2 e a P3 já entregam validação, idempotência, limites de envio, eliminaç
 
 **Acompanhamento depois do corte, sem bloquear integração:** p75 de LCP ≤ 2,5 s, INP ≤ 200 ms e CLS ≤ 0,1, pelo RUM, já ligados ao alerta `rum-limits`.
 
+### Evidência do corpo de Sobre e Experiência
+
+**Aprovada para implementação; ainda não implementada.** Acompanha a [ampliação](#ampliação-para-sobre-e-experiência). Só a Home atual pode ter apenas o H1 como corpo.
+
+**Esperado e observado são independentes.** Antes da resposta, cada plano relê conteúdo e SEO da mesma origem (estático e real usam a real; teste usa a de teste) e os catálogos do idioma, e projeta o corpo sem consumir a saída da interface. `readPageState` lê só o documento da própria navegação de RF1, no Lighthouse, ou de RF2, após a prontidão. Ela não recebe o esperado, não faz segunda visita e não usa marcador de prova, JSON oculto nem RUM como substituto.
+
+**Comparação dos textos:**
+
+- **Título e descrição:** `textContent` do único `<title>` e `content` da descrição, com os espaços preservados e só a conversão de CRLF e CR para LF que o HTML faz. Não usar `document.title`.
+- **H1:** único e visível em `main`, com prova separada da do corpo.
+- **H1 e textos do corpo:** comparar o `innerText` de cada folha visível com o texto projetado. Nos dois lados, reduzir cada sequência de TAB, LF, FF, CR e espaço a um espaço ASCII e retirar só esse espaço das pontas. Preservar NBSP, caixa, acentos e pontuação. Não aplicar isso a atributos, IDs ou arquivos, nem unir folhas.
+
+**Formato:** `PageBody` é uma sequência não vazia de tuplas de textos não vazios, com o tipo literal primeiro e tamanho fixo por tipo. Abaixo, `+` é uma ou mais ocorrências e `?`, grupo inteiro opcional. Percorrer na ordem do DOM, sem agrupar por seletor, reordenar ou eliminar repetições. O rótulo esperado vem da chave do catálogo de cada função; o observado, do texto exibido.
+
+**Sobre,** na ordem do perfil local, sem `headline`, `introduction` ou canais do site:
+
+```text
+["photo", src, alt]?
+["paragraph", texto]+
+(["specialties", h2]       ["specialty", item]+)?
+(["credentials", h2]       ["credential", item]+)?
+(["professionalLinks", h2] ["link", textoVisível, href]+)?
+```
+
+- Lista ausente ou vazia omite também o título dela.
+- `href` é literal e o texto é o rótulo do canal no catálogo. Se outro link do perfil tem o mesmo rótulo e URL diferente, **todos** os ambíguos mostram `rótulo (URL)`, sem o `mailto:` inicial. Comparar por rótulo, não por tipo. URL idêntica não é ambígua.
+- Foto só com `photo` no idioma e origem pública de mídia: `img` visível, `src` absoluto resolvido da chave e `alt` exato, lidos como atributos. Sem essa origem, como na P4b, não há imagem nem tupla.
+- `shareImage` é independente: aparece só nas tags de RX1, nunca no corpo.
+
+**Experiência,** repetida por `ol > li > article`, só com as versões do idioma e na ordem de RE1:
+
+```text
+["role", articleId, h2] ["organization", texto]
+["period", ddVisível]   ["start", texto, datetime]
+(["closed", textoDireto, textoFim, datetimeFim] | ["open", textoDireto])
+["summary", texto]
+["results", h3]         ["result", item]+
+["technologies", h3]    ["technology", item]+
+```
+
+- `articleId` é o ID exato, único no documento.
+- O período esperado é `início – fim` ou `início – atual`, este no idioma, com os espaços. Observar o `innerText` inteiro de `dd` e os nós reais, sem recompor o período a partir dos `time`. Depois do primeiro `time`: se fechado, o texto direto `–` e um segundo `time`; se aberto, o texto direto `– atual` e nenhum outro `time`. Juntar só fragmentos contíguos desse texto direto, antes de normalizar espaços, e ignorar comentários de renderização.
+- Nas datas, texto, `datetime` e fonte são iguais.
+- Resultados são do idioma e tecnologias são compartilhadas, ambos na ordem das listas e com H3 próprio por função.
+- O rótulo do período, só para leitor de tela, tem teste acessível próprio. Nem ele nem a trilha decorativa contam como texto visível.
+
+**Visibilidade:** na mesma navegação, exigir estrutura, ordem, quantidade, folhas completas e atributos no lugar. Reprovar falta, sobra, troca entre fichas ou seções, leitura incerta e ocultação objetiva, conferida também nos ancestrais: `hidden`, `display: none`, `visibility: hidden` ou `collapse`, opacidade zero, folha sem caixa positiva. O retângulo positivo (`Range`) é exigido só para texto direto significativo; espaços que o HTML colapsa não precisam de retângulo. Conteúdo abaixo da dobra é válido. `innerText` sozinho não comprova visibilidade. O job `ci`, sem pacotes, refaz o esperado e julga as evidências; ele não inspeciona pixels.
+
+**Resumo:** aplicar o `proofOfBody` atual, versão 13, à sequência inteira, em cada lado. O formato das partes não ganha campo nem delimitador. Divergência vira `OTHER` e leitura impossível vira `null`; ambas reprovam. Só saem resumos coincidentes, nunca texto, URL editorial, ID de item, causa, relatório bruto ou anexo. Resumo igual não autentica a origem.
+
 ## 8. Matriz de testes
 
 Cada linha começa com um teste que falha. A natureza diz do que ele precisa; os nomes dos projetos e os shards são definidos fora desta spec.
@@ -856,14 +953,14 @@ Separar as naturezas por arquivo e distribuir a prova pelas fatias que entregam 
 | ID | Verificação | Cobre | Fatia | Natureza |
 | --- | --- | --- | --- | --- |
 | CA-01 | Caminhos e equivalentes por ID; simular ambos, só `en`, só `pt-BR` e nenhum. Canonical próprio, `alternates` absolutos só para versões publicadas, `x-default` só se houver inglês. Destino de saída não vira tradução | RG1, RG5, RX1, RX2 | P4a | Node |
-| CA-02 | Com e sem JS, `aria-current`, links publicados, destino e aviso de RG3. Nas Homes e depois com menus assimétricos, percorrer Tab e Shift+Tab: primeiro foco no salto para `main`, alternador no mesmo ordinal nativo nos dois idiomas, sem controles artificiais | RG2, RG3, RA2 | P4a, P4b, P4c, P4d, P4j, P4l | navegador |
+| CA-02 | Com e sem JS, `aria-current`, links publicados, destino e aviso de RG3. Nas Homes e depois com menus assimétricos, percorrer Tab e Shift+Tab: primeiro foco no salto para `main`, alternador no mesmo ordinal nativo nos dois idiomas, sem controles artificiais. Em Experiência, conferir também os [IDs do layout](#controles-de-sobre-e-experiência) | RG2, RG3, RA2 | P4a, P4b, P4c, P4d, P4j, P4l | navegador |
 | CA-03 | Aceitar mínimos, opcionais ausentes, canais e links profissionais distintos por idioma e `null` localizado. Recusar com caminho do campo: idioma omitido, obrigatório ausente, ID ou slug duplicado no escopo, `javascript:`, chave extra, foto ou imagem social fora de `site/` ou sem alt válido, aviso parcial ou em branco. Período `2024`, `2024-03`, mês 13, fim antes do início, precisões diferentes no mesmo ano, futuro e `null`. Propriedade repetida no mesmo objeto, literal ou por escape: recusar com arquivo, linha e coluna de cada ocorrência posterior à primeira, sem nome, valor ou ordem, em qualquer nível e nos quatro arquivos; aceitar a mesma chave em objetos distintos | RG4, RG5, RE2, RC1, RC8, RM3, RX1 | P4a, P4b | Node |
 | CA-04 | Build sem material pessoal nem acesso às fontes da pesquisa: preservar Homes e 404, listar ausências sem publicar marcadores. Catálogos com chaves iguais e textos não vazios. Sem página local, nenhum link de menu, par de SEO ou entrada no sitemap para ela | RG5, RG6, RG7 | P4a | Node |
 | CA-05 | Build padrão sem variáveis: nenhuma rota sob demanda, formulário, CSP ou RUM; `/blog` é `404`; Home sem artigos | RN1, RH3, RC2 | P4a, P4i | Node |
 | CA-06 | Build Node: Home e Contato sob demanda, inclusive Contato sem canais nem formulário respondendo `404`; no padrão, Home estática e Contato apenas com canais. Com formulário desligado, comparar todas as estáticas comuns: HTML igual, salvo metadados de versão e indexação. Ligá-lo sem canais só pode acrescentar o link de Contato ao menu dessas páginas no idioma habilitado. Provar o [isolamento das variantes](#variantes-de-ca-06-ca-19-e-ca-40) | RN1, RC1, RH3, RG2 | P4i, P4l | Node, Docker, navegador |
 | CA-07 | Página sob demanda expõe versão, SHA e canonical do descritor, sem `noindex`, com o ambiente de execução limpo | RN2, RX1 | P4i | Docker |
 | CA-08 | P4d: título sem perfil, apresentação com percurso até o cume sem exigir biografia ou especialidades, ordem e limites de RH1 apenas com itens do idioma, contato ao final quando disponível. P4k: 0, 1 e 4 artigos exibem respectivamente 0, 1 e 3; canal ausente, lento e com erro: `200` sem a seção em até 2 s | RG7, RH1, RH2, RA7 | P4d, P4k | Node, navegador |
-| CA-09 | Sobre sem biografia: `404`; com biografia, funciona sem opcionais. Conferir foto com alt local, medida de leitura e links profissionais só no idioma autorizado, independentes dos canais. Experiência: só itens do idioma, `404` sem nenhum, ordem, período aberto, só ano, `datetime` exato, âncoras iguais para o mesmo ID. Marcos não substituem datas ou resultados | RS1, RE1, RE2, RG5 | P4b | DOM, navegador |
+| CA-09 | Sobre sem biografia: `404`; com biografia, funciona sem opcionais. Conferir foto com alt local, medida de leitura e links profissionais só no idioma autorizado, independentes dos canais. Experiência: só itens do idioma, `404` sem nenhum, ordem, período aberto, só ano, `datetime` exato, âncoras iguais para o mesmo ID e únicas no documento. Marcos não substituem datas ou resultados. Aplicar os [controles de Sobre e Experiência](#controles-de-sobre-e-experiência) | RS1, RE1, RE2, RG5 | P4b | DOM, navegador |
 | CA-10 | Projetos: `links: {}` sem botões vazios, destaque conforme `featured`, filtro com e sem resultado, tecnologia inválida, sem JavaScript, itens só no outro idioma com e sem página neste. Arte não oculta filtros nem altera a grade | RP1, RP2, RP3, RP4 | P4c | DOM, navegador |
 | CA-11 | **Rascunho nunca aparece.** Usar sentinelas fictícias distintas em rascunho, revisão, aprovado, nova revisão ainda não publicada, tradução pendente e artigo retirado, inclusive em SEO e alt. Nenhuma aparece em artigo, lista, busca, filtro, Home, feed, sitemap, alternates, dados estruturados, erro, log ou resposta do canal. Conferir também a versão publicada esperada | RB1, RB2, RB9, RD8, RX1, RX3, RX4, RX5 | P4g, P4j, P4k, P4m | banco, navegador |
 | CA-12 | Intercalar outro artigo. Atualizar só em `pt-BR` preserva posição e início e muda `updatedAt`. Retirar remove a publicação; republicar o mesmo artigo, idioma e slug com nova revisão aprovada, mesmo de conteúdo idêntico, gera novas datas e o traz à frente sem trocar o GUID. Inglês intacto. Cruzar porta, artigo, lista, Home, JSON-LD, RSS e sitemap (`lastmod`); testar empate e precisão do cursor. Medir [prazos inclusive para termos](#visibilidade-de-ca-12) | RB1, RB3, RB5, RB8, RX3, RX4, RX5 | P4g, P4q, P4j, P4k, P4n, P4p | Node, banco, navegador |
@@ -889,20 +986,20 @@ Separar as naturezas por arquivo e distribuir a prova pelas fatias que entregam 
 | CA-32 | Artigos e termos: saída, códigos, auditoria, sem `owner`, código vencido, slug alterado, revisão antiga, tradução, 301ª publicação e falha entre aprovar e publicar. Após retirar `p1`, conferir histórico `published`, `publishedRevisionId: null` e `conflict` em `submitForReview` e `publish` de `p1`; só nova revisão aprovada permite republicar conforme CA-12. Markdown: blocos, linha da recusa e campo extra. Revogar entre autorização e transação do Scriptum impede escrita; repetir após falha no avanço da política. Na P4m, criar, editar, traduzir e remover o par social; rejeitar campo isolado, texto em branco e chave não registrada. Uma revisão não muda a imagem pública antes de publicada | RD7, RD8, RD9, RD11, RB1, RB11, RX1 | P4n, P4p, P4m | Node, banco |
 | CA-33 | Upload: tipo falso, EXIF, limites, colisão, falha do R2 e sem `R2_*`. Conferir origem, isolamento da credencial e acesso público de leitura. Remoção em uso recusada; sem uso, marcada antes de apagar. Com revisão corrente aprovada e apta a publicar, apagar a imagem ainda registrada e em cache: exigir `image_missing` e nenhuma publicação. Em controle idêntico com imagem presente e sem marca, publicar. Repetir com referência só no corpo e só na imagem social, inclusive em CA-47. Figura informativa com alt local, decorativa com alt vazio; sem objeto ou sem `R2_PUBLIC_URL`, sem deslocamento. Marca vazia, sem listagem pública; credencial ausente dos demais serviços | RM1, RM2, RM3, RM4, RM5, RM6 | P4m | banco, Docker, navegador |
 | CA-34 | Em todas as páginas e estados, aplicar o [roteiro de acessibilidade e movimento](#roteiro-de-acessibilidade-e-movimento) nos dois temas e idiomas. Conferir a composição alpina desde a fatia que entrega cada superfície | RA1, RA2, RA3, RA4, RA5, RA6, RA7 | Cada fatia com página | navegador |
-| CA-35 | RF1 e RF2 conforme seção 7 desde cada entrega, incluindo build estático em RF1. Medir também com a composição alpina presente. Relatório com ausências na real e todas as amostras. Página de erro rápida ou `200` sem o conteúdo esperado reprova | RF1, RF2 | P4r, cada fatia com página, P4o | Node, navegador |
+| CA-35 | RF1 e RF2 conforme seção 7 desde cada entrega, incluindo build estático em RF1. Medir também com a composição alpina presente. Relatório com ausências na real e todas as amostras. Página de erro rápida ou `200` sem o conteúdo esperado reprova. Em Sobre e Experiência, exigir a [evidência do corpo](#evidência-do-corpo-de-sobre-e-experiência) | RF1, RF2 | P4r, cada fatia com página, P4o | Node, navegador |
 | CA-36 | Nos dois slots, lista e detalhe: sem linha, `closed`, `restored`, `publication_pending`, outro cluster ou OID: `409`; ilegível: `503`. Exercitar a [leitura durante a pendência](#limites-de-ca-39). P4n prepara rascunho; recusar `term` fora do preparo inicial, `publish` e `withdraw` sem proteção, inclusive após rollback. Primeira abertura só com prova inédita externa; reuso, linha sumida, conflito ou código vencido recusam. `merge` exige conferência mesmo com backup antigo sem linha ou no mesmo banco. Cópia física aberta, IDs iguais: `close --restored`, depois `close` comum, ainda `restored`; `open` sem conferência ou com opção indevida falha. `close` e `export` sem `owner`. Pausar `term`, `open`, `publish` ou `remove`: `close` termina em até 10 s e invalida `open`; após a trava de linha, fecha em seguida | RD8, RD9 | P4g, P4n, P4p, P4m | banco, Docker |
 | CA-37 | Sockets falsos: ausente, recusado, cortado, resposta inválida, `503` e travado levam ao outro slot; `409` e `404` do detalhe não. Entrega antes e depois dos 2 s, sem reiniciar prazo: até 5 s pode atender o próximo visitante; depois descartar. Cache: prazo desde o início, renovação antecipada, 8 MiB com artigos no tamanho máximo, pausa de 2 s após falha e compartilhamento de buscas simultâneas | RN9, RB8, RD6 | P4q | Node |
 | CA-38 | `SIGTERM` com os dois pools presos e uma lista em montagem: saída `0` em até 4 s, sem erro não tratado | RD10 | P4g | banco |
 | CA-39 | 300 artigos: listas gerais completas em cache, slug desconhecido sem busca direta. Com 301 por fixture: `complete: false` até o chamador, inclusive em cache e renovação, evento e o mais antigo acessível. Cruzar listas completas, incompletas, lentas e indisponíveis: artigo local `200`; repetir slug ausente em paralelo e antes dos 10 s dá no máximo uma busca direta por idioma em cache frio, sem expulsão. Conferir pausa após falha, limite simultâneo, cancelamento na página seguinte, duas conexões livres e os [limites e a fotografia do canal](#limites-de-ca-39) | RB3, RB8, RB9, RB9b, RB11, RD5, RD8, RD9, RN9, RX4 | P4g, P4q, P4j, P4k, P4n, P4p | Node, banco |
 | CA-40 | Imagem de teste recusada em `production`, descritor, manifesto, OCI e Vercel; real sem marca nem texto fictício. Comparar estados equivalentes, inclusive [variantes estáticas](#variantes-de-ca-06-ca-19-e-ca-40), e medir formulário exclusivo separadamente. Omitir estado comum ou alterar, acrescentar ou remover script nele reprova. `ci` exige o job de medição e recusa resultado ausente, pulado, cancelado ou falho, sem dispensar o inventário e as provas do #41 | RG8, RF1, RF2 | P4r, P4i, P4l | Node, Docker, navegador |
 | CA-41 | RF3 com 300 artigos por idioma no digest real e 20 termos distintos por artigo. Medir a frio o custo integral do filtro combinado, da aquisição e política à resolução dos dois catálogos, paginação, commit e serialização; separar tempo da API, leitura pelo cliente e bytes no fio. Conferir prontidão a cada reinício, resposta e amostras; Home com artigos desde a P4k | RF3, RD5 | P4g, P4q, P4j, P4k, P4o | banco, Docker |
-| CA-42 | JSON-LD válido nos dois idiomas: `WebSite` na Home, `Person` em Sobre, `BlogPosting` no artigo com datas e idioma. Omitir campos ausentes, inclusive autoria não informada. Conferir imagem social conforme RX1 e imagem no JSON quando disponível. Mesma chave, descrições distintas; ausência em um idioma não herda a outra. Na P4m, conferir o par da revisão publicada, recusar par inválido na leitura e provar que o canal não entrega `metadata` genérico | RX1, RX5 | P4a, P4b, P4d, P4g, P4j, P4k, P4m | Node, banco, Docker, navegador |
+| CA-42 | JSON-LD válido nos dois idiomas: `WebSite` na Home, `Person` em Sobre, `BlogPosting` no artigo com datas e idioma. Omitir campos ausentes, inclusive autoria não informada. `Person` tem só o nome, sem imagem, e Experiência não tem JSON-LD ([ampliação](#ampliação-para-sobre-e-experiência)). Conferir imagem social conforme RX1 e, fora de `Person`, imagem no JSON quando disponível. Mesma chave, descrições distintas; ausência em um idioma não herda a outra. Na P4m, conferir o par da revisão publicada, recusar par inválido na leitura e provar que o canal não entrega `metadata` genérico | RX1, RX5 | P4a, P4b, P4d, P4g, P4j, P4k, P4m | Node, banco, Docker, navegador |
 | CA-43 | Pausar `open` antes da transação final e no bucket: revogar termina antes de soltar a espera; mesmo com novo `owner`, a confirmação falha e o canal fica fechado. Inverter: com a concessão já travada, a escrita confirma antes da revogação, sem deadlock. Repetir nas etapas de publicação e mídia. Para cada `PUT` (imagem e marca) e `DELETE`, testar as duas ordens e as falhas abaixo | RD11 | P4n, P4p, P4m | Node, banco, Docker |
 | CA-44 | Conferir paridade dos inventários e montagens reais por job e comando. Recusar job omitido ou extra, gate ausente, arquivo extra, link, entrada gravável, troca de UID e montagem de `$WORK`; o job não lê outros arquivos da restauração. Na P4m, provar exclusão entre os dois jobs e recusar trava ausente, trocada ou gravável | RD7 | P4n, P4p, P4m | Node, Docker |
 | CA-45 | T41 no Compose anterior e com slot promovido pela CLI, outro drenando, órfão e reinício. Disputar manutenção com CLI, timers e jobs; simular inspeção falha, queda e reboot. Sem prova, nenhuma exportação final. Com prova, testar as [duas ordens da retirada](#ciclos-de-ca-28-e-ca-46). Tentar confirmar eliminação nos dois slots após o lote e até o isolamento: nada confirma, o worker não volta e nenhuma mensagem eliminada reaparece. Conferir cobertura, backup final e restauração. Mesmo com origem perdida desde o início e sem exportação, barrar partida e exigir saída de job de mídia sem sessão; despachos anteriores seguem CA-47 | RD4, RD9, RD11 | P4p, P4m | banco, Docker |
 | CA-46 | Interromper abandono antes e depois de `leave_host`, na subida da origem e após limpar o bloqueio. Com origem que não sobe, encadear A → B → C, queda antes e depois de cada transferência e novo abandono. Reconciliar o ID efetivo sem intervalo livre, recusar roteiro antigo, bloqueio alheio e identidade trocada. Exercitar [perda da VPS e fronteira de `$DONE`](#ciclos-de-ca-28-e-ca-46) em T31/T41 e as duas topologias de CA-45 na parada | RD9 | P4p | Node, banco, Docker |
 | CA-47 | Recusar remoção de foto e imagem social `site/` antes de despachar. Reter `DELETE` após despacho, perder a sessão, restaurar backup anterior. Mesmo com `HEAD` positivo, `publish` e `open` recusam a referência e `review` aponta a pendência. Soltar `DELETE`: falta listada, abertura permitida, republicação recusada. Reter o `PUT` da marca: queda, revogação, conflito, erro e timeout; sem prova não há `DELETE`. Após leitura negativa, concluir o `PUT` antes e depois do commit de `publish` ou `open`: na retomada revalidar uso, zero `DELETE` com referência viva só no corpo ou só na imagem social. Repetir sem uso e com nova autorização não reutiliza a chave | RM3, RM6 | P4m | banco, Docker |
-| CA-48 | **Textos de SEO por origem.** Leitor: aceitar os dois idiomas sem alterar o texto, inclusive com aspas, HTML e `</script>`; recusar cada caso da [validação](#textos-de-seo-por-origem), com texto hostil e sem eco, `cause` ou caminho do sistema. Home: H1, título, descrição, Open Graph, Twitter, `WebSite` e rodapé iguais aos de antes da migração; 404 igual. Origem, **nos dois sentidos**: numa cópia com os dois lados inventados e sentinelas próprias por origem, idioma e campo, cada build só tem as suas, e onde são esperadas. Nas imagens da CI, a real não tem nada da massa de teste e a de teste não tem nada do site, em HTML, JSON-LD, scripts, CSS e camadas finais. Os arquivos do site nunca recebem sentinela. Recusar arquivo trocado, misto, alterado depois da conferência ou não consumido, contexto ausente ou vazio, hash ausente no real e presente no de teste. Real → teste → real na mesma cópia restaura os bytes. Trocar um texto muda só o destino dele. Build: a procedência reprova a origem errada mesmo com textos iguais. Medições, sem pacotes instalados: cada superfície com o esperado da sua origem e idioma; amostra trocada reprova quando os textos diferem, com sentinelas distintas; o mesmo texto nas duas origens é aceito (controle positivo) | RG6, RG7, RG8, RX1, RX5 | P4b | Node, Docker, navegador |
+| CA-48 | **Textos de SEO por origem.** Leitor: aceitar os dois idiomas sem alterar o texto, inclusive com aspas, HTML e `</script>`; recusar cada caso da [validação](#textos-de-seo-por-origem), inclusive caractere que o HTML não preserva, com texto hostil e sem eco, `cause` ou caminho do sistema. Home: H1, título, descrição, Open Graph, Twitter, `WebSite` e rodapé iguais aos de antes da migração; 404 igual. Origem, **nos dois sentidos**: numa cópia com os dois lados inventados e sentinelas próprias por origem, idioma e campo, cada build só tem as suas, e onde são esperadas. Nas imagens da CI, a real não tem nada da massa de teste e a de teste não tem nada do site, em HTML, JSON-LD, scripts, CSS e camadas finais. Os arquivos do site nunca recebem sentinela. Recusar arquivo trocado, misto, alterado depois da conferência ou não consumido, contexto ausente ou vazio, hash ausente no real e presente no de teste. Real → teste → real na mesma cópia restaura os bytes. Trocar um texto muda só o destino dele. Build: a procedência reprova a origem errada mesmo com textos iguais. Medições, sem pacotes instalados: cada superfície com o esperado da sua origem e idioma; amostra trocada reprova quando os textos diferem, com sentinelas distintas; o mesmo texto nas duas origens é aceito (controle positivo). Esta prova, só com `home`, precede a ampliação; depois, repeti-la com os [campos de Sobre e Experiência](#controles-de-sobre-e-experiência) | RG6, RG7, RG8, RX1, RX5 | P4b | Node, Docker, navegador |
 
 ### Visibilidade de CA-12
 
@@ -960,6 +1057,33 @@ Em termo compartilhado, corrigir só nome, só slug e ambos em `pt-BR`. Conferir
 - **CA-34:** axe, teclado, foco não encoberto, alvos e contraste medidos no navegador em celular, tablet e desktop. Incluir 320 px, textos longos e ausência de rolagem horizontal da página. Registrar no PR o roteiro humano de leitor de tela e zoom de 200%. Conferir `colorScheme` antes da hidratação e na troca de tema, abertura por teclado do menu com foco no primeiro item habilitado e retorno por Escape. Manter a regressão de hidratação do #44.
 - **RA7:** verificar percurso até o cume, referências discretas nas demais superfícies e leitura sem sobreposição. Conferir o término da animação, sem repetição ao rolar; com `reduce` desde a carga e com animações desativadas, conferir a cena final imediata. Sem JS, preservar composição e navegação. Sem decoração, preservar todas as informações e ações. Incluir as páginas com arte nas medições de CA-35.
 
+### Controles de Sobre e Experiência
+
+Aprovados para implementação com a [ampliação](#ampliação-para-sobre-e-experiência). Exercitar com dados inventados; precedem o cadastro de qualquer texto real.
+
+1. **Matriz independente (CA-35):** exigir explicitamente `home`, `about` e `experience` nos dois idiomas na massa de teste e as duas Homes na real, sem deduzir as entregas dos mapas nem das expectativas. Conferir nos dois sentidos mapas contra mínimos e caminhos, e expectativas e HTML contra mapas.
+   - O teste tem lista própria dos seis caminhos e estados, sem derivá-la da produção. Retirar rota ou idioma dos dois mapas, inclusive apagando junto a expectativa e reduzindo o conjunto explícito, precisa fazê-lo falhar.
+   - Com o conjunto íntegro, o plano recusa perda nos dois lados, massa de teste reduzida mesmo com hashes refeitos, rota extra e omissão só na real quando o mínimo existe. Só a falta legítima na real gera as duas ausências motivadas, no estático e na imagem.
+2. **Cópias inventadas (CA-03, CA-09):** sem conteúdo, só inglês, só português, cruzadas e pares; as quatro células da [tabela](#ampliação-para-sobre-e-experiência) por origem, inclusive na retirada da última versão.
+   - Em cada origem, remover ora `en`, ora `pt-BR` de `profile` e de `text`, também em item que não é o primeiro e com outro item local válido. Contrastar com `null` explícito, antes da exigência de matriz completa.
+   - Recusar biografia isolada, opcional malformado, chave repetida literal ou por escape, chave extra em `person` e nomes diferentes. Provar o escape de `</script>`.
+   - Conferir `200` e `404`, `pages.json` privado, sitemap, canonical, `hreflang` recíproco, `x-default` só com inglês e saída para a outra Home, com aviso só em página publicada sem par. Substituir o helper `addAboutPage` pelas páginas reais.
+3. **CA-48 ampliado:** sentinelas por origem, idioma e campo, com o nome comum por origem. Trocar um texto, misturar, trocar depois da conferência, não consumir e repetir real → teste → real. Provar destino e ausência cruzada em HTML, JSON-LD, assets e camadas finais. Preservar Home, 404 e scripts iguais. Textos iguais passam na comparação; procedência errada continua reprovando.
+4. **RF1 e RF2:** com o H1 correto, retirar, duplicar, inverter no DOM, esconder a folha ou um ancestral, abreviar e trocar idioma, origem, rótulo, atributo ou limite entre itens. Incluir espaços, NBSP, separadores dentro de valores, links homônimos, opcionais, empates e período aberto. Adulterar só o traço, os espaços ou o texto de "atual", com os `time` intactos. Rejulgar sem pacotes com partes trocadas ou removidas e hashes refeitos.
+5. **Navegador (CA-02, CA-09, CA-34):** texto sem recorte nem sobreposição, ordem visual, `prose` com largura de até 72ch (não 72 caracteres por linha), 320 px e zoom de 200%. Com origem de mídia simulada, conferir foto, espaço reservado e falha de carga; `object-cover` na foto não é texto cortado.
+   - **IDs do layout:** só em Experiência, o `main` usa `layout_main` e o aviso de tradução, `layout_language_warning`, fora da gramática dos IDs de item. O link de salto e a descrição do alternador mudam junto. As outras páginas mantêm `#main`.
+   - Com itens de ID `main` e `language-warning`, com e sem JS e nos dois idiomas, provar IDs únicos, fragmentos que levam aos artigos, foco do salto em `main` e alternador no mesmo ordinal. `aria-describedby` aponta só para o aviso quando não há par e não existe quando há.
+
+**Carga da CI:** com `k` versões reais novas, de 0 a 4, as visitas são `30 + 6k` em RF1, `16 + 2k` em RF2 e `28 + 5k` no RUM, com `8 − 2k` ausências. Com as quatro, o total é 54, 24 e 48, o triplo da base de 18, 8 e 16; isso não prevê o tempo.
+
+| Parte, com as quatro versões reais | RF1 | RF2 | RUM |
+| --- | ---: | ---: | ---: |
+| Build estático | 18 | 0 | 12 |
+| Imagem real | 18 | 12 | 18 |
+| Imagem de teste | 18 | 12 | 18 |
+
+Conferir no SHA a duração e a folga dos jobs inteiros, com builds, E2E e transferência, nos limites vigentes do workflow. Sem margem comprovada, registrar o risco. Estouro reprova: não reduzir a matriz, repetir amostra nem mudar o prazo implicitamente.
+
 ### Primeiros testes a falhar
 
 - **P4a:** em `routes.test.ts`, "omits the Portuguese alternate when a page exists only in English". O registro atual sempre emite os dois idiomas; comprovar a divergência por asserção antes de migrar os consumidores.
@@ -973,7 +1097,7 @@ Cada fatia é um PR com testes, guias e changeset próprios, e mantém verde o b
 | --- | --- | --- | --- | --- |
 | **P4a** Rotas e conteúdo | Registro, equivalentes, navegação, schemas, arquivos vazios; lista de páginas gerada no build | — | `apps/web/src/{i18n,content,components,layouts,server}`, `apps/web/content` | Sem mudança visível |
 | **P4r** Imagem de teste | Conteúdo fictício, segunda imagem, barreiras, job próprio da CI e Lighthouse nela | P4a | `apps/web/test/content`, `docker`, `.github/workflows/ci.yml`, `scripts/release-*` | Nunca vai ao ar |
-| **P4b** Sobre e Experiência | [Textos de SEO por origem](#textos-de-seo-por-origem), antes das páginas; RS e RE | P4r | `apps/web/{seo,test/seo}`, `apps/web/src/{pages,features/profile,site}`, `apps/web/measure`, `docker`, `scripts/{release,measurement}*` | Vercel, com o texto aprovado |
+| **P4b** Sobre e Experiência | [Textos de SEO por origem](#textos-de-seo-por-origem), antes das páginas; depois de CA-48, [ampliação](#ampliação-para-sobre-e-experiência), RS e RE | P4r | `apps/web/{seo,test/seo}`, `apps/web/src/{pages,features/profile,site}`, `apps/web/measure`, `docker`, `scripts/{release,measurement}*` | Vercel, com o texto aprovado |
 | **P4c** Projetos | RP | P4r | `apps/web/src/features/projects` | Vercel, com o texto aprovado |
 | **P4d** Home e Contato estáticos | Seções da Home, abertura alpina e canais diretos | P4b, P4c | `apps/web/src/{pages,features}` | Vercel, com o conteúdo autorizado |
 | **P4e** Rotas de RUM no gateway | Lista fechada ampliada | — | `apps/rum-gateway/src/rum` | Depois do corte |
@@ -1089,11 +1213,11 @@ Pesquisa autorizada pode embasar propostas e traduções em ambiente privado. Pr
 
 Manter fontes, rascunhos de pesquisa e evidências privadas fora do Git e dos artefatos públicos. Conferir também campos compartilhados, IDs, slugs, links, imagens, descrições e SEO. Se faltar validação, omitir o item ou a versão, sem inventar substitutos. Essa revisão é editorial; build, testes e execução não consultam as fontes. Exercitar os casos abaixo com dados fictícios.
 
-| Superfície | Mínimo por idioma | Opcionais e ausência |
+| Superfície | Mínimo por idioma | Opcionais, ausência e geração |
 | --- | --- | --- |
 | Abertura da Home | `headline` e `introduction` | Especialidades opcionais. Perfil `null` mantém o título atual |
-| Sobre | Perfil com `biography` | Foto, especialidades, credenciais e links profissionais opcionais. Sem biografia, `404` |
-| Experiência | Ao menos um item com ID, período, tecnologias, organização, cargo, resumo e resultados | Fim `null` indica atividade atual. Sem item local, `404` |
+| Sobre | Perfil com `headline`, `introduction` e `biography` | Foto, especialidades, credenciais e links profissionais opcionais. Sem biografia, `404`. Com o mínimo local atendido, incluindo biografia não vazia, e [SEO](#ampliação-para-sobre-e-experiência) ausente (título, descrição e nome), é erro de geração, não `404` |
+| Experiência | Ao menos um item com ID, período, tecnologias, organização, cargo, resumo e resultados | Fim `null` indica atividade atual. Sem item local, `404`. Com item local válido e [SEO](#ampliação-para-sobre-e-experiência) ausente (título e descrição), é erro de geração, não `404` |
 | Projetos | Ao menos um item com ID, slug, título, descrição, tecnologias, tipo, `featured` e `links` | `featured: false` e `links: {}` são válidos. Sem item local, `404` |
 | Contato | Algum canal direto autorizado ou formulário disponível | Nenhum canal específico obrigatório. Sem ambos, `404` |
 | Formulário | Dados guardados, finalidade, retenção e canal de eliminação (RC8), além de D3 | Aviso `null` impede o formulário nesse idioma |

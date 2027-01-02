@@ -1,0 +1,82 @@
+---
+import type { SiteContent } from "@/content/schema"
+import type { Locale } from "@/i18n/routes"
+
+import { selectExperience } from "./select-experience"
+
+interface Props {
+  experience: SiteContent["experience"]
+  locale: Locale
+  labels: { period: string; current: string; results: string; technologies: string }
+}
+
+const { experience, locale, labels } = Astro.props
+const entries = selectExperience(experience, locale)
+---
+
+{entries.length > 0 && (
+  <ol role="list">
+    {entries.map((entry, index) => (
+      <li class="relative pb-12 pl-10 last:pb-0">
+        {/* The trail climbs to the most recent item. Decoration only (RA7). */}
+        <div
+          aria-hidden="true"
+          class="text-primary pointer-events-none absolute inset-y-0 left-0 flex w-6 justify-center"
+        >
+          <span class="border-primary/50 absolute top-3.5 bottom-0 border-l border-dashed" />
+          <span class="relative flex h-7 items-center">
+            {index === 0 ? (
+              <svg viewBox="0 0 24 24" class="fill-background size-6">
+                <path
+                  d="M2 20 9.5 5l3.5 6 2-3 7 12Z"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linejoin="round"
+                />
+                <path d="M7 10 9.5 5l2.6 4.5-1.6 1.3L9 9.5Z" fill="currentColor" />
+              </svg>
+            ) : (
+              <span class="border-primary bg-background size-2.5 rounded-full border-2" />
+            )}
+          </span>
+        </div>
+        <article id={entry.id} class="grid max-w-prose scroll-mt-6 gap-4 wrap-anywhere">
+          <div class="grid gap-1">
+            <h2 class="text-xl leading-7 font-semibold tracking-tight">{entry.role}</h2>
+            <p class="font-medium">{entry.organization}</p>
+            <dl class="text-muted-foreground font-mono text-sm">
+              <dt class="sr-only">{labels.period}</dt>
+              <dd>
+                <time datetime={entry.start}>{entry.start}</time> –{" "}
+                {entry.end === null ? (
+                  labels.current
+                ) : (
+                  <time datetime={entry.end}>{entry.end}</time>
+                )}
+              </dd>
+            </dl>
+          </div>
+          <p class="leading-7">{entry.summary}</p>
+          <div class="grid gap-2">
+            <h3 class="text-sm font-semibold">{labels.results}</h3>
+            <ul class="marker:text-muted-foreground list-disc space-y-1 pl-5 leading-7">
+              {entry.results.map((result) => (
+                <li>{result}</li>
+              ))}
+            </ul>
+          </div>
+          <div class="grid gap-2">
+            <h3 class="text-sm font-semibold">{labels.technologies}</h3>
+            <ul role="list" class="flex flex-wrap gap-2">
+              {entry.technologies.map((technology) => (
+                <li class="border-border rounded-md border px-2 py-0.5 font-mono text-sm">
+                  {technology}
+                </li>
+              ))}
+            </ul>
+          </div>
+        </article>
+      </li>
+    ))}
+  </ol>
+)}

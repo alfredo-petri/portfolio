@@ -1,0 +1,94 @@
+---
+import type { SiteContent } from "@/content/schema"
+
+type Profile = NonNullable<SiteContent["profile"]["en"]>
+type ChannelKind = NonNullable<Profile["professionalLinks"]>[number]["kind"]
+
+interface Props {
+  profile: Profile
+  labels: {
+    specialties: string
+    credentials: string
+    professionalLinks: string
+    channels: Record<ChannelKind, string>
+  }
+  mediaOrigin?: string | undefined
+}
+
+const { profile, labels, mediaOrigin } = Astro.props
+const {
+  biography = [],
+  photo,
+  specialties = [],
+  credentials = [],
+  professionalLinks = [],
+} = profile
+
+const photoUrl = photo && mediaOrigin ? new URL(photo.key, mediaOrigin).href : undefined
+const lists = [
+  { id: "about-specialties", heading: labels.specialties, items: specialties },
+  { id: "about-credentials", heading: labels.credentials, items: credentials },
+].filter(({ items }) => items.length > 0)
+// The schema allows links that would share a name and lead to different places.
+const links = professionalLinks.map(({ kind, url }) => {
+  const label = labels.channels[kind]
+  const ambiguous = professionalLinks.some(
+    (other) => labels.channels[other.kind] === label && other.url !== url
+  )
+  return { url, name: ambiguous ? `${label} (${url.replace(/^mailto:/, "")})` : label }
+})
+---
+
+{biography.length > 0 && (
+  <div class="grid max-w-[72ch] gap-8 wrap-anywhere">
+    {photoUrl && (
+      <img
+        src={photoUrl}
+        alt={photo?.alt}
+        width="160"
+        height="160"
+        decoding="async"
+        referrerpolicy="no-referrer"
+        class="size-40 rounded-lg object-cover"
+      />
+    )}
+    <div class="prose max-w-none">
+      {biography.map((paragraph) => (
+        // The typography plugin has its own grays, which ignore the theme of the site.
+        <p class="text-foreground">{paragraph}</p>
+      ))}
+    </div>
+    {lists.map(({ id, heading, items }) => (
+      <section aria-labelledby={id} class="grid gap-3">
+        <h2 id={id} class="text-xl font-semibold tracking-tight">
+          {heading}
+        </h2>
+        <ul class="list-disc pl-5">
+          {items.map((item) => (
+            <li>{item}</li>
+          ))}
+        </ul>
+      </section>
+    ))}
+    {links.length > 0 && (
+      <section aria-labelledby="about-links" class="grid gap-3">
+        <h2 id="about-links" class="text-xl font-semibold tracking-tight">
+          {labels.professionalLinks}
+        </h2>
+        {/* Without markers, Safari with VoiceOver drops the list unless the role says so. */}
+        <ul role="list" class="flex flex-wrap gap-x-4 gap-y-2">
+          {links.map(({ url, name }) => (
+            <li>
+              <a
+                href={url}
+                class="text-foreground decoration-primary inline-block rounded-md underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
+              >
+                {name}
+              </a>
+            </li>
+          ))}
+        </ul>
+      </section>
+    )}
+  </div>
+)}

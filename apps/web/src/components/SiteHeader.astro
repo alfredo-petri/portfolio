@@ -16,7 +16,9 @@ const { locale, routeId, pages } = Astro.props
 const target = languageTarget(locale, pages[routeId])
 // Rendered after the switcher, whose focus position is then the same in both languages (RG3).
 const links = navigationLinks(pages, locale)
-const warningId = target.untranslated ? "language-warning" : undefined
+// An item of the experience may have the ID `language-warning`, but never one with `_`.
+const reservedId = routeId === "experience" ? "layout_language_warning" : "language-warning"
+const warningId = target.untranslated ? reservedId : undefined
 ---
 
 <header class="border-border border-b">

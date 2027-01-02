@@ -13,6 +13,22 @@
     "experience": "Experiência",
     "contact": "Contato"
   },
+  "about": {
+    "specialties": "Especialidades",
+    "credentials": "Credenciais",
+    "professionalLinks": "Links profissionais",
+    "channels": {
+      "email": "E-mail",
+      "linkedin": "LinkedIn",
+      "github": "GitHub"
+    }
+  },
+  "experience": {
+    "period": "Período",
+    "current": "atual",
+    "results": "Resultados",
+    "technologies": "Tecnologias"
+  },
   "a11y": {
     "skipToContent": "Pular para o conteúdo"
   },

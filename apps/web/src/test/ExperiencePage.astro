@@ -1,0 +1,18 @@
+---
+import type { SiteContent } from "@/content/schema"
+import ExperienceContent from "@/features/profile/experience/ExperienceContent.astro"
+import { MESSAGES } from "@/i18n/messages"
+import type { Locale } from "@/i18n/routes"
+import BaseLayout from "@/layouts/BaseLayout.astro"
+
+interface Props {
+  locale: Locale
+  experience: SiteContent["experience"]
+}
+
+const { locale, experience } = Astro.props
+---
+
+<BaseLayout locale={locale} routeId="experience">
+  <ExperienceContent experience={experience} locale={locale} labels={MESSAGES[locale].experience} />
+</BaseLayout>
