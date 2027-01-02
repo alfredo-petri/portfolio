@@ -59,7 +59,8 @@ const guide = readFileSync(
   fileURLToPath(new URL("../../../aicontext/infraestrutura.md", import.meta.url)),
   "utf8"
 )
-const TIMEOUT = 300_000
+// Above what a slow runner of the CI takes for the 1,733 scenarios, one after the other. It proves nothing.
+const TIMEOUT = 600_000
 // The guide is what the operator runs during an incident. Each block runs with the real bash over a
 // host that keeps its state, and every call is compared, field by field, with the runbook declared in
 // runbook-expected.ts. That this sees a mistake in any line is proved by runbook.int.test.ts. The

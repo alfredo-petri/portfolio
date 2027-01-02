@@ -207,7 +207,8 @@ const METADATA_PROJECTS: readonly Project[] = [
     division: { kind: "shards", total: 1 },
     job: "fast",
     needs: { install: true },
-    timeout: 10,
+    // The preparation of the restoration runbook alone took from 1.5 to more than 5 minutes.
+    timeout: 15,
   },
   {
     name: "tooling",
