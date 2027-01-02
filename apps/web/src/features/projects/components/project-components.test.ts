@@ -1,7 +1,7 @@
 import { Window } from "happy-dom"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import type { Locale } from "@/i18n/routes"
+import { type Locale, localizePath } from "@/i18n/routes"
 import { renderPage } from "@/test/render"
 
 import type { ProjectShowcaseLabels } from "../labels"
@@ -53,9 +53,9 @@ const card = async (view: ProjectView, headingLevel: 2 | 3 = 2) =>
 
 const showcase = (
   projects: readonly ProjectView[],
-  props: { locale?: Locale; exclusiveToOther?: number } = {}
+  props: { locale?: Locale; exclusiveToOther?: number; labels?: ProjectShowcaseLabels } = {}
 ) =>
-  renderPage(ProjectShowcase, "/projects", {
+  renderPage(ProjectShowcase, localizePath("projects", props.locale ?? "en"), {
     locale: "en",
     exclusiveToOther: 0,
     labels: LABELS,
@@ -124,6 +124,62 @@ describe("project grid (RP1)", () => {
   })
 })
 
+describe("project anchors in the rendered HTML", () => {
+  it.each(["en", "pt-BR"] as const)("keeps unique targets in %s", async (locale) => {
+    const fixedIds = [
+      "main",
+      "language-warning",
+      "project-technology",
+      "home-specialties",
+      "home-projects",
+      "home-experiences",
+      "home-contact",
+    ]
+    const publicIds = [
+      "anchor-example",
+      "project-title-anchor-example",
+      "project-live-anchor-example",
+      "project-github-anchor-example",
+    ]
+    const views = [...fixedIds, ...publicIds].map((id) => project(id, { links: [LIVE, CODE] }))
+    const list = await showcase(views, { locale })
+    const home = await renderPage(ProjectGrid, localizePath("home", locale), {
+      projects: views,
+      labels: LABELS.card,
+      headingLevel: 3,
+    })
+
+    expect(list.getElementById("project-technology")?.tagName).toBe("SELECT")
+    expect(list.querySelector('label[for="project-technology"]')?.textContent?.trim()).toBe(
+      "Technology"
+    )
+    for (const { document, heading } of [
+      { document: list, heading: "h2" },
+      { document: home, heading: "h3" },
+    ]) {
+      const articles = [...document.querySelectorAll("article")]
+      expect(articles.map(({ id }) => id)).toEqual([
+        ...fixedIds.map((id) => `project--${id}`),
+        ...publicIds,
+      ])
+      const ids = [...document.querySelectorAll("[id]")].map(({ id }) => id)
+      expect(new Set(ids).size).toBe(ids.length)
+
+      for (const article of articles) {
+        const title = article.querySelector(heading)
+        expect(title).not.toBeNull()
+        const links = [...article.querySelectorAll("a")]
+        expect(links).toHaveLength(2)
+        for (const link of links) {
+          expect(link.getAttribute("aria-labelledby")).toBe(`${link.id} ${title?.id}`)
+          expect(document.getElementById(link.id)).toBe(link)
+          expect(document.getElementById(title?.id ?? "")).toBe(title)
+        }
+      }
+    }
+  })
+})
+
 describe("project list before the script (RP2, RP4, CA-10)", () => {
   it("shows every project and keeps the filter out of reach", async () => {
     const document = await showcase(PROJECTS)
@@ -175,6 +231,28 @@ describe("project list before the script (RP2, RP4, CA-10)", () => {
     expect(await lineOf("en", 0)).toBeNull()
   })
 
+  it("keeps the smallest target of every link, even with a short text (RA2)", async () => {
+    const short = project("alpha", {
+      links: [
+        { ...LIVE, label: "Ir" },
+        { ...CODE, label: "Ir" },
+      ],
+    })
+    const document = await showcase([short], {
+      exclusiveToOther: 1,
+      labels: { ...LABELS, seeOther: "Ir" },
+    })
+    const links = [...document.querySelectorAll("a")]
+    expect(links.map((link) => link.textContent?.trim())).toEqual(["Ir", "Ir", "Ir"])
+
+    // Happy DOM has no layout: only the classes tell the size, which a plain inline link ignores.
+    for (const link of links) {
+      const classes = [...link.classList.values()]
+      expect(classes).toEqual(expect.arrayContaining(["min-h-6", "min-w-6"]))
+      expect(classes.some((name) => ["inline-flex", "inline-block"].includes(name))).toBe(true)
+    }
+  })
+
   it("keeps the art out of the reading, the focus and the grid", async () => {
     const document = await showcase(PROJECTS)
     const art = document.querySelector("svg")
@@ -190,9 +268,15 @@ describe("filter in the browser (RP2, RP3, RX6, CA-10)", () => {
   })
 
   /** The script runs over the HTML that Astro rendered, in a browser window of its own. */
-  const open = async (search: string, projects: readonly ProjectView[] = PROJECTS) => {
-    const html = (await showcase(projects)).body.innerHTML
-    const window = new Window({ url: `https://example.com/projects${search}` })
+  const open = async (
+    suffix: string,
+    projects: readonly ProjectView[] = PROJECTS,
+    locale: Locale = "en"
+  ) => {
+    const html = (await showcase(projects, { locale })).body.innerHTML
+    const window = new Window({
+      url: `https://example.com${localizePath("projects", locale)}${suffix}`,
+    })
     window.document.body.innerHTML = html
     vi.stubGlobal("window", window)
     vi.stubGlobal("document", window.document)
@@ -363,10 +447,9 @@ describe("filter in the browser (RP2, RP3, RX6, CA-10)", () => {
         await happyDOM.waitUntilComplete()
       }
       const focusLink = (id: string) => {
-        const linkId = `project-live-${id}`
-        const links = [...document.querySelectorAll("a")]
-        links.find((link) => link.id === linkId)?.focus()
-        expect(document.activeElement?.id).toBe(linkId)
+        const link = document.getElementById(id)?.querySelector("a")
+        link?.focus()
+        expect(document.activeElement).toBe(link)
       }
       return { ...list, document, travel, focusLink }
     }
@@ -391,7 +474,39 @@ describe("filter in the browser (RP2, RP3, RX6, CA-10)", () => {
       focusLink("gamma")
       await travel("back")
       expect(state().shown).toEqual(["alpha", "gamma"])
-      expect(document.activeElement?.id).toBe("project-live-gamma")
+      expect(document.activeElement).toBe(document.getElementById("gamma")?.querySelector("a"))
+    })
+
+    it.each([
+      { locale: "en", id: "anchor-example", fragment: "#anchor-example" },
+      { locale: "pt-BR", id: "main", fragment: "#project--main" },
+    ] as const)("preserves $fragment in the filter history ($locale)", async (fixture) => {
+      const { locale, id, fragment } = fixture
+      const { window, select, choose } = await open(
+        `?tech=Example+UI${fragment}`,
+        [project(id, { stack: ["Example UI"], links: [LIVE] }), project("unrelated-example")],
+        locale
+      )
+      const { document, location, history, happyDOM } = window
+      const target = document.getElementById(fragment.slice(1))
+      expect(target?.tagName).toBe("ARTICLE")
+      expect(target?.closest("[hidden]")).toBeNull()
+      target?.querySelector("a")?.focus()
+
+      choose("Example DB")
+      expect(`${location.search}${location.hash}`).toBe(`?tech=Example+DB${fragment}`)
+      expect(target?.closest("li")?.hasAttribute("hidden")).toBe(true)
+      expect(document.activeElement).toBe(select)
+
+      history.back()
+      await happyDOM.waitUntilComplete()
+      expect(`${location.search}${location.hash}`).toBe(`?tech=Example+UI${fragment}`)
+      expect(target?.closest("[hidden]")).toBeNull()
+
+      history.forward()
+      await happyDOM.waitUntilComplete()
+      expect(`${location.search}${location.hash}`).toBe(`?tech=Example+DB${fragment}`)
+      expect(target?.closest("li")?.hasAttribute("hidden")).toBe(true)
     })
 
     it("stays outside the grid, or nowhere", async () => {
