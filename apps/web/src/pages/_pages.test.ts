@@ -137,6 +137,14 @@ describe.each([
       ).toEqual([["switch", themeSwitch, "false"]])
     })
 
+    it("ends the opening with the scene of the home, after the title (RA7, CA-08)", async () => {
+      const document = await renderPage(page, path)
+      const scenes = [...document.querySelectorAll("svg[data-scene]")]
+      expect(scenes.map((scene) => scene.getAttribute("data-scene"))).toEqual(["home"])
+      expect(scenes[0]?.parentElement?.id).toBe("main")
+      expect(scenes[0]?.previousElementSibling?.tagName).toBe("H1")
+    })
+
     it("names the site in the footer and not in the header", async () => {
       const document = await renderPage(page, path)
       expect(document.querySelector("footer")?.textContent).toContain("Alfredo Petri")
