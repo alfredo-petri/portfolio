@@ -17,6 +17,7 @@ import { pathToFileURL } from "node:url"
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
+import { checkoutBuild } from "../test/checkout-build.ts"
 import { TEST_CONTENT_MARK } from "./content-mark.ts"
 
 const APP = resolve(import.meta.dirname, "../..")
@@ -80,10 +81,12 @@ beforeAll(() => {
   const base = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !BUILD_KEYS.includes(key))
   )
-  execFileSync("pnpm", ["exec", "astro", "build", "--outDir", OUT], {
+  const own = checkoutBuild(OUT)
+  execFileSync("pnpm", ["exec", "astro", ...own.args], {
     cwd: APP,
     env: {
       ...base,
+      ...own.env,
       ASTRO_TELEMETRY_DISABLED: "1",
       WEB_ADAPTER: "node",
       PUBLIC_ORIGIN: ORIGIN,

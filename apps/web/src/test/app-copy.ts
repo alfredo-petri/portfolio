@@ -1,4 +1,12 @@
-import { cpSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import {
+  cpSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { join, relative, resolve } from "node:path"
 
 import { emptyContent, profileText } from "./content.ts"
@@ -10,6 +18,20 @@ const LOCAL_FOLDERS = ["node_modules", "dist", ".astro", "test-results", "playwr
 export const writeContent = (app: string, files: Partial<ReturnType<typeof emptyContent>>) => {
   for (const [file, value] of Object.entries({ ...emptyContent(), ...files })) {
     writeFileSync(join(app, "content", `${file}.json`), JSON.stringify(value))
+  }
+}
+
+/**
+ * Links each installed package into a node_modules of the copy. Astro and Vite write their caches
+ * there, so a link to the whole folder would give every copy the caches of the checkout.
+ */
+export const linkPackages = (app: string) => {
+  const installed = join(APP, "node_modules")
+  const own = join(app, "node_modules")
+  mkdirSync(own)
+  for (const name of readdirSync(installed)) {
+    if (name.startsWith(".") && name !== ".bin") continue
+    symlinkSync(join(installed, name), join(own, name))
   }
 }
 
@@ -25,7 +47,7 @@ export const copyApp = (
     recursive: true,
     filter: (source) => !LOCAL_FOLDERS.includes(relative(APP, source).split("/")[0] ?? ""),
   })
-  symlinkSync(join(APP, "node_modules"), join(app, "node_modules"))
+  linkPackages(app)
   cpSync(join(ROOT, "package.json"), join(target, "package.json"))
   writeContent(app, files)
   return app
