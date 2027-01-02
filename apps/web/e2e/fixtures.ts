@@ -8,20 +8,25 @@ export type Theme = "light" | "dark"
 export const preferTheme = (page: Page, theme: Theme) =>
   page.addInitScript((value) => window.localStorage.setItem("theme", value), theme)
 
-/** The theme menu once Astro has handed the server markup to React, which then handles its events. */
+/** The theme controls once Astro has handed the server markup to React, which handles events. */
 export const readyThemeToggle = (page: Page) =>
   page.locator('astro-island[component-export="ThemeToggle"]:not([ssr])')
 
 /**
  * The button is in the server HTML, so it takes the focus before it can answer, and the `load`
  * event does not wait for the island. Astro removes `ssr` right after React adds its listeners: the
- * menu may still be hydrating, but it no longer loses a key press or a click.
+ * controls may still be hydrating, but they no longer lose a key press or a click.
  */
 export const waitForThemeToggle = async (page: Page) => {
   await expect(readyThemeToggle(page)).toBeAttached()
 }
 
-export type FocusStop = readonly [role: "link" | "button", name: string]
+export const themeSwitch = (page: Page, name = "Dark mode") =>
+  page.getByRole("switch", { name, exact: true })
+
+export const autoButton = (page: Page) => page.getByRole("button", { name: /Auto/ })
+
+export type FocusStop = readonly [role: "link" | "button" | "switch", name: string | RegExp]
 
 /** Walks the whole header with Tab and back with Shift+Tab, from the start of the document. */
 export const walkFocus = async (page: Page, names: readonly FocusStop[]) => {

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import { addAboutPage, biography, copyApp } from "../src/test/app-copy.ts"
-import { type FocusStop, languageStop, walkFocus } from "./fixtures"
+import { type FocusStop, languageStop, waitForThemeToggle, walkFocus } from "./fixtures"
 import { expect, test } from "./playwright-test"
 import {
   buildNodeWeb,
@@ -40,7 +40,7 @@ test.afterAll(async () => {
 test.beforeEach(({ context }) => installOriginProxy(context, { webSocket: temp.socket, posts: [] }))
 
 const ABOUT: FocusStop = ["link", "About"]
-/** The menus differ, and only what comes after the language link and the theme button changes. */
+/** The menus differ, and only what comes after the language link and the theme controls changes. */
 const PAGES: readonly {
   path: string
   current: string
@@ -53,8 +53,9 @@ const PAGES: readonly {
     stops: [
       ["link", "Skip to content"],
       ["link", "Home"],
-      ["link", "Português"],
-      ["button", "Theme"],
+      ["link", "PT-BR, Português"],
+      ["switch", "Dark mode"],
+      ["button", /Auto/],
       ABOUT,
     ],
     exit: { href: "/pt-br", warning: undefined },
@@ -65,8 +66,9 @@ const PAGES: readonly {
     stops: [
       ["link", "Pular para o conteúdo"],
       ["link", "Início"],
-      ["link", "English"],
-      ["button", "Tema"],
+      ["link", "EN, English"],
+      ["switch", "Modo escuro"],
+      ["button", /Auto/],
     ],
     exit: { href: "/", warning: undefined },
   },
@@ -76,21 +78,29 @@ const PAGES: readonly {
     stops: [
       ["link", "Skip to content"],
       ["link", "Home"],
-      ["link", "Português: página inicial"],
-      ["button", "Theme"],
+      ["link", "PT-BR: página inicial, Português"],
+      ["switch", "Dark mode"],
+      ["button", /Auto/],
       ABOUT,
     ],
     exit: { href: "/pt-br", warning: "This page is not available in Portuguese." },
   },
 ]
 
-const expectUnevenMenus = async (page: Page) => {
+const expectUnevenMenus = async (page: Page, javaScript = true) => {
   for (const { path, current, stops, exit } of PAGES) {
     const response = await page.goto(`${ORIGIN}${path}`)
     expect(response?.status(), path).toBe(200)
     expect(await languageStop(page), path).toBe(3)
-    expect(await page.locator("a[href], button").count(), path).toBe(stops.length)
-    await walkFocus(page, stops)
+    if (javaScript) await waitForThemeToggle(page)
+    else {
+      await expect(page.getByRole("switch")).toHaveCount(0)
+      await expect(page.getByRole("button", { name: /Auto/ })).toHaveCount(0)
+    }
+    const expected = stops.filter(([role]) => javaScript || role === "link")
+    const focusable = "a[href]:visible, button:visible, input:visible, select:visible"
+    await expect(page.locator(focusable), path).toHaveCount(expected.length)
+    await walkFocus(page, expected)
     await expect(page.locator("[aria-current]")).toHaveText([current])
     await expect(page.locator("[tabindex]:not(main)")).toHaveCount(0)
 
@@ -116,7 +126,7 @@ test("leaves the untranslated page for the other home and never calls it a versi
     await versions.evaluateAll((links) => links.map((link) => link.getAttribute("hreflang")))
   ).toEqual(["en", "x-default"])
   await expect(page.locator('meta[property="og:locale:alternate"]')).toHaveCount(0)
-  await page.getByRole("link", { name: "Português: página inicial" }).click()
+  await page.getByRole("link", { name: "PT-BR: página inicial, Português" }).click()
   await expect(page).toHaveURL(`${ORIGIN}/pt-br`)
   await expect(page.locator("html")).toHaveAttribute("lang", "pt-BR")
   expect((await page.goto(`${ORIGIN}/pt-br/sobre`))?.status()).toBe(404)
@@ -126,6 +136,6 @@ test.describe("without JavaScript", () => {
   test.use({ javaScriptEnabled: false })
 
   test("keeps the same order with menus of different sizes (CA-02)", async ({ page }) => {
-    await expectUnevenMenus(page)
+    await expectUnevenMenus(page, false)
   })
 })

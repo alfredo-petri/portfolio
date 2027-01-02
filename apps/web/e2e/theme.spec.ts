@@ -1,6 +1,6 @@
 import { expect, test } from "./playwright-test"
 
-import { preferTheme, waitForThemeToggle } from "./fixtures"
+import { autoButton, preferTheme, themeSwitch, waitForThemeToggle } from "./fixtures"
 
 test("applies a saved dark theme before any island script runs (CA-09)", async ({ page }) => {
   await preferTheme(page, "dark")
@@ -59,12 +59,22 @@ test("loads without layout shift (CA-09)", async ({ page }) => {
 })
 
 test("keeps the chosen theme after a reload", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "light" })
   await page.goto("/")
   await waitForThemeToggle(page)
-  await page.getByRole("button", { name: "Theme" }).click()
-  await page.getByRole("menuitemradio", { name: "Dark" }).click()
+  await themeSwitch(page).click()
   await expect(page.locator("html")).toHaveClass(/dark/)
   await page.reload()
+  await expect(page.locator("html")).toHaveClass(/dark/)
+  await waitForThemeToggle(page)
+  await expect(themeSwitch(page)).toHaveAttribute("aria-checked", "true")
+  await expect(autoButton(page)).toHaveAttribute("aria-pressed", "false")
+
+  await autoButton(page).click()
+  await expect(autoButton(page)).toHaveAttribute("aria-pressed", "true")
+  await expect(themeSwitch(page)).toHaveAttribute("aria-checked", "false")
+  await page.emulateMedia({ colorScheme: "dark" })
+  await expect(themeSwitch(page)).toHaveAttribute("aria-checked", "true")
   await expect(page.locator("html")).toHaveClass(/dark/)
 })
 
@@ -74,21 +84,45 @@ test("applies the saved theme on the not-found page", async ({ page }) => {
   await expect(page.locator("html")).toHaveClass(/dark/)
 })
 
-test("opens the theme menu without animation when reduced motion is requested", async ({
-  page,
-}) => {
+test("changes the theme without animation when reduced motion is requested", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" })
   await page.goto("/")
   await waitForThemeToggle(page)
-  await page.getByRole("button", { name: "Theme" }).click()
-  const menu = page.getByRole("menu")
-  await expect(menu).toBeVisible()
-  const longest = await menu.evaluate((element) =>
-    Math.max(
-      ...getComputedStyle(element)
-        .animationDuration.split(",")
-        .map((value) => parseFloat(value) * (value.trim().endsWith("ms") ? 0.001 : 1))
-    )
-  )
-  expect(longest).toBeLessThanOrEqual(0.001)
+  await themeSwitch(page).click()
+  for (const control of [themeSwitch(page), autoButton(page)]) {
+    const longest = await control.evaluate((element) => {
+      const seconds = (list: string) =>
+        list
+          .split(",")
+          .map((value) => parseFloat(value) * (value.trim().endsWith("ms") ? 0.001 : 1))
+      return Math.max(
+        ...[element, ...element.querySelectorAll("*")].flatMap((node) =>
+          [null, "::before", "::after"].flatMap((pseudo) => {
+            const style = getComputedStyle(node, pseudo)
+            return [
+              ...(style.animationName === "none" ? [0] : seconds(style.animationDuration)),
+              ...(style.transitionProperty === "none" ? [0] : seconds(style.transitionDuration)),
+            ]
+          })
+        )
+      )
+    })
+    expect(longest).toBeLessThanOrEqual(0.001)
+  }
+})
+
+test.describe("without JavaScript", () => {
+  test.use({ javaScriptEnabled: false })
+
+  test("follows the system and shows no theme control", async ({ page }) => {
+    const backgrounds: string[] = []
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme })
+      await page.goto("/")
+      await expect(themeSwitch(page)).toHaveCount(0)
+      await expect(autoButton(page)).toHaveCount(0)
+      backgrounds.push(await page.evaluate(() => getComputedStyle(document.body).backgroundColor))
+    }
+    expect(backgrounds[0]).not.toBe(backgrounds[1])
+  })
 })

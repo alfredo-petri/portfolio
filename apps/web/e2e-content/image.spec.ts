@@ -25,12 +25,11 @@ for (const { path, status, lang } of [
 test("starts the application of the release: the theme answers the keyboard", async ({ page }) => {
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
+  await page.emulateMedia({ colorScheme: "light" })
   await page.goto("/")
   await expect(page.locator("astro-island")).toHaveCount(1)
   await expect(page.locator("astro-island[ssr]")).toHaveCount(0)
-  await page.getByRole("button", { name: "Theme" }).focus()
-  await page.keyboard.press("Enter")
-  await page.getByRole("menuitemradio", { name: "Dark" }).press("Enter")
+  await page.getByRole("switch", { name: "Dark mode", exact: true }).press("Enter")
   await expect(page.locator("html")).toHaveClass(/\bdark\b/)
   expect(errors).toEqual([])
 })
