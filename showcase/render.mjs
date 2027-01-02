@@ -114,7 +114,7 @@ const externalHref = (value) => {
 
 const channelHref = ({ kind, url }) => {
   if (kind !== "email") return externalHref(url)
-  if (!/^mailto:[^\s@,?&]+@[^\s@,?&]+$/.test(url)) {
+  if (!/^mailto:[\w.+-]+@[a-z\d-]+(?:\.[a-z\d-]+)+$/i.test(url)) {
     throw new Error("E-mail links must have a single address")
   }
   return esc(url)
@@ -272,7 +272,7 @@ const RENDERERS = {
   contact: renderContact,
 }
 
-const renderHead = (data, page, locale, { version, preview }) => {
+const renderHead = (data, page, locale, { version, preview, font }) => {
   const { route, seo } = data.pages[page][locale]
   const other = LOCALES.find((candidate) => candidate !== locale)
   const title = esc(seo.title)
@@ -311,6 +311,7 @@ const renderHead = (data, page, locale, { version, preview }) => {
     `<meta name="twitter:card" content="summary">`,
     `<meta name="twitter:title" content="${title}">`,
     `<meta name="twitter:description" content="${description}">`,
+    `<link rel="preload" href="${internalHref(font)}" as="font" type="font/woff2" crossorigin>`,
     `<link rel="stylesheet" href="/showcase.css">`,
     structured && `<script type="application/ld+json">${structured}</script>`,
   ]
@@ -347,13 +348,13 @@ const renderHeader = (data, page, locale) => {
   ].join("\n")
 }
 
-export const renderPage = (data, page, locale, { version, preview }) => {
+export const renderPage = (data, page, locale, { version, preview, font }) => {
   if (!PAGES.includes(page)) throw new Error("Unknown page")
   if (!LOCALES.includes(locale)) throw new Error("Unknown locale")
   return `<!doctype html>
 <html lang="${locale}">
 <head>
-${renderHead(data, page, locale, { version, preview })}
+${renderHead(data, page, locale, { version, preview, font })}
 </head>
 <body>
 <a class="skip" href="#main">${UI[locale].skip}</a>
