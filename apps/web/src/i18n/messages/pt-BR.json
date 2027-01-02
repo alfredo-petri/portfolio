@@ -1,8 +1,4 @@
 {
-  "metadata": {
-    "title": "Alfredo Petri — Portfolio",
-    "description": "Portfolio técnico pessoal — arquitetura, engenharia frontend, acessibilidade e performance."
-  },
   "nav": {
     "label": "Principal",
     "home": "Início",
@@ -24,9 +20,6 @@
   },
   "theme": {
     "label": "Modo escuro"
-  },
-  "home": {
-    "heading": "Alfredo - Portfolio"
   },
   "notFound": {
     "title": "Página não encontrada",

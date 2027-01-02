@@ -3,6 +3,7 @@ import { describe, it } from "node:test"
 
 import { fatalProbeError, waitFor } from "../infra/docker/test/helpers/containers.mts"
 import {
+  assertContactAccepted,
   collectorHasSubstitutionMetric,
   collectorSubstitutionMetricCount,
   waitForQuietState,
@@ -62,6 +63,20 @@ describe("release E2E stack helpers", () => {
     )
     assert.equal(value, "ready")
     assert.equal(attempts, 3)
+  })
+
+  it("tells the refusal of a contact by its status, and never by its body (CA-48)", () => {
+    const body = Buffer.from("SENTINEL-51d0ce")
+    assertContactAccepted({ status: 202, body })
+    assert.throws(
+      () => assertContactAccepted({ status: 400, body }),
+      (error: unknown) => {
+        assert.ok(error instanceof assert.AssertionError)
+        assert.equal(error.message, "contact: status 400 instead of 202")
+        assert.equal(JSON.stringify(error).includes("SENTINEL"), false)
+        return true
+      }
+    )
   })
 
   it("fails when the RUM substitution metric is missing", async () => {

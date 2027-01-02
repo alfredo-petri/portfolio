@@ -30,8 +30,9 @@ dist
 **/*.tsbuildinfo
 docs
 specs
-# Only the image that is never released receives them, by a context of its own.
+# Only the image that is never released receives them, each by a context of its own.
 apps/web/test/content
+apps/web/test/seo
 # Temporary pages of the Vercel deployment only; no image has them.
 showcase
 aicontext

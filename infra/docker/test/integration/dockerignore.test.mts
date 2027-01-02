@@ -19,12 +19,15 @@ describe("Docker build context exclusions (T02/T03)", { timeout: 120_000 }, () =
           allowFailure: true,
         })
       }
-      assert.equal(existsSync(join(ROOT, "apps/web/test/content/projects.json")), true)
-      const rejected = build("apps/web/test/content/projects.json")
-      assert.notEqual(rejected.status, 0)
-      assert.match(rejected.stdout + rejected.stderr, /not found|failed to compute cache key/i)
-      const accepted = build("apps/web/content/projects.json")
-      assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr)
+      // Its SEO texts too (CA-48).
+      for (const file of ["content/projects.json", "seo/en.json", "seo/pt-BR.json"]) {
+        assert.equal(existsSync(join(ROOT, "apps/web/test", file)), true, file)
+        const rejected = build(`apps/web/test/${file}`)
+        assert.notEqual(rejected.status, 0, file)
+        assert.match(rejected.stdout + rejected.stderr, /not found|failed to compute cache key/i)
+        const accepted = build(`apps/web/${file}`)
+        assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr)
+      }
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }

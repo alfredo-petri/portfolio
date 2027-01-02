@@ -8,6 +8,8 @@
 @source not "../../CHANGELOG.md";
 @source not "../../content";
 @source not "../../test/content";
+@source not "../../seo";
+@source not "../../test/seo";
 @source not "../../measure";
 @source not "../../e2e-content";
 

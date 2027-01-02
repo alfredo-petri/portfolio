@@ -9,7 +9,20 @@ import {
   type RouteId,
   type SitePages,
 } from "../src/i18n/routes.ts"
+import type { SeoTexts, SiteSeo } from "../src/site/seo-texts.ts"
 import { MeasurementError } from "./failures.ts"
+import type { PageBody } from "./page-state.ts"
+import {
+  HEADING_ONLY,
+  type HeadingOnly,
+  isBlank,
+  isBody,
+  isProof,
+  type Proof,
+  proofOfBody,
+  proofOfText,
+  type TextField,
+} from "./proofs.ts"
 
 /** The build without an adapter, and the two images. */
 export type Surface = "static" | "real" | "test"
@@ -20,10 +33,21 @@ export type Profile = "mobile" | "desktop"
 /** Every one has to pass: none is discarded, repeated or averaged. */
 export const RUNS = 3
 
+/** The static build and the real image have the content of the site. */
+type Source = "real" | "test"
+
 interface Expectation {
-  /** The name of its message. */
-  readonly heading: string
+  /** The texts of its own in the SEO of a content and a language. */
+  readonly texts: (seo: SeoTexts) => {
+    readonly title: string
+    readonly description: string
+    readonly heading?: string
+  }
+  /** The name of the message that is its heading, when it is one of the interface. */
+  readonly heading?: string
   readonly islands: readonly string[]
+  /** Only the home may have nothing but its heading. Any other page says what it shows of each content. */
+  readonly body: HeadingOnly | ((source: Source, locale: Locale) => PageBody)
 }
 
 export interface Scenario {
@@ -35,10 +59,11 @@ export interface Scenario {
   readonly theme: Theme
   readonly expected: {
     readonly lang: Locale
-    readonly title: string
-    readonly description: string
+    readonly title: Proof
+    readonly description: Proof
     readonly canonical: string
-    readonly heading: string
+    readonly heading: Proof
+    readonly body: Proof | HeadingOnly
     readonly islands: readonly string[]
     readonly contentSource: readonly string[]
   }
@@ -64,6 +89,10 @@ export interface Plan {
 
 /** The texts of the interface in each language, as they were read. Only the ones of the plan are looked at. */
 export type Messages = Readonly<Record<Locale, unknown>>
+export interface PlanTexts {
+  readonly seo: Readonly<Record<Source, SiteSeo>>
+  readonly messages: Messages
+}
 
 const message = (messages: Messages, locale: Locale, key: string): string => {
   const text = key
@@ -73,8 +102,49 @@ const message = (messages: Messages, locale: Locale, key: string): string => {
         typeof value === "object" && value !== null ? Reflect.get(value, name) : undefined,
       messages[locale]
     )
-  if (typeof text !== "string") throw new MeasurementError(`no message ${key} in ${locale}`)
+  if (typeof text !== "string" || isBlank(text)) {
+    throw new MeasurementError(`no message ${key} in ${locale}`)
+  }
   return text
+}
+
+const textsOf = (
+  route: RouteId,
+  expectation: Expectation,
+  { seo, messages }: PlanTexts,
+  source: Source,
+  locale: Locale
+) => {
+  const own = expectation.texts(seo[source][locale])
+  const heading =
+    expectation.heading === undefined ? own.heading : message(messages, locale, expectation.heading)
+  const proof = (field: TextField, text: string | undefined): Proof => {
+    if (text === undefined || isBlank(text)) {
+      throw new MeasurementError(`the page ${route} has no ${field} in ${locale}`)
+    }
+    // HTML has a single kind of line break, and it is the only thing that it changes in a text.
+    return proofOfText(field, text.replaceAll(/\r\n?/g, "\n"))
+  }
+  return {
+    title: proof("title", own.title),
+    description: proof("description", own.description),
+    heading: proof("heading", heading),
+  }
+}
+
+const bodyOf = (
+  route: RouteId,
+  { body }: Expectation,
+  source: Source,
+  locale: Locale
+): Proof | HeadingOnly => {
+  if (typeof body !== "function") {
+    if (route === "home" && !isProof(body)) return body
+    throw new MeasurementError(`the page ${route} has no body in the plan`)
+  }
+  const shown = body(source, locale)
+  if (!isBody(shown)) throw new MeasurementError(`the page ${route} has no body in ${locale}`)
+  return proofOfBody(shown)
 }
 
 /**
@@ -82,7 +152,7 @@ const message = (messages: Messages, locale: Locale, key: string): string => {
  * commands that only need the list of the tests load this file too.
  */
 export const EXPECTATIONS: Readonly<Partial<Record<RouteId, Expectation>>> = {
-  home: { heading: "home.heading", islands: ["ThemeToggle"] },
+  home: { texts: ({ home }) => home, islands: ["ThemeToggle"], body: HEADING_ONLY },
 }
 
 /**
@@ -92,7 +162,7 @@ export const EXPECTATIONS: Readonly<Partial<Record<RouteId, Expectation>>> = {
  */
 export const planOf = (
   pages: { readonly real: SitePages; readonly test: SitePages },
-  messages: Messages,
+  texts: PlanTexts,
   expectations: Readonly<Partial<Record<RouteId, Expectation>>> = EXPECTATIONS
 ): Plan => {
   const delivered = ROUTE_IDS.filter(
@@ -101,8 +171,9 @@ export const planOf = (
   const pagesOf = { static: pages.real, real: pages.real, test: pages.test }
   const absences: Absence[] = []
 
-  const scenarios = (surface: Surface, themes: readonly Theme[]): Scenario[] =>
-    delivered.flatMap((route) => {
+  const scenarios = (surface: Surface, themes: readonly Theme[]): Scenario[] => {
+    const source = surface === "test" ? "test" : "real"
+    return delivered.flatMap((route) => {
       const expectation = expectations[route]
       if (!expectation)
         throw new MeasurementError(`the page ${route} has no expectation in the plan`)
@@ -118,16 +189,16 @@ export const planOf = (
           theme,
           expected: {
             lang: locale,
-            title: message(messages, locale, "metadata.title"),
-            description: message(messages, locale, "metadata.description"),
+            ...textsOf(route, expectation, texts, source, locale),
             canonical: new URL(path, CANONICAL_ORIGIN).href,
-            heading: message(messages, locale, expectation.heading),
+            body: bodyOf(route, expectation, source, locale),
             islands: expectation.islands,
-            contentSource: surface === "test" ? ["test"] : [],
+            contentSource: source === "test" ? ["test"] : [],
           },
         }))
       })
     })
+  }
 
   for (const locale of LOCALES) {
     if (pages.real.home[locale] === undefined)

@@ -231,6 +231,21 @@ describe("production Compose validation (T02/T07/T44)", () => {
     service(tag, "postgres").image = "postgres:18-alpine"
     assert.ok(developmentComposeErrors(tag).some((error) => /pinned PostgreSQL 18/.test(error)))
   })
+
+  it("takes to the development web its sources and its SEO texts while they are edited (T04)", () => {
+    const { develop } = service(developmentCompose(), "web") as {
+      develop?: { watch?: { action?: string; path?: string; target?: string }[] }
+    }
+    const watched = (develop?.watch ?? []).map(({ action, path, target }) => [action, path, target])
+    // The texts were messages below `src` before they had a folder of their own.
+    for (const folder of ["apps/web/src", "apps/web/seo"]) {
+      const path = resolve(import.meta.dirname, "../../../..", folder)
+      assert.deepEqual(
+        watched.filter(([, , target]) => target === `/src/${folder}`),
+        [["sync", path, `/src/${folder}`]]
+      )
+    }
+  })
 })
 
 describe("production Compose hardening additions (review round 1)", () => {

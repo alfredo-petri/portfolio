@@ -5,6 +5,16 @@ import { MeasurementError } from "./failures.ts"
 import type { PageState } from "./page-state.ts"
 import type { Scenario } from "./plan.ts"
 import {
+  HEADING_ONLY,
+  type HeadingOnly,
+  isBody,
+  isProof,
+  type Proof,
+  proofOfBody,
+  proofOfText,
+  type TextField,
+} from "./proofs.ts"
+import {
   type AddedScript,
   type ArrivedFile,
   type AskedFile,
@@ -13,8 +23,11 @@ import {
   type ExternalScript,
   type FileRun,
   type InlineScript,
+  type Rf1Capture,
   type Rf1Sample,
+  type Rf2Capture,
   type Rf2Sample,
+  type Rf2Scripts,
   type RumProof,
   type ScriptAddress,
   type ScriptBytes,
@@ -25,9 +38,11 @@ import { bodiesIn, conflictsOf } from "./sizes.ts"
 import { INERT_TYPES, labelOf, transportOf } from "./script-names.ts"
 
 // The only way out of the measurement: what a page, a browser or the machine says is kept if the plan
-// expects it or if it has a known form, and is otherwise only told to be another one. The last job
-// passes each file through here again, with a plan of its own, and refuses one that changes. It runs
-// without installed packages.
+// expects it or if it has a known form, and is otherwise only told to be another one. The texts of a page
+// leave only as digests, and only the right ones. `public…` takes what was captured, where every text is
+// just a text, and `known…` what already left: the last job passes each file through it, with a plan of its
+// own, and refuses one that changes. Which of them it is comes from who calls, never from how a value
+// looks. This runs without installed packages.
 
 /** What stands for any other value. It is not a text, so no expected text is equal to it. */
 export interface Other {
@@ -40,8 +55,8 @@ const oneOf = (value: unknown, known: readonly string[]): Text =>
   typeof value === "string" && known.includes(value) ? value : OTHER
 const shaped = (value: unknown, form: RegExp): Text =>
   typeof value === "string" && form.test(value) ? value : OTHER
-const orNull = (value: unknown, text: (value: unknown) => Text): Text | null =>
-  value === null || value === undefined ? null : text(value)
+const orNull = <T>(value: unknown, tell: (value: unknown) => T): T | null =>
+  value === null || value === undefined ? null : tell(value)
 const isCount = (value: unknown): value is number =>
   Number.isSafeInteger(value) && Number(value) >= 0
 const whole = (value: unknown): number => {
@@ -57,15 +72,37 @@ const BUILD = /^\d{1,4}(?:\.\d{1,5}){2}\+(?:local|[0-9a-f]{40})$/
 export const isBuild = (value: unknown): value is string =>
   typeof value === "string" && BUILD.test(value)
 
-export const publicPage = (page: PageState, { expected }: Scenario, url: string): PageState => ({
+/** A page that was measured, without any text of its own. */
+export interface PageEvidence {
+  readonly url: Text
+  readonly status: number
+  readonly redirects: number
+  readonly lang: Text
+  readonly title: Proof | Other
+  readonly description: Proof | Other | null
+  readonly canonical: Text | null
+  /** One for each heading that a person would see. */
+  readonly headings: readonly (Proof | Other)[]
+  /** `headingOnly` repeats that the plan asks for no body, and says nothing of the page. */
+  readonly body: HeadingOnly | Proof | Other | null
+  readonly theme: Text
+  readonly islands: readonly { readonly name: Text; readonly hydrated: boolean }[]
+  readonly contentSource: readonly Text[]
+  readonly build: Text | null
+  readonly rum: number
+}
+type Proven = "title" | "description" | "headings" | "body"
+
+const unprovenOf = (
+  page: Omit<PageEvidence, Proven>,
+  { expected }: Scenario,
+  url: string
+): Omit<PageEvidence, Proven> => ({
   url: oneOf(page.url, [url]),
   status: whole(page.status),
   redirects: whole(page.redirects),
   lang: oneOf(page.lang, [expected.lang]),
-  title: oneOf(page.title, [expected.title]),
-  description: orNull(page.description, (text) => oneOf(text, [expected.description])),
   canonical: orNull(page.canonical, (text) => oneOf(text, [expected.canonical])),
-  headings: page.headings.map((heading) => oneOf(heading, [expected.heading])),
   theme: oneOf(page.theme, ["light", "dark"]),
   islands: page.islands.map(({ name, hydrated }) => ({
     name: oneOf(name, expected.islands),
@@ -75,6 +112,44 @@ export const publicPage = (page: PageState, { expected }: Scenario, url: string)
   build: orNull(page.build, (text) => shaped(text, BUILD)),
   rum: whole(page.rum),
 })
+
+/** The proof is made from what was read, and leaves only when it is the one of the plan. */
+const provenBy = (proof: Proof, expected: Proof): Proof | Other =>
+  proof.sha256 === expected.sha256 ? proof : OTHER
+const provenText =
+  (field: TextField, expected: Proof) =>
+  (text: unknown): Proof | Other =>
+    typeof text === "string" ? provenBy(proofOfText(field, text), expected) : OTHER
+
+export const publicPage = (page: PageState, scenario: Scenario, url: string): PageEvidence => {
+  const { title, description, heading, body } = scenario.expected
+  return {
+    ...unprovenOf(page, scenario, url),
+    title: provenText("title", title)(page.title),
+    description: orNull(page.description, provenText("description", description)),
+    headings: page.headings.map(provenText("heading", heading)),
+    body: isProof(body)
+      ? orNull(page.body, (shown) => (isBody(shown) ? provenBy(proofOfBody(shown), body) : OTHER))
+      : HEADING_ONLY,
+  }
+}
+
+/** What already left has the very proof of the plan, or is another one. Nothing is digested again. */
+const sameProof =
+  (expected: Proof) =>
+  (told: unknown): Proof | Other =>
+    isDeepStrictEqual(told, expected) ? expected : OTHER
+
+export const knownPage = (page: PageEvidence, scenario: Scenario, url: string): PageEvidence => {
+  const { title, description, heading, body } = scenario.expected
+  return {
+    ...unprovenOf(page, scenario, url),
+    title: sameProof(title)(page.title),
+    description: orNull(page.description, sameProof(description)),
+    headings: page.headings.map(sameProof(heading)),
+    body: isProof(body) ? orNull(page.body, sameProof(body)) : HEADING_ONLY,
+  }
+}
 
 /** The codes of Lighthouse 12.8.2. */
 const RUN_ERRORS = [
@@ -88,7 +163,12 @@ const RUN_ERRORS = [
   ...["TRACING_ALREADY_STARTED", "UNKNOWN_ERROR", "UNSUPPORTED_OLD_CHROME"],
 ]
 
-export const publicRf1 = (sample: Rf1Sample, scenario: Scenario, url: string): Rf1Sample => {
+const rf1With = (
+  sample: Omit<Rf1Sample, "page">,
+  scenario: Scenario,
+  url: string,
+  page: PageEvidence | null
+): Rf1Sample => {
   const browser = typeof sample.browser === "string" ? sample.browser : ""
   return {
     id: scenario.id,
@@ -102,9 +182,13 @@ export const publicRf1 = (sample: Rf1Sample, scenario: Scenario, url: string): R
     performance: publicScore("performance", sample.performance),
     accessibility: publicScore("accessibility", sample.accessibility),
     cls: finite(sample.cls),
-    page: sample.page ? publicPage(sample.page, scenario, url) : null,
+    page,
   }
 }
+export const publicRf1 = (sample: Rf1Capture, scenario: Scenario, url: string): Rf1Sample =>
+  rf1With(sample, scenario, url, sample.page ? publicPage(sample.page, scenario, url) : null)
+export const knownRf1 = (sample: Rf1Sample, scenario: Scenario, url: string): Rf1Sample =>
+  rf1With(sample, scenario, url, sample.page ? knownPage(sample.page, scenario, url) : null)
 
 const RUNNABLE = ["classic", "module"]
 
@@ -338,7 +422,12 @@ const isCoherent = (addresses: readonly ScriptAddress[]): boolean => {
   return addresses.every((address) => transports.get(labelOf(transportOf(address))) === undefined)
 }
 
-export const publicRf2 = (sample: Rf2Sample, scenario: Scenario, url: string): Rf2Sample => {
+const rf2With = (
+  sample: Rf2Scripts,
+  scenario: Scenario,
+  url: string,
+  page: PageEvidence | null
+): Rf2Sample => {
   const { missing, unmeasured } = sample
   if (!unmeasured.every((kind) => typeof kind === "string" && Object.hasOwn(UNMEASURED, kind))) {
     throw wrongScript()
@@ -370,9 +459,13 @@ export const publicRf2 = (sample: Rf2Sample, scenario: Scenario, url: string): R
     ...{ external, inline, declared, documents, inert },
     missing: absent,
     unmeasured: [...unmeasured],
-    page: sample.page ? publicPage(sample.page, scenario, url) : null,
+    page,
   }
 }
+export const publicRf2 = (sample: Rf2Capture, scenario: Scenario, url: string): Rf2Sample =>
+  rf2With(sample, scenario, url, sample.page ? publicPage(sample.page, scenario, url) : null)
+export const knownRf2 = (sample: Rf2Sample, scenario: Scenario, url: string): Rf2Sample =>
+  rf2With(sample, scenario, url, sample.page ? knownPage(sample.page, scenario, url) : null)
 
 const ROUTES = ["home_en", "home_pt_br", "not_found"] satisfies readonly PageRoute[]
 

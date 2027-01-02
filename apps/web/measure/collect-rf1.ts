@@ -5,7 +5,7 @@ import { untilAborted } from "./deadline.ts"
 import { failureOf, isClosed, MeasurementError } from "./failures.ts"
 import { type Metrics, metricsOf } from "./metrics.ts"
 import { type PageState, readPageState } from "./page-state.ts"
-import type { Rf1Sample } from "./samples.ts"
+import type { Rf1Capture } from "./samples.ts"
 import { scoreOf } from "./scores.ts"
 
 const PROOF = "page-state"
@@ -63,7 +63,7 @@ export const collectRf1 = async (
   requestedUrl: string,
   signal?: AbortSignal,
   tell?: (metrics: Metrics) => void
-): Promise<Rf1Sample> => {
+): Promise<Rf1Capture> => {
   const browser = await openBrowser(signal)
   try {
     const result = await untilAborted(

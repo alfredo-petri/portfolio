@@ -4,23 +4,25 @@ import { loadRenderers } from "astro:container"
 import type { AstroComponentFactory } from "astro/runtime/server/index.js"
 import { Window } from "happy-dom"
 
-const SITE = "https://alfredopetri.dev.br"
+export const SITE = "https://alfredopetri.dev.br"
 
-/**
- * Renders a page or component with the Container API and parses it with Happy DOM. The test itself runs in
- * Node: under a DOM environment Vite resolves browser builds and the container cannot render.
- */
-export const renderPage = async (
+/** The HTML of a page or component, as the Container API writes it. */
+export const renderHtml = async (
   page: AstroComponentFactory,
   path: string,
   props: Record<string, unknown> = {}
 ) => {
   const renderers = await loadRenderers([getContainerRenderer()])
   const container = await AstroContainer.create({ astroConfig: { site: SITE }, renderers })
-  const html = await container.renderToString(page, {
-    props,
-    request: new Request(new URL(path, SITE)),
-  })
+  return container.renderToString(page, { props, request: new Request(new URL(path, SITE)) })
+}
+
+/**
+ * Parses that HTML with Happy DOM. The test itself runs in Node: under a DOM environment Vite resolves browser
+ * builds and the container cannot render.
+ */
+export const renderPage = async (...page: Parameters<typeof renderHtml>) => {
+  const html = await renderHtml(...page)
   const { DOMParser } = new Window({ url: SITE })
   return new DOMParser().parseFromString(html, "text/html")
 }

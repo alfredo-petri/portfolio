@@ -32,6 +32,7 @@ import {
   uniqueName,
   waitFor,
 } from "../infra/docker/test/helpers/containers.mts"
+import { stateOf } from "../infra/docker/test/helpers/web-answer.mts"
 import { NGINX_IMAGE } from "../infra/nginx/test/helpers/nginx.mts"
 import { startSanitizer, type StartedSanitizer } from "../infra/nginx/test/helpers/sanitizer.mts"
 
@@ -255,6 +256,10 @@ export const waitForSubstitutionMetric = async (
     timeoutMs,
     "RUM deployment.environment substitution metric"
   )
+
+// Only the status: the body of an answer is not for a log (Spec 005, CA-48).
+export const assertContactAccepted = ({ status }: { status: number; body: Buffer }): void =>
+  assert.ok(status === 202, `contact: status ${status} instead of 202`)
 
 export class ReleaseStack {
   readonly state: ImageState
@@ -771,7 +776,9 @@ server.listen(4318, "0.0.0.0", () => console.log("COLLECTOR_READY"))
       () => {
         const running = docker(["inspect", "-f", "{{.State.Running}}", name]).stdout.trim()
         if (running !== "true") {
-          throw fatalProbeError(`${name} exited early: ${containerLogs(name)}`)
+          // What it wrote may have a page or a text of one, so only how it ended is told (CA-48).
+          const { state, code } = stateOf(name, docker)
+          throw fatalProbeError(`${name}: ${state} before it was ready, with code ${code}`)
         }
         const reply = docker(
           [
@@ -1043,7 +1050,7 @@ ${extra}}`
         locale: "en",
       }),
     })
-    assert.equal(response.status, 202, response.body.toString("utf8"))
+    assertContactAccepted(response)
     await waitFor(
       () =>
         this.psql(

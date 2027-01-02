@@ -1,6 +1,9 @@
 import type { Locator, Page } from "@playwright/test"
+import { resolve } from "node:path"
 import { gzipSync } from "node:zlib"
 
+import { openSeoFiles } from "../src/site/seo-origin.ts"
+import { readSeo } from "../src/site/seo-texts.ts"
 import {
   expectHeaderAt320,
   expectHeaderPlaces,
@@ -238,7 +241,10 @@ test.describe("without JavaScript", () => {
     await page.goto("/")
     await page.getByRole("link", { name: "PT-BR: Português (Brasil)", exact: true }).click()
     await expect(page).toHaveURL(/\/pt-br$/)
-    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Alfredo - Portfolio")
+    const seo = readSeo(openSeoFiles(resolve(import.meta.dirname, "../seo")))
+    const shown = await page.getByRole("heading", { level: 1 }).textContent()
+    // As it was built, spaces included: HTML only has a single kind of line break.
+    expect(shown === seo["pt-BR"].home.heading.replaceAll(/\r\n?/g, "\n")).toBe(true)
   })
 
   test("walks both homes in the same order (CA-02)", async ({ page }) => {
