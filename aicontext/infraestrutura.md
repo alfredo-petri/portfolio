@@ -558,7 +558,7 @@ O preparo confere o nome efetivo do volume no projeto capturado antes de inspeci
 
 ### Partida sem confirmação (B2)
 
-**Implementado na branch, com evidência da CI pendente. Nada disto está instalado nem ativo em host**, e a unidade continua [bloqueada em produção](#imagens-antes-de-iniciar-ou-recarregar-p4r). Regras, prazos e mensagens na [spec 004, 8.5](../specs/004-infraestrutura.md#b2-prazo-de-partida-e-marcador-de-tentativa).
+**Implementado, com a evidência na CI. Nada disto está instalado nem ativo em host**, e a unidade continua [bloqueada em produção](#imagens-antes-de-iniciar-ou-recarregar-p4r). Regras, prazos e mensagens na [spec 004, 8.5](../specs/004-infraestrutura.md#b2-prazo-de-partida-e-marcador-de-tentativa).
 
 Antes do primeiro pedido que pode mudar algo no Docker, a sonda do volume, a guarda grava `/var/lib/portfolio/start-guard/attempt.json`. Só o sucesso confirmado o remove. Enquanto ele existir, `start`, `reload`, boot e ativação por outra unidade recusam com `a previous start was not confirmed (attempt <id>, stage <etapa>)`, sem chamar o Docker. `systemctl stop` de uma unidade `active` continua a funcionar. Cada `start` ou `reload` termina sozinho em até 290 s, antes dos 300 s do systemd.
 

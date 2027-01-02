@@ -122,7 +122,7 @@ describe("a start that waits for the operator, in the infrastructure guide (B2)"
 
   it("says that none of it is in production", () => {
     assert.match(section, /nada disto está instalado nem ativo em host/i)
-    assert.match(section, /evidência da CI pendente/)
+    assert.match(section, /a unidade continua \[bloqueada em produção\]/)
   })
 
   it("uses only the two commands of the guard, and never removes its record by hand", () => {

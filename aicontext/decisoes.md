@@ -61,7 +61,7 @@
 
 ## 2027-01-02 — Prazo de partida e marcador de tentativa (Spec 004, 8.5, B2)
 
-Requisito aprovado pelo proprietário em 2027-01-01. As regras estão na [spec](../specs/004-infraestrutura.md#b2-prazo-de-partida-e-marcador-de-tentativa), e o que o operador faz, no [guia](infraestrutura.md#partida-sem-confirmação-b2). Está na branch, com evidência da CI pendente; nada foi instalado.
+Requisito aprovado pelo proprietário em 2027-01-01. As regras estão na [spec](../specs/004-infraestrutura.md#b2-prazo-de-partida-e-marcador-de-tentativa), e o que o operador faz, no [guia](infraestrutura.md#partida-sem-confirmação-b2). Tem a evidência na CI; nada foi instalado.
 
 | Decisão | Alternativa avaliada | Motivo |
 | --- | --- | --- |
@@ -72,6 +72,9 @@ Requisito aprovado pelo proprietário em 2027-01-01. As regras estão na [spec](
 | Os prazos ficam na guarda, e a unidade só os limita. O validador recusa na unidade o que encerraria a guarda antes, aceitaria a recusa como sucesso ou repetiria a partida | Conferir só `TimeoutStartSec` | `Restart=`, `SuccessExitStatus=` e `KillMode=` desfariam a garantia sem mudar os prazos |
 | `close_stack`, `release` e `back_to_origin` perguntam à guarda e só aceitam 0 | Ler o marcador no roteiro, ou distinguir cada código | O roteiro repetiria as regras da guarda. Guarda ausente, trava ocupada e código desconhecido também são dúvida |
 | O roteiro nunca reconcilia | Chamar `reconcile` ao repetir o passo | É decisão do operador, com auditoria |
+| Os cortes medidos na CI ficam como estavam (2027-01-02) | Passar sobras da captura para o `up` | Todas as fases comportam mais que o dobro do maior tempo. Numa recuperação lenta, quem desiste primeiro é o healthcheck do banco, e mais tempo na guarda não o muda |
+| Recuperação que não cabe na partida bloqueia, com os dados preservados (decisão do proprietário, 2027-01-02) | Aumentar o limite de 300 s | **Consequência:** o operador reconcilia depois de reiniciar a máquina |
+| O `boot_id` real é provado em cada PR, numa máquina virtual com QEMU e kernel de versões fixas dentro da imagem de teste (aprovado pelo proprietário, 2027-01-02) | Só no ensaio pesado; pular sem KVM; imagem de nuvem baixada | Sem KVM, a emulação prova o mesmo, com limites próprios, e um job a usa sempre: um caminho que só roda quando falta KVM quebraria sem ninguém ver. O sistema convidado sai do mesmo Dockerfile, sem outra fonte a fixar |
 | A instalação troca unidade, scripts, `tmpfiles.d` e roteiro juntos, sem marcador pendente, e não se volta a uma guarda anterior com um | Trocar por partes | A guarda anterior ignora o marcador e repetiria a partida em dúvida |
 
 ## 2027-01-01 — Projeto capturado uma vez nas guardas de partida (Spec 004, 8.5, M1)
