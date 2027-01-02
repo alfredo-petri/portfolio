@@ -4,12 +4,13 @@ import { sitePages } from "../src/content/pages.ts"
 import { parseContent } from "../src/content/schema.ts"
 import { routeForPath } from "../src/rum/contract.ts"
 import { emptyContent } from "../src/test/content.ts"
+import { inventedSeo } from "../src/test/seo.ts"
 import { readTestContent } from "../src/test/test-content.ts"
 import { readMessages } from "./current-plan.ts"
 import { problemsOf } from "./judge.ts"
-import { OTHER } from "./evidence.ts"
-import type { PageState } from "./page-state.ts"
-import { planOf, rumScenarios, RUNS, type Scenario } from "./plan.ts"
+import { OTHER, type PageEvidence } from "./evidence.ts"
+import { EXPECTATIONS, planOf, rumScenarios, RUNS, type Scenario } from "./plan.ts"
+import { HEADING_ONLY } from "./proofs.ts"
 import type {
   AddedScript,
   AskedFile,
@@ -31,15 +32,20 @@ const BASES = {
 const IMAGES = `1.2.3+${"d".repeat(40)}`
 const BUILDS = { static: `1.2.3+${"a".repeat(40)}`, real: IMAGES, test: IMAGES }
 const NOW = new Date("2026-12-29T12:00:00Z")
+/** Each content has its own texts, so that one in the place of another is noticed. */
+const TEXTS = {
+  seo: { real: inventedSeo("site"), test: inventedSeo("test") },
+  messages: readMessages(),
+}
 const plan = planOf(
   {
     real: sitePages(parseContent(emptyContent(), NOW)),
     test: sitePages(readTestContent(NOW)),
   },
-  readMessages()
+  TEXTS
 )
 
-const pageOf = ({ surface, path, theme, expected }: Scenario): PageState => ({
+const pageOf = ({ surface, path, theme, expected }: Scenario): PageEvidence => ({
   url: `${BASES[surface]}${path}`,
   status: 200,
   redirects: 0,
@@ -48,6 +54,7 @@ const pageOf = ({ surface, path, theme, expected }: Scenario): PageState => ({
   description: expected.description,
   canonical: expected.canonical,
   headings: [expected.heading],
+  body: expected.body,
   theme,
   islands: expected.islands.map((name) => ({ name, hydrated: true })),
   contentSource: expected.contentSource,
@@ -274,7 +281,7 @@ describe("samples of RF1 (CA-35)", () => {
     const scenario = plan.rf1[2]
     if (!scenario) throw new Error("no scenario")
     const good = pageOf(scenario)
-    const pages: [string, Partial<PageState>][] = [
+    const pages: [string, Partial<Record<keyof PageEvidence, unknown>>][] = [
       ["a fast error", { status: 404 }],
       ["an unknown status", { status: 0 }],
       ["a redirect", { redirects: 1 }],
@@ -287,6 +294,9 @@ describe("samples of RF1 (CA-35)", () => {
       ["no visible heading", { headings: [] }],
       ["another heading", { headings: ["Something went wrong"] }],
       ["a second heading", { headings: [...good.headings, "Another"] }],
+      ["the same heading twice", { headings: [...good.headings, ...good.headings] }],
+      ["no word of its body", { body: null }],
+      ["another body", { body: OTHER }],
       ["another theme", { theme: "dark" }],
       ["no island", { islands: [] }],
       ["an island that did not start", { islands: [{ name: "ThemeToggle", hydrated: false }] }],
@@ -300,7 +310,7 @@ describe("samples of RF1 (CA-35)", () => {
       ["the build of the static pages", { build: BUILDS.static }],
     ]
     for (const [name, change] of pages) {
-      expect(withRf1({ page: { ...good, ...change } }), name).toHaveLength(1)
+      expect(withRf1({ page: { ...good, ...change } as PageEvidence }), name).toHaveLength(1)
     }
     expect(withRf1({ page: null })).toHaveLength(1)
     expect(withRf1({ finalUrl: `${BASES.real}/other` })).toHaveLength(1)
@@ -313,6 +323,128 @@ describe("samples of RF1 (CA-35)", () => {
     if (!page) throw new Error("no page")
     for (const contentSource of [[], ["test", "test"], ["site"]]) {
       expect(withRf1({ page: { ...page, contentSource } }, index)).toHaveLength(1)
+    }
+  })
+})
+
+describe("proof of what the pages show (CA-35)", () => {
+  it("is never a text as the browser read it, even when it is the right one", () => {
+    const [title, description, heading] = ["A title", "A description", "A heading"]
+    const home = { title, description, heading }
+    const seo = { en: { locale: "en", home }, "pt-BR": { locale: "pt-BR", home } } as const
+    const pages = sitePages(parseContent(emptyContent(), NOW))
+    const own = planOf({ real: pages, test: pages }, { ...TEXTS, seo: { real: seo, test: seo } })
+    // Their types already forbid it, but a file has no types.
+    const asRead = <T extends { readonly page: PageEvidence | null }>(sample: T): T => ({
+      ...sample,
+      page: { ...sample.page, title, description, headings: [heading] },
+    })
+    const samples = { rf1: everyRf1().map(asRead), rf2: everyRf2().map(asRead) }
+    const problems = problemsOf({
+      ...{ plan: own, bases: BASES, builds: BUILDS, rum: everyRum() },
+      ...samples,
+    })
+    const refused = (field: string) => problems.filter((problem) => problem.includes(field)).length
+    const every = samples.rf1.length + samples.rf2.length
+    expect([
+      refused("the title is"),
+      refused("the description is"),
+      refused("headings are"),
+    ]).toEqual([every, every, every])
+  })
+
+  it("has the body of any page but the home, however right its heading is", () => {
+    const home = plan.rf1.find(({ id }) => id === "real home en light")
+    if (!home) throw new Error("no scenario")
+    const about: Scenario = {
+      ...home,
+      id: "real about en light",
+      route: "about",
+      path: "/about",
+      expected: { ...home.expected, canonical: "https://alfredopetri.dev.br/about" },
+    }
+    const runs = Array.from({ length: RUNS }, (_, index) => index + 1)
+    const problems = problemsOf({
+      plan: { rf1: [about], rf2: [about], absences: [] },
+      ...{ bases: BASES, builds: BUILDS },
+      rf1: runs.map((run) => rf1Of(about, run)),
+      rf2: [rf2Of(about)],
+      rum: [],
+    }).filter((problem) => !problem.startsWith("RUM "))
+    // One for each sample, and nothing else is wrong with them. The plan of the home says that it has
+    // nothing else, and is no word for another page.
+    expect(problems.map((problem) => problem.split(": ")[0])).toEqual([
+      ...runs.map((run) => `RF1 real about en light run ${run}`),
+      "RF2 real about en light",
+    ])
+  })
+
+  it("is of the content of its image, unless both have the same text (CA-48)", () => {
+    const pages = sitePages(parseContent(emptyContent(), NOW))
+    const problemsWith = (test: typeof TEXTS.seo.test) => {
+      const own = planOf({ real: pages, test: pages }, { ...TEXTS, seo: { ...TEXTS.seo, test } })
+      // The image with test content shows what the real one has to, in everything else as it should.
+      const shown = new Map(own.rf2.map((scenario) => [scenario.id, scenario.expected]))
+      const rf2 = own.rf2.map((scenario) => {
+        const other = shown.get(scenario.id.replace("test ", "real ")) ?? scenario.expected
+        const { title, description, heading } = other
+        const page = { ...pageOf(scenario), title, description, headings: [heading] }
+        return { ...rf2Of(scenario), page }
+      })
+      return problemsOf({
+        ...{ plan: { ...own, rf1: [] }, bases: BASES, builds: BUILDS },
+        ...{ rf1: [], rf2, rum: [] },
+      }).filter((problem) => !problem.startsWith("RUM "))
+    }
+    const problems = problemsWith(TEXTS.seo.test)
+    expect(problems).toHaveLength(12)
+    expect(problems.every((problem) => problem.startsWith("RF2 test home "))).toBe(true)
+    expect(problemsWith(TEXTS.seo.real)).toEqual([])
+  })
+
+  it("is enough with the body of the plan, and refuses any other one", () => {
+    const pages = {
+      ...sitePages(parseContent(emptyContent(), NOW)),
+      about: { en: "/about", "pt-BR": "/pt-br/sobre" },
+    }
+    const own = planOf({ real: pages, test: pages }, TEXTS, {
+      ...EXPECTATIONS,
+      about: {
+        ...{ heading: "nav.about", islands: ["ThemeToggle"] },
+        texts: () => ({ title: "About title", description: "About description" }),
+        body: (source, locale) => [["paragraph", `Invented ${source} text in ${locale}.`]],
+      },
+    })
+    const about = own.rf2.filter(({ id }) => id.endsWith(" about en light"))
+    const problemsWith = (change: (page: PageEvidence) => object) =>
+      problemsOf({
+        plan: { rf1: [], rf2: about, absences: [] },
+        ...{ bases: BASES, builds: BUILDS },
+        ...{ rf1: [], rum: [] },
+        rf2: about.map((scenario) => {
+          const page = pageOf(scenario)
+          return { ...rf2Of(scenario), page: { ...page, ...change(page) } }
+        }),
+      }).filter((problem) => !problem.startsWith("RUM "))
+    expect(about).toHaveLength(2)
+    expect(problemsWith(() => ({}))).toEqual([])
+    const [real, test] = about.map(({ expected }) => expected.body)
+    // Each image has a content of its own.
+    expect(real).not.toEqual(test)
+    const others: Record<string, (page: PageEvidence) => object> = {
+      absent: () => ({ body: undefined }),
+      "not read": () => ({ body: null }),
+      "another value": () => ({ body: OTHER }),
+      "the word for the home": () => ({ body: HEADING_ONLY }),
+      "the proof of the title": ({ title }) => ({ body: title }),
+      "the body of the other image": ({ contentSource }) => ({
+        body: contentSource.length > 0 ? real : test,
+      }),
+    }
+    for (const [name, change] of Object.entries(others)) {
+      expect(problemsWith(change), name).toEqual(
+        about.map(({ id }) => `RF2 ${id}: the body is not the expected one`)
+      )
     }
   })
 })

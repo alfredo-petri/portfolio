@@ -7,6 +7,7 @@ import { LOCALES, ROUTE_IDS } from "../i18n/routes.ts"
 import { TEST_CONTENT_SENTINEL } from "../content/origin.ts"
 import { INVENTED, readTestContent, TEST_CONTENT, testContentFiles } from "./test-content.ts"
 
+// What a text says is only compared: a failure says its file and place, and never the text (CA-48).
 // The files never change by themselves, so neither does the month that validates them.
 const content = readTestContent(new Date("2026-12-29T12:00:00Z"))
 
@@ -23,7 +24,7 @@ describe("test content (RG8)", () => {
       "projects.json",
       "site.json",
     ])
-    expect(content.projects).toHaveLength(12)
+    expect(content.projects.length).toBe(12)
     expect(missingContent(content)).toEqual([])
     const published = sitePages(content, ROUTE_IDS)
     for (const locale of LOCALES) {
@@ -45,7 +46,7 @@ describe("test content (RG8)", () => {
     expect(new Set(projects.map(({ type }) => type)).size).toBe(5)
     expect(new Set(projects.map(({ featured }) => featured))).toEqual(new Set([true, false]))
     expect(experience.length).toBeGreaterThan(2)
-    expect(experience.filter(({ end }) => end === null)).toHaveLength(1)
+    expect(experience.filter(({ end }) => end === null).length).toBe(1)
   })
 
   it("has the mark of its file in every item and language, so that no part goes unnoticed", () => {
@@ -57,8 +58,9 @@ describe("test content (RG8)", () => {
       site: [...Object.values(site.channels), ...Object.values(site.privacyNotice)],
     })) {
       expect(parts.length, file).toBeGreaterThan(1)
-      for (const part of parts) {
-        expect(JSON.stringify(part), file).toContain(`${TEST_CONTENT_SENTINEL}${file}`)
+      for (const [index, part] of parts.entries()) {
+        const isMarked = JSON.stringify(part).includes(`${TEST_CONTENT_SENTINEL}${file}`)
+        expect(isMarked, `${file}, part ${index + 1}`).toBe(true)
       }
     }
     for (const [file, text] of Object.entries(testContentFiles())) {
@@ -76,13 +78,16 @@ describe("test content (RG8)", () => {
       projects.map(({ text, stack }) => [text, stack]),
     ]).filter((text) => !["linkedin", "github"].includes(text))
     expect(texts.length).toBeGreaterThan(100)
-    for (const text of texts) expect(text).toMatch(INVENTED)
+    for (const [index, text] of texts.entries()) {
+      expect(INVENTED.test(text), `text ${index + 1} of ${texts.length}`).toBe(true)
+    }
     const addresses = textsOf([site.channels, projects.map(({ links }) => links)]).filter((text) =>
       text.includes(":")
     )
     expect(addresses.length).toBeGreaterThan(12)
-    for (const address of addresses) {
-      expect(address).toMatch(/^(?:https:\/\/example\.(?:com|org)\/|mailto:[a-z.]+@example\.com$)/)
+    const reserved = /^(?:https:\/\/example\.(?:com|org)\/|mailto:[a-z.]+@example\.com$)/
+    for (const [index, address] of addresses.entries()) {
+      expect(reserved.test(address), `address ${index + 1} of ${addresses.length}`).toBe(true)
     }
   })
 })

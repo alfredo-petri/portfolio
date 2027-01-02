@@ -162,7 +162,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     const changes: [string, (parts: Record<Surface, MeasurementPart>) => void][] = [
       ["swapped", (parts) => ([parts.real, parts.test] = [parts.test, parts.real])],
       ["one more field", ({ real }) => Object.assign(real, { approved: true })],
-      ["the version of before", ({ real }) => Object.assign(real, { version: 11 })],
+      ["the version of before", ({ real }) => Object.assign(real, { version: 12 })],
       ["no producer", ({ real }) => Object.assign(real, { producer: {} })],
       ["a server elsewhere", ({ real }) => Object.assign(real, { base: "https://example.com" })],
       ["an invalid digest", ({ real }) => Object.assign(real.subject, { webDigest: "latest" })],
@@ -410,9 +410,17 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     }
     const changes: Record<string, (real: Part) => void> = {
       ...Object.fromEntries(
-        ["url", "lang", "title", "description", "canonical", "theme", "build", "status"].map(
-          (name) => [`page ${name}`, page({ [name]: secret })]
-        )
+        [
+          "url",
+          "lang",
+          "title",
+          "description",
+          "canonical",
+          "body",
+          "theme",
+          "build",
+          "status",
+        ].map((name) => [`page ${name}`, page({ [name]: secret })])
       ),
       "page headings": page({ headings: [secret] }),
       "page islands": page({ islands: [{ name: secret, hydrated: true }] }),
@@ -1871,7 +1879,9 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       "apps/web/measure",
       "apps/web/src",
       "apps/web/content",
+      "apps/web/seo",
       "apps/web/test/content",
+      "apps/web/test/seo",
       "scripts",
     ]) {
       cpSync(join(ROOT, path), join(directory, path), { recursive: true })

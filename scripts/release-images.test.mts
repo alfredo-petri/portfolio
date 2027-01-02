@@ -10,12 +10,13 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { join, matchesGlob, resolve } from "node:path"
 import { describe, it } from "node:test"
 
+import { bakeRequest } from "../infra/compose/test/helpers/fixture.mts"
 import { CONTENT_LABEL, TEST_CONTENT_IMAGE } from "../infra/deploy/image-content.mts"
 import { pruneRuntime } from "./packaging-runtime.mts"
-import { escapeRegExp } from "./release-descriptor.mts"
+import { createReleaseDescriptor, escapeRegExp } from "./release-descriptor.mts"
 import { RELEASE_SERVICES } from "./release-manifest.mts"
 
 const ROOT = resolve(import.meta.dirname, "..")
@@ -147,13 +148,26 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
     assert.match(stage("verified").body, /release-descriptor\.mts verify-build/)
     assert.equal(stage("build").from, "verified")
     assert.equal(stage("build-web-test-content").from, "verified")
-    // Without the named context the mount is empty and the build stops: no registry is asked for it.
-    assert.deepEqual(stage("web-test-content"), { from: "scratch", body: "" })
-    const mount =
-      "RUN --mount=type=bind,from=web-test-content,target=/src/apps/web/content \\\n    WEB_CONTENT=test \\\n    "
+    // Without a named context its mount is empty and the build stops: no registry is asked for it.
+    for (const context of ["web-test-content", "web-test-seo"]) {
+      assert.deepEqual(stage(context), { from: "scratch", body: "" })
+    }
+    // Read only, which is what a mount is unless it says otherwise. The hashes of the SEO texts are only
+    // declared so that the web build receives and refuses them: Docker would ignore an unknown one.
+    const mount = [
+      "ARG WEB_SEO_SHA256",
+      "RUN --mount=type=bind,from=web-test-content,target=/src/apps/web/content \\",
+      "    --mount=type=bind,from=web-test-seo,target=/src/apps/web/seo \\",
+      "    WEB_CONTENT=test \\",
+      "    ",
+    ].join("\n")
     // The real one also says which files the checkout has, and refuses any other.
-    const checkout = 'ARG WEB_CONTENT_SHA256\nRUN test -n "$WEB_CONTENT_SHA256"\n'
-    const reference = '    WEB_CONTENT_SHA256="$WEB_CONTENT_SHA256" \\\n'
+    const checkout = ["WEB_CONTENT_SHA256", "WEB_SEO_SHA256"]
+      .map((name) => `ARG ${name}\nRUN test -n "$${name}"\n`)
+      .join("")
+    const reference = ["WEB_CONTENT_SHA256", "WEB_SEO_SHA256"]
+      .map((name) => `    ${name}="$${name}" \\\n`)
+      .join("")
     const whole = stage("build").body
     assert.ok(whole.startsWith(checkout), whole)
     assert.ok(whole.includes(reference), whole)
@@ -173,6 +187,7 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
       "infra/compose/test/helpers/fixture.mts",
     ]) {
       assert.match(read(path), /WEB_CONTENT_SHA256(?:: |=\$\{)checkoutContentSha256\(ROOT\)/, path)
+      assert.match(read(path), /WEB_SEO_SHA256(?:: |=\$\{)checkoutSeoSha256\(ROOT\)/, path)
     }
 
     const packaging =
@@ -195,7 +210,24 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
     assert.match(stage("runtime-web-base").body, /image\.title="portfolio-web"/)
     assert.equal(dockerfile.split(CONTENT_LABEL).length, 2, "only one image has the label")
     // Neither the real build nor the shared layers ever see those files.
-    assert.ok(read(".dockerignore").split(/\r?\n/).includes("apps/web/test/content"))
+    const ignored = read(".dockerignore")
+      .split(/\r?\n/)
+      .filter((line) => line !== "" && !line.startsWith("#"))
+    assert.ok(!ignored.some((line) => line.startsWith("!")))
+    const isIgnored = (path: string) =>
+      path
+        .split("/")
+        .map((_, index, parts) => parts.slice(0, index + 1).join("/"))
+        .some((part) => ignored.some((pattern) => matchesGlob(part, pattern)))
+    for (const [folder, name] of [
+      ["content", "projects"],
+      ["seo", "en"],
+      ["seo", "pt-BR"],
+    ]) {
+      assert.equal(isIgnored(`apps/web/test/${folder}/${name}.json`), true, `test ${name}`)
+      // The build of the site needs its own.
+      assert.equal(isIgnored(`apps/web/${folder}/${name}.json`), false, `site ${name}`)
+    }
     // An unnamed target would be the last one.
     assert.match(
       dockerfile
@@ -203,6 +235,167 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
         .split(/^(?=FROM )/m)
         .at(-1) ?? "",
       /AS runtime-operations\n/
+    )
+  })
+
+  it("gives each image only the files and the hashes that are for it (CA-48)", () => {
+    const descriptor = createReleaseDescriptor({
+      version: "0.4.2",
+      commit: "c".repeat(40),
+      publicOrigin: "https://alfredopetri.dev.br",
+      deploymentEnvironment: "production",
+      createdAt: "2026-12-24T12:00:00Z",
+      migrationsHash: "d".repeat(32),
+      ciRunRef: "github-actions:42:attempt-1",
+    })
+    const release = { descriptor, digest: `sha256:${"e".repeat(64)}` }
+    const HASHES = {
+      WEB_CONTENT_SHA256: "content of the commit",
+      WEB_SEO_SHA256: "SEO of the commit",
+    }
+    const images = {
+      "runtime-web": "a:1",
+      "runtime-operations": "b:1",
+      [TEST_CONTENT_IMAGE]: "c:1",
+    }
+    const request = (files: Parameters<typeof bakeRequest>[2]) =>
+      bakeRequest(images, release, files, () => HASHES)
+    const contexts = (files: Parameters<typeof bakeRequest>[2]) => {
+      const { definition, reads } = request(files)
+      const [web, operations, test] = Object.keys(images).map((name) => definition.target[name])
+      // Never for the images of a release, whatever is asked.
+      assert.deepEqual([web?.contexts, operations?.contexts], [undefined, undefined])
+      return { given: test?.contexts, reads: reads.filter((path) => path !== ROOT) }
+    }
+
+    assert.deepEqual(contexts({ testContent: "/invented/content", testSeo: "/invented/seo" }), {
+      given: { "web-test-content": "/invented/content", "web-test-seo": "/invented/seo" },
+      reads: ["/invented/content", "/invented/seo"],
+    })
+    // One that is missing stays missing, for the build to stop: nothing takes its place.
+    assert.deepEqual(contexts({ testContent: "/invented/content" }), {
+      given: { "web-test-content": "/invented/content" },
+      reads: ["/invented/content"],
+    })
+    assert.deepEqual(contexts({ testSeo: "/invented/seo" }), {
+      given: { "web-test-seo": "/invented/seo" },
+      reads: ["/invented/seo"],
+    })
+    assert.deepEqual(contexts({}), { given: undefined, reads: [] })
+
+    const { target } = request({}).definition
+    for (const [name, tag] of Object.entries(images)) {
+      const { WEB_CONTENT_SHA256, WEB_SEO_SHA256, ...args } = target[name]?.args ?? {}
+      const given = Object.entries({ WEB_CONTENT_SHA256, WEB_SEO_SHA256 }).filter(
+        ([, text]) => text
+      )
+      const expected = name === TEST_CONTENT_IMAGE ? [] : Object.entries(HASHES)
+      assert.deepEqual(given, expected, name)
+      assert.deepEqual(args, {
+        SERVICE_VERSION: descriptor.version,
+        SERVICE_COMMIT_SHA: descriptor.commit,
+        PUBLIC_ORIGIN: descriptor.publicOrigin,
+        DEPLOYMENT_ENVIRONMENT: descriptor.deploymentEnvironment,
+        CREATED_AT: descriptor.createdAt,
+        MIGRATIONS_HASH: descriptor.migrationsHash,
+        CI_RUN_REF: descriptor.ciRunRef,
+        DESCRIPTOR_SHA256: release.digest,
+      })
+      assert.deepEqual([target[name]?.target, target[name]?.tags], [name, [tag]])
+    }
+    // The image with test content does not even need a commit to be read.
+    const unread = () => assert.fail("the commit was read")
+    bakeRequest({ [TEST_CONTENT_IMAGE]: "c:1" }, release, {}, unread)
+
+    // Who builds it for the CI gives both folders.
+    const producer = read("scripts/release-test-image.mts")
+    assert.match(producer, /testContent: join\(ROOT, "apps\/web\/test\/content"\)/)
+    assert.match(producer, /testSeo: join\(ROOT, "apps\/web\/test\/seo"\)/)
+  })
+
+  it("tells what is wrong with a page of an image by its place, never by its body (CA-48)", () => {
+    // What a matcher received is in its message: only a yes or a no, a number or a closed list may go to one.
+    const received = /\b(?:body|html|\w*Body|text)\b/
+    const echoes = (source: string): string[] => {
+      const matchers = [
+        /assert\.(?:match|doesNotMatch|deepEqual|equal|notEqual)\(\s*([^,]+),/g,
+        /expect\(((?:[^()]|\([^()]*\))*)\)\s*\.(?:not\.)?to(?:Contain|Match|Equal|StrictEqual)\(/g,
+        // The third argument is the message, and may not have an answer either.
+        /assert\.equal\([^,\n]+,[^,\n]+,([^\n]*)\)/g,
+        /JSON\.parse\(([^)]*)/g,
+      ]
+      return matchers.flatMap((matcher) =>
+        [...source.matchAll(matcher)].flatMap(([, value = ""]) =>
+          received.test(value) && !/\.(?:status|length|headers)\b/.test(value) ? [value.trim()] : []
+        )
+      )
+    }
+    // The control: each way in which one of these tests did it.
+    for (const wrong of [
+      "assert.match(page.html, /a/)",
+      'assert.match(\n  production.robots?.body.toString("utf8") ?? "",\n  /a/\n)',
+      "assert.deepEqual(other[key]?.body, production[key]?.body, key)",
+      'assert.equal(response.status, 202, response.body.toString("utf8"))',
+      "expect(html).not.toContain(a)",
+      "expect(robotsBody).toBe(a)".replace("toBe", "toEqual"),
+      "expect(await sitemapIndex.text()).toContain(a)",
+      'JSON.parse(production.health?.body.toString("utf8") ?? "")',
+    ]) {
+      assert.equal(echoes(wrong).length > 0, true, wrong)
+    }
+    const integration = read("infra/docker/test/integration/release-images.integration.test.mts")
+    const [, t33 = ""] = integration.split('it("T33: ')
+    for (const [name, source] of [
+      ["T33", t33.split('it("T27: ')[0] ?? ""],
+      ["test image", read("infra/docker/test/test-image/web-test-content.test.mts")],
+      [
+        "E2E stack",
+        read("scripts/release-e2e-stack.mts").split("async verifyContactFlow")[1] ?? "",
+      ],
+      ["E2E T33", read("apps/web/e2e/release-t33.spec.ts")],
+      ["E2E SEO", read("apps/web/e2e/seo.spec.ts")],
+    ] as const) {
+      assert.notEqual(source, "", name)
+      assert.deepEqual(echoes(source), [], name)
+    }
+  })
+
+  it("proves both images by the same functions, each one once (CA-48)", () => {
+    const integration = read("infra/docker/test/integration/release-images.integration.test.mts")
+    const isolated = read("infra/docker/test/test-image/web-test-content.test.mts")
+    for (const source of [integration, isolated]) {
+      for (const call of [
+        ...["saveImage(", "copyBuild(", "imageTextProblems(", "buildProblems("],
+        ...["askDestinations(", "expectedOf(", "waitForWeb("],
+      ]) {
+        assert.equal(source.split(call).length, 2, call)
+      }
+      assert.match(source, /answerProblems\(/)
+      // The known bytes are the ones of the pinned base and of the lockfile, and not a path.
+      const known = "{ base: layerDigests(NODE_IMAGE), candidates: installedPackages(ROOT) }"
+      assert.ok(source.includes(`const originals = ${known}`))
+      // Only the closed reader sees the output that has a page.
+      assert.doesNotMatch(source, /unixRequestScript/)
+    }
+    // What the web wrote before it was ready is not for a log, and neither is the answer of Docker.
+    // Only whether they do: a failure does not write the whole file.
+    const stack = read("scripts/release-e2e-stack.mts")
+    const [, ready = ""] = stack.split("async waitServiceReady(")
+    for (const [name, source] of [
+      ["images", integration.split('it("T27: ')[0]],
+      ["test image", isolated],
+      ["E2E stack", ready.split("stopService(")[0]],
+    ] as const) {
+      assert.ok(source, name)
+      assert.equal(/"logs"|containerLogs/.test(source), false, name)
+    }
+    assert.match(
+      integration,
+      /expectedOf\(\s*readOrigin\(ROOT, "site"\),\s*readOrigin\(ROOT, "test"\)/
+    )
+    assert.match(
+      isolated,
+      /expectedOf\(\s*readOrigin\(ROOT, "test"\),\s*readOrigin\(ROOT, "site"\)/
     )
   })
 

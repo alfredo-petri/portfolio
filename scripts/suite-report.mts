@@ -1,7 +1,9 @@
 // What ran in each job of the CI: reads the output of the runners, checks it against the plan,
 // builds the inventory with structured identities and provenance, and writes the tables for reviewers.
-import { relative } from "node:path"
+import { statSync } from "node:fs"
+import { join, relative } from "node:path"
 
+import { knownProject, knownSource, parseReportJson } from "./suite-playwright-privacy.mts"
 import {
   PLAYWRIGHT_MODES,
   ALLOWED_BROWSERS,
@@ -180,6 +182,25 @@ export const displayIdentity = (identity: {
   groups: readonly string[]
   title: string
 }): string => [...identity.groups, identity.title].join(" > ")
+
+// How a problem names a test of Playwright, or nothing for the other runners. Its titles come from a
+// run over the pages and stay in the inventory; here there are only names of this repository, and
+// the diagnosis of the run says the line of each test.
+export const playwrightPlace = ({
+  file,
+  context,
+}: {
+  file: string
+  context: ExecutionContext
+}): string | undefined => {
+  if (context.runner !== "playwright") {
+    return /^apps\/web\/e2e(?:-content)?\//.test(file) ? knownSource(file) : undefined
+  }
+  const mode = PLAYWRIGHT_MODES.find((item) => item === context.mode) ?? "unknown"
+  const project = knownProject(context.project) === context.project ? context.project : "unknown"
+  const browser = ALLOWED_BROWSERS.find((item) => item === context.browser) ?? "unknown"
+  return `${knownSource(file)} (mode ${mode}, project ${project}, browser ${browser})`
+}
 
 const contextExtrasDefault = (context: ExecutionContext): boolean =>
   context.variant === undefined &&
@@ -672,6 +693,11 @@ const playwrightOccurrenceKey = (occurrence: {
     occurrence.browser,
   ])
 
+// The problems of a Playwright report never repeat a value of it, which may be a text of a page:
+// only names of the lists of this repository.
+const knownMode = (modes: readonly string[], mode: string): string =>
+  modes.find((item) => item === mode) ?? "unknown mode"
+
 const validatePlaywrightEvidence = (
   evidence: readonly PlaywrightEvidenceDocument[] | undefined,
   modes: readonly string[]
@@ -692,13 +718,12 @@ const validatePlaywrightEvidence = (
       problems.push("malformed Playwright evidence entry")
       continue
     }
+    const mode = knownMode(modes, document.mode)
     if (seenModes.has(document.mode)) {
-      problems.push(`duplicate Playwright evidence for mode ${document.mode}`)
+      problems.push(`duplicate Playwright evidence for mode ${mode}`)
     }
     seenModes.add(document.mode)
-    if (!modes.includes(document.mode)) {
-      problems.push(`unexpected Playwright evidence mode ${document.mode}`)
-    }
+    if (!modes.includes(document.mode)) problems.push("unexpected Playwright evidence mode")
     const raw = document.evidence
     if (
       !isObject(raw) ||
@@ -706,11 +731,11 @@ const validatePlaywrightEvidence = (
       raw.mode !== document.mode ||
       !Array.isArray(raw.occurrences)
     ) {
-      problems.push(`malformed Playwright evidence for mode ${document.mode}`)
+      problems.push(`malformed Playwright evidence for mode ${mode}`)
       continue
     }
     if (raw.occurrences.length === 0) {
-      problems.push(`Playwright evidence for mode ${document.mode} has no occurrences`)
+      problems.push(`Playwright evidence for mode ${mode} has no occurrences`)
     }
     const occurrences: PlaywrightOccurrenceEvidence[] = []
     for (const rawOccurrence of raw.occurrences) {
@@ -728,7 +753,7 @@ const validatePlaywrightEvidence = (
         typeof rawOccurrence.browser !== "string" ||
         !ALLOWED_BROWSERS.includes(rawOccurrence.browser as BrowserName)
       ) {
-        problems.push(`malformed Playwright occurrence evidence in mode ${document.mode}`)
+        problems.push(`malformed Playwright occurrence evidence in mode ${mode}`)
         continue
       }
       occurrences.push({
@@ -970,7 +995,7 @@ const playwrightOccurrenceProblems = (
     if (wanted === have) continue
     const item = labels.get(key)
     if (!item) continue
-    const label = `${mode} ${item.project} ${item.file} ${displayIdentity(item)} browser ${item.browser}`
+    const label = `${mode} ${knownProject(item.project)} ${knownSource(item.file)} browser ${item.browser}`
     if (have > wanted) {
       problems.push(
         `${have - wanted > 0 && wanted > 0 ? "duplicate" : "unexpected"} Playwright evidence for ${label}`
@@ -982,6 +1007,18 @@ const playwrightOccurrenceProblems = (
   }
   return problems
 }
+
+// A name that the system refuses, as one that is too long, is not of a file, and its error has it.
+const isFile = (path: string): boolean => {
+  try {
+    return statSync(path).isFile()
+  } catch {
+    return false
+  }
+}
+
+const isSpecFile = (directory: string, file: string): boolean =>
+  /^(?:[\w-]+\/)*[\w.-]+\.spec\.ts$/.test(file) && isFile(join(ROOT, directory, file))
 
 // One document per mode of the release stack. The mode, browser project and effective browser are
 // part of every test identity: production and preview are not the same environment, and a same-name
@@ -1006,7 +1043,7 @@ export const parsePlaywright = (
       document.mode.length === 0 ||
       !modes.includes(document.mode)
     ) {
-      throw new Error(`Playwright unexpected or malformed JSON mode ${String(document.mode)}`)
+      throw new Error("Playwright unexpected or malformed JSON mode")
     }
     if (seenJsonModes.has(document.mode)) {
       throw new Error(`Playwright duplicate JSON for mode ${document.mode}`)
@@ -1032,25 +1069,27 @@ export const parsePlaywright = (
       throw new Error(`Playwright ${mode}: malformed JSON suite`)
     }
     for (const spec of suite.specs) {
+      const line = isObject(spec) && Number.isSafeInteger(spec.line) ? `:${String(spec.line)}` : ""
+      const where = `${knownSource(path)}${line}`
       if (
         !isObject(spec) ||
         typeof spec.title !== "string" ||
         !Array.isArray(spec.tests) ||
         spec.tests.length === 0
       ) {
-        throw new Error(`Playwright ${mode}: malformed JSON spec in ${path}`)
+        throw new Error(`Playwright ${mode}: malformed JSON spec in ${where}`)
       }
       for (const testRaw of spec.tests) {
         if (!isObject(testRaw) || typeof testRaw.projectName !== "string") {
-          throw new Error(`Playwright ${mode}: malformed JSON test in ${path}`)
+          throw new Error(`Playwright ${mode}: malformed JSON test in ${where}`)
         }
         const projectName = testRaw.projectName
-        if (projectName.length === 0) {
-          throw new Error(`Playwright ${mode}: missing project name in ${path}`)
+        if (knownProject(projectName) !== projectName) {
+          throw new Error(`Playwright ${mode}: unknown project name in ${where}`)
         }
-        const where = `${mode} ${projectName} ${path} "${spec.title}"`
-        const browser = playwrightProofBrowser(testRaw.annotations, where)
-        const outcomeStatus = playwrightApprovedStatus(testRaw as PlaywrightTestJson, where)
+        const test = `${mode} ${projectName} ${where}`
+        const browser = playwrightProofBrowser(testRaw.annotations, test)
+        const outcomeStatus = playwrightApprovedStatus(testRaw as PlaywrightTestJson, test)
         const results = testRaw.results as { duration?: unknown }[]
         const duration = Number(results[0]?.duration ?? 0)
         const occurrence: PlaywrightOccurrenceEvidence = {
@@ -1078,7 +1117,7 @@ export const parsePlaywright = (
     }
     for (const child of (suite.suites ?? []) as unknown[]) {
       if (!isObject(child) || typeof child.title !== "string") {
-        throw new Error(`Playwright ${mode}: malformed JSON child suite in ${path}`)
+        throw new Error(`Playwright ${mode}: malformed JSON child suite in ${knownSource(path)}`)
       }
       // A test defined by an imported helper keeps the file of the entry spec suite: nested
       // suites may carry the helper's file in Playwright JSON, but identity stays with the spec
@@ -1090,15 +1129,7 @@ export const parsePlaywright = (
     if (typeof json !== "string" || json.trim().length === 0) {
       throw new Error(`Playwright ${mode}: JSON report is empty`)
     }
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(json) as unknown
-    } catch (error) {
-      throw new Error(
-        `Playwright ${mode}: invalid JSON report: ${error instanceof Error ? error.message : String(error)}`,
-        { cause: error }
-      )
-    }
+    const parsed = parseReportJson(json, mode)
     if (!isObject(parsed) || !Array.isArray(parsed.suites)) {
       throw new Error(`Playwright ${mode}: malformed JSON report`)
     }
@@ -1106,6 +1137,9 @@ export const parsePlaywright = (
     for (const suite of parsed.suites) {
       if (!isObject(suite) || typeof suite.file !== "string" || suite.file.length === 0) {
         throw new Error(`Playwright ${mode}: malformed JSON suite`)
+      }
+      if (!isSpecFile(directory, suite.file)) {
+        throw new Error(`Playwright ${mode}: a suite is not of a spec of its folder`)
       }
       const path = collector.file(`${directory}/${suite.file}`).file
       visit(mode, suite, [], occurrences, path)
@@ -1165,7 +1199,7 @@ const parseContext = (raw: unknown, where: string): ExecutionContext => {
     "workerEnvironment",
   ]
   const extra = Object.keys(raw).filter((key) => !allowed.includes(key))
-  if (extra.length > 0) throw new Error(`${where}: unknown context keys: ${extra.join(", ")}`)
+  if (extra.length > 0) throw new Error(`${where}: unknown context keys`)
   if (raw.runner !== "vitest" && raw.runner !== "node" && raw.runner !== "playwright") {
     throw new Error(`${where}: invalid runner`)
   }
@@ -1182,7 +1216,7 @@ const parseContext = (raw: unknown, where: string): ExecutionContext => {
       throw new Error(`${where}: malformed environment entry`)
     }
     if (!CONTEXT_ENVIRONMENT_ALLOWLIST.has(entry[0])) {
-      throw new Error(`${where}: unlisted environment key ${entry[0]}`)
+      throw new Error(`${where}: unlisted environment key`)
     }
     if (names.has(entry[0])) throw new Error(`${where}: repeated environment key ${entry[0]}`)
     names.add(entry[0])
@@ -1280,7 +1314,7 @@ export const parseInventory = (raw: unknown): Inventory => {
     throw new Error("inventory: unexpected schema or keys")
   }
   if (raw.version !== INVENTORY_VERSION) {
-    throw new Error(`inventory: unsupported version ${String(raw.version)}`)
+    throw new Error("inventory: unsupported version")
   }
   if (typeof raw.repository !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(raw.repository)) {
     throw new Error("inventory: invalid repository")
@@ -1555,7 +1589,11 @@ export const exactInventoryProblems = (certified: Inventory, current: Inventory)
     const found = after.get(key)
     const outcome = expected ?? found
     if (!outcome || expected?.count === found?.count) return []
-    const label = `${outcome.file} "${displayIdentity(outcome)}" (${outcome.status}, ${contextKey(outcome.context)})`
+    const place = playwrightPlace(outcome)
+    const label =
+      place === undefined
+        ? `${outcome.file} "${displayIdentity(outcome)}" (${outcome.status}, ${contextKey(outcome.context)})`
+        : `${place} (${outcome.status})`
     if (!expected) return [`${label} is not in the certified inventory`]
     if (!found) return [`certified case ${label} is missing`]
     return [`${label} ran ${found.count} time(s) instead of the certified ${expected.count}`]
@@ -1616,10 +1654,18 @@ export const planProblems = (
     : skipDeclarations(exceptions as Exceptions)
   const byProject = new Map(projects.map((project) => [project.name, project]))
   const found = new Map<string, UnitReport>()
+  const plannedUnits = jobs.flatMap(({ units }) => units)
+  const plannedKeys = new Set(plannedUnits.map(({ project, part }) => `${project} ${part}`))
+  // The names of a part come from its report: only the ones of the plan are repeated.
+  const partName = ({ project, part }: UnitReport): string => {
+    const key = `${project} ${part}`
+    if (plannedKeys.has(key)) return key
+    return `an unknown part of ${byProject.get(project)?.name ?? "an unknown project"}`
+  }
   for (const { units } of reports) {
     for (const unit of units) {
       if (found.has(`${unit.project} ${unit.part}`)) {
-        problems.push(`${unit.project} ${unit.part} ran more than once`)
+        problems.push(`${partName(unit)} ran more than once`)
       }
       found.set(`${unit.project} ${unit.part}`, unit)
     }
@@ -1630,7 +1676,6 @@ export const planProblems = (
     const key = skipKey(declaration)
     skippedDeclarationsLeft.set(key, (skippedDeclarationsLeft.get(key) ?? 0) + 1)
   }
-  const plannedUnits = jobs.flatMap(({ units }) => units)
   for (const planned of plannedUnits) {
     const key = `${planned.project} ${planned.part}`
     const report = found.get(key)
@@ -1652,7 +1697,7 @@ export const planProblems = (
       report.files.flatMap(({ outcomes }) => outcomes)
     )
   }
-  problems.push(...[...found.keys()].map((key) => `${key} is not in the plan`))
+  problems.push(...[...found.values()].map((unit) => `${partName(unit)} is not in the plan`))
 
   const allOutcomes = [...outcomesByUnit.values()].flat()
   // Each outcome must not appear twice across parts of a sharded project. Variants and slices repeat
@@ -1671,7 +1716,7 @@ export const planProblems = (
       const first = seenShard.get(key)
       if (first && first !== `${planned.project} ${planned.part}`) {
         problems.push(
-          `${planned.project} ${planned.part}: ${displayIdentity(outcome)} ran in two parts`
+          `${planned.project} ${planned.part}: ${playwrightPlace(outcome) ?? displayIdentity(outcome)} ran in two parts`
         )
       } else seenShard.set(key, `${planned.project} ${planned.part}`)
     }
@@ -1798,8 +1843,11 @@ export const planProblems = (
     const matching = declarations.filter((declaration) => skipMatches(declaration, outcome))
     const key = matching.map(skipKey).find((item) => (skippedDeclarationsLeft.get(item) ?? 0) > 0)
     if (key === undefined) {
+      const place = playwrightPlace(outcome)
       problems.push(
-        `${outcome.file} skipped "${displayIdentity(outcome)}" without a declared reason`
+        place === undefined
+          ? `${outcome.file} skipped "${displayIdentity(outcome)}" without a declared reason`
+          : `${place} skipped a test without a declared reason`
       )
     } else {
       skippedDeclarationsLeft.set(key, (skippedDeclarationsLeft.get(key) ?? 1) - 1)
@@ -1808,8 +1856,14 @@ export const planProblems = (
   for (const declaration of declarations) {
     const key = skipKey(declaration)
     if ((skippedDeclarationsLeft.get(key) ?? 0) > 0) {
+      const place = playwrightPlace({
+        file: declaration.file,
+        context: { runner: "node", ...declaration.context } as ExecutionContext,
+      })
       problems.push(
-        `${declaration.file} no longer skips "${displayIdentity(declaration)}": remove it from ${EXCEPTIONS_FILE}`
+        place === undefined
+          ? `${declaration.file} no longer skips "${displayIdentity(declaration)}": remove it from ${EXCEPTIONS_FILE}`
+          : `${place} no longer skips a declared test: remove it from ${EXCEPTIONS_FILE}`
       )
     }
   }
@@ -1839,6 +1893,10 @@ export const unitProblems = (
   const expected = expectedContext ?? unitContext(configured, planned)
   const problems: string[] = []
   const label = `${planned.project} ${planned.part}`
+  const ofPlaywright = configured.runner === "playwright"
+  const fileName = (file: string): string => (ofPlaywright ? knownSource(file) : file)
+  const nameOf = (outcome: Outcome): string =>
+    playwrightPlace(outcome) ?? (ofPlaywright ? "a test" : displayIdentity(outcome))
   if (contextKey(report.context) !== contextKey(expected)) {
     problems.push(
       `${label}: the report context does not match the planned variant, mode, database, project or environment`
@@ -1899,7 +1957,7 @@ export const unitProblems = (
       matches = contextKey(outcome.context) === contextKey(expected)
     }
     if (!matches) {
-      problems.push(`${label}: ${displayIdentity(outcome)} ran in an unexpected context`)
+      problems.push(`${label}: ${nameOf(outcome)} ran in an unexpected context`)
     }
   }
   if (configured.runner === "playwright") {
@@ -1952,23 +2010,27 @@ export const unitProblems = (
       for (const outcome of own?.outcomes ?? []) {
         if (outcome.status !== "skipped" && outcome.status !== "todo") continue
         if (!declarations.some((declaration) => skipMatches(declaration, outcome))) {
+          const what = outcome.status === "todo" ? "has an undeclared todo" : "skipped"
           problems.push(
-            `${label}: ${outcome.file} ${
-              outcome.status === "todo" ? "has an undeclared todo" : "skipped"
-            } "${displayIdentity(outcome)}"`
+            ofPlaywright || playwrightPlace(outcome) !== undefined
+              ? `${label}: ${nameOf(outcome)} ${what}`
+              : `${label}: ${outcome.file} ${what} "${displayIdentity(outcome)}"`
           )
         }
       }
     }
   }
   for (const file of ran.keys()) {
-    if (!planned.files.includes(file)) problems.push(`${label}: ${file} is not of this part`)
+    if (!planned.files.includes(file))
+      problems.push(`${label}: ${fileName(file)} is not of this part`)
   }
   for (const file of report.files) {
-    if (totalFailed(file) > 0) problems.push(`${label}: ${file.file} failed`)
+    if (totalFailed(file) > 0) problems.push(`${label}: ${fileName(file.file)} failed`)
   }
   if (report.exitCode !== 0 && problems.length === 0) {
-    problems.push(`${label}: the runner ended with ${report.exitCode}`)
+    problems.push(
+      `${label}: the runner ended with ${Number.isSafeInteger(report.exitCode) ? report.exitCode : "an unknown code"}`
+    )
   }
   return problems
 }
@@ -2010,13 +2072,51 @@ const cell = (text: string): string => text.replaceAll("|", "\\|").replaceAll(/\
 
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g")
 
+// What the summary says of a part: for Playwright, for a project that is not one of these and, when
+// the plan is given, for what is not of it, only names of this repository.
+const shownUnit = (
+  job: string,
+  unit: UnitReport,
+  plan?: readonly Job[]
+): UnitReport & { job: string } => {
+  const configured = PROJECTS.find(({ name }) => name === unit.project)
+  const planned = (plan ?? []).some(
+    ({ name, units }) =>
+      name === job &&
+      units.some(({ project, part }) => project === unit.project && part === unit.part)
+  )
+  const closed =
+    configured === undefined ||
+    configured.runner === "playwright" ||
+    unit.context.runner === "playwright"
+  if (!closed && (plan === undefined || planned)) return { ...unit, job }
+  const known = {
+    ...unit,
+    project: configured?.name ?? "unknown project",
+    part: /^(?:\d+\/\d+|local)$/.test(unit.part) ? unit.part : "unknown part",
+    job: planned || job === configured?.name || job === configured?.job ? job : "unknown job",
+  }
+  if (!closed) return known
+  return {
+    ...known,
+    files: unit.files.map((file) => ({
+      ...file,
+      file: knownSource(file.file),
+      failures: file.failures.map(() => ({ name: "a test", message: "see its diagnosis" })),
+    })),
+  }
+}
+
 export const renderReport = (
   reports: readonly JobReport[],
-  problems: readonly string[] = []
+  problems: readonly string[] = [],
+  plan?: readonly Job[]
 ): string => {
-  const units = reports.flatMap(({ job, units }) => units.map((unit) => ({ job, unit })))
-  const rows = units.map(({ job, unit }) => {
-    const { project, part, exitCode, files, durationMs } = unit
+  const units = reports.flatMap(({ job, units }) =>
+    units.map((unit) => ({ unit: shownUnit(job, unit, plan) }))
+  )
+  const rows = units.map(({ unit }) => {
+    const { job, project, part, exitCode, files, durationMs } = unit
     const failed = files.reduce((sum, file) => sum + totalFailed(file), 0)
     const tests = files.reduce(
       (sum, file) =>

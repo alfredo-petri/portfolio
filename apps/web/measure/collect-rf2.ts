@@ -15,7 +15,7 @@ import type {
   ExternalScript,
   FileRun,
   InlineScript,
-  Rf2Sample,
+  Rf2Capture,
   ScriptAddress,
   ScriptBytes,
   Unmeasured,
@@ -166,12 +166,12 @@ export const collectRf2 = async (
   islands: readonly string[],
   timeout = START_TIMEOUT_MS,
   signal?: AbortSignal
-): Promise<Rf2Sample> => {
+): Promise<Rf2Capture> => {
   const deadline = deadlineIn(timeout)
   // The last tenth is left to read what there is, so that a page that is not ready can be described.
   const ready = deadlineIn(timeout * 0.9)
   const context = await browser.newContext({ colorScheme: theme, ignoreHTTPSErrors: true })
-  const load = async (): Promise<Rf2Sample> => {
+  const load = async (): Promise<Rf2Capture> => {
     const page = await context.newPage()
     const activity = activityOf()
     const scripts = watchScripts(

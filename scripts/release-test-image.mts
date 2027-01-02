@@ -29,7 +29,11 @@ const buildImage = (descriptorText: string): string => {
   const tag = `${TEST_CONTENT_IMAGE}:${uniqueName("measure")}`
   buildReleaseImages(
     { [TEST_CONTENT_IMAGE]: tag },
-    { testContent: join(ROOT, "apps/web/test/content"), descriptorText }
+    {
+      testContent: join(ROOT, "apps/web/test/content"),
+      testSeo: join(ROOT, "apps/web/test/seo"),
+      descriptorText,
+    }
   )
   const [built] = dockerJson<{ Id: string; Config: { Labels?: Record<string, string> } }[]>([
     "image",

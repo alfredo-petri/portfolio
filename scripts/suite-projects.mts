@@ -215,7 +215,7 @@ const METADATA_PROJECTS: readonly Project[] = [
     runner: "node",
     summary: "Repository scripts: release, packaging, changesets and this division",
     include: ["scripts/*.test.mts"],
-    division: { kind: "shards", total: 1 },
+    division: { kind: "shards", total: 2 },
     concurrency: 1,
     needs: { install: true },
     timeout: 10,

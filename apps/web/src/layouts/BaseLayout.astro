@@ -8,20 +8,32 @@ import SkipLink from "@/components/SkipLink.astro"
 import { pages } from "@/content"
 import { t } from "@/i18n/messages"
 import type { Locale, RouteId } from "@/i18n/routes"
+import { seo } from "@/site/seo-files"
 import { ThemeToggle } from "@/theme/ThemeToggle"
 
 interface Props {
   locale: Locale
   routeId: RouteId
+  /** Of this page, and never the ones of another. */
+  title: string
+  description: string
 }
 
-const { locale, routeId } = Astro.props
+const { locale, routeId, title, description } = Astro.props
+const siteName = seo[locale].home.title
 ---
 
 <html lang={locale} class="h-full antialiased">
   <head>
     <BaseHead />
-    <SeoHead locale={locale} routeId={routeId} equivalents={pages[routeId]} />
+    <SeoHead
+      locale={locale}
+      routeId={routeId}
+      title={title}
+      description={description}
+      siteName={siteName}
+      equivalents={pages[routeId]}
+    />
   </head>
   <body class="bg-background text-foreground flex min-h-full flex-col">
     <SkipLink locale={locale} />
@@ -46,7 +58,7 @@ const { locale, routeId } = Astro.props
       </main>
     </div>
     <footer class="border-border text-muted-foreground border-t">
-      <p class="mx-auto max-w-5xl px-4 py-6 text-sm md:px-6">{t(locale, "metadata.title")}</p>
+      <p class="mx-auto max-w-5xl px-4 py-6 text-sm md:px-6">{siteName}</p>
     </footer>
   </body>
 </html>

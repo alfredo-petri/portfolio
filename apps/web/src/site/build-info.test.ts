@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 
 import { buildVersion, isIndexable, robotsTxt } from "./build-info"
+import { discoveryFile } from "./discovery-files"
 
 const SITE = new URL("https://alfredopetri.dev.br")
 
@@ -21,6 +22,8 @@ describe("build info", () => {
       "User-agent: *\nAllow: /\n\nSitemap: https://alfredopetri.dev.br/sitemap-index.xml\n"
     )
     expect(robotsTxt(SITE, false)).toBe("User-agent: *\nDisallow: /\n")
+    const pages = { home: {}, about: {}, experience: {}, projects: {}, blog: {}, contact: {} }
+    expect(discoveryFile("robots.txt", SITE.origin, pages)).toBe(robotsTxt(SITE, true))
   })
 
   it("keeps Node adapter builds indexable in HTML and uses explicit release metadata", () => {

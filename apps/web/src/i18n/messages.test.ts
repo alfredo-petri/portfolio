@@ -1,5 +1,9 @@
+import { resolve } from "node:path"
+
 import { describe, expect, it } from "vitest"
 
+import { openSeoFiles } from "../site/seo-origin"
+import { readSeo } from "../site/seo-texts"
 import { MESSAGES, t } from "./messages"
 
 const leaves = (value: unknown, prefix = ""): [string, unknown][] =>
@@ -29,7 +33,16 @@ describe("message catalogs", () => {
   })
 
   it("keeps the prototype heading in both languages", () => {
-    expect(t("en", "home.heading")).toBe("Alfredo - Portfolio")
-    expect(t("pt-BR", "home.heading")).toBe("Alfredo - Portfolio")
+    // It is a text of the site, with the ones of its SEO, and each language has its own. A failure only says
+    // which one is wrong: neither what it is nor whether a word of the interface is the same.
+    const seo = readSeo(openSeoFiles(resolve(import.meta.dirname, "../../seo")))
+    for (const locale of ["en", "pt-BR"] as const) {
+      const { heading } = seo[locale].home
+      expect(typeof heading === "string" && heading.trim() !== "", locale).toBe(true)
+      const keys = leaves(MESSAGES[locale]).map(([key]) => key)
+      for (const key of ["home.heading", "metadata.title", "metadata.description"]) {
+        expect(keys.includes(key), `${locale}:${key}`).toBe(false)
+      }
+    }
   })
 })
