@@ -36,5 +36,29 @@
     "title": "Page not found",
     "description": "The page you requested does not exist or has moved.",
     "backHome": "Go to the home page"
+  },
+  "projects": {
+    "card": {
+      "featured": "Featured",
+      "stack": "Technologies",
+      "types": {
+        "web": "Web",
+        "mobile": "Mobile",
+        "api": "API",
+        "library": "Library",
+        "other": "Other"
+      }
+    },
+    "filter": "Technology",
+    "allTechnologies": "All technologies",
+    "count": "Projects shown: {shown} of {total}",
+    "noResults": "No project uses this technology.",
+    "clear": "Show all projects",
+    "onlyInOther": "Projects only in Portuguese: {count}.",
+    "seeOther": "See the Portuguese list",
+    "links": {
+      "live": "Open project",
+      "github": "Source code"
+    }
   }
 }

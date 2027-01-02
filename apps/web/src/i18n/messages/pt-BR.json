@@ -36,5 +36,29 @@
     "title": "Página não encontrada",
     "description": "A página solicitada não existe ou mudou de endereço.",
     "backHome": "Ir para a página inicial"
+  },
+  "projects": {
+    "card": {
+      "featured": "Destaque",
+      "stack": "Tecnologias",
+      "types": {
+        "web": "Web",
+        "mobile": "Mobile",
+        "api": "API",
+        "library": "Biblioteca",
+        "other": "Outro"
+      }
+    },
+    "filter": "Tecnologia",
+    "allTechnologies": "Todas as tecnologias",
+    "count": "Projetos exibidos: {shown} de {total}",
+    "noResults": "Nenhum projeto usa esta tecnologia.",
+    "clear": "Mostrar todos os projetos",
+    "onlyInOther": "Projetos somente em inglês: {count}.",
+    "seeOther": "Ver a lista em inglês",
+    "links": {
+      "live": "Abrir projeto",
+      "github": "Código-fonte"
+    }
   }
 }
