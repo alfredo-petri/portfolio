@@ -347,6 +347,140 @@ test("keeps a short menu and the controls on one line at 1280 px (CA-34)", async
   }
 })
 
+/** Adds up every layout shift of the page, from its start. */
+const watchShifts = (page: Page) =>
+  page.addInitScript(() => {
+    Object.assign(window, { layoutShifts: 0 })
+    new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        const total = Number(Reflect.get(window, "layoutShifts"))
+        Object.assign(window, { layoutShifts: total + Number(Reflect.get(entry, "value")) })
+      }
+    }).observe({ type: "layout-shift", buffered: true })
+  })
+
+/** Lets the page paint again, so that a late change can still count. */
+const layoutShifts = async (page: Page) => {
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 100)))
+  )
+  return page.evaluate(() => Number(Reflect.get(window, "layoutShifts")))
+}
+
+/** The fonts Chromium really used for the text of an element, and whether the page supplied them. */
+const usedFonts = async (page: Page, selector: string) => {
+  const session = await page.context().newCDPSession(page)
+  try {
+    await session.send("DOM.enable")
+    await session.send("CSS.enable")
+    const { root } = await session.send("DOM.getDocument")
+    const { nodeId } = await session.send("DOM.querySelector", { nodeId: root.nodeId, selector })
+    const { fonts } = await session.send("CSS.getPlatformFontsForNode", { nodeId })
+    return fonts.map(({ familyName, isCustomFont }) => `${familyName}${isCustomFont ? "" : "*"}`)
+  } finally {
+    await session.detach()
+  }
+}
+
+const isFont = (url: URL) => url.pathname.endsWith(".woff2")
+
+/** Opens pages whose stylesheet waits for the preloaded font, so the first paint always finds it. */
+const withGeist = async (page: Page, origin: string) => {
+  let fontArrived = Promise.resolve()
+  await page.route(
+    (url) => isShowcaseSheet(url, origin),
+    async (route) => {
+      await fontArrived
+      await route.fallback()
+    }
+  )
+  return async (path: string) => {
+    const response = page.waitForResponse((answer) => isFont(new URL(answer.url())))
+    fontArrived = response.then(async (answer) => {
+      await answer.finished()
+    })
+    await page.goto(path)
+    return response
+  }
+}
+
+test("paints with the Geist of its own origin, without moving the text (RF1)", async ({
+  page,
+  showcase,
+}) => {
+  test.setTimeout(90_000)
+  await watchShifts(page)
+  const open = await withGeist(page, showcase.origin)
+  for (const { route } of PAGES) {
+    const font = await open(route)
+    expect(font.status(), route).toBe(200)
+    expect(font.headers()["content-type"], route).toBe("font/woff2")
+    const url = new URL(font.url())
+    expect(url.origin, route).toBe(showcase.origin)
+    expect(url.pathname, "only the Sans is preloaded").toMatch(/^\/fonts\/geist-latin-/)
+    for (const selector of ["h1", "header nav a", "footer .wrap"]) {
+      const used = await usedFonts(page, selector)
+      expect(used, `${selector} on ${route}`).toEqual([expect.stringMatching(/^Geist[^*]*$/)])
+    }
+    expect(await layoutShifts(page), route).toBe(0)
+  }
+
+  // The reading column has a fixed width, whatever the font.
+  await page.setViewportSize({ width: 1280, height: 800 })
+  for (const locale of LOCALES) {
+    await open(routeOf("about", locale))
+    const { width } = await boxOf(page.locator(".prose"))
+    expect(Math.abs(width - 648), `reading column in ${locale}`).toBeLessThanOrEqual(1)
+  }
+})
+
+test("fits a short menu in Geist on one line at 375 px, on every page (RA5)", async ({
+  page,
+  showcase,
+}) => {
+  test.setTimeout(90_000)
+  await page.setViewportSize({ width: 375, height: 667 })
+  const open = await withGeist(page, showcase.origin)
+  for (const { locale, route } of PAGES) {
+    await open(route)
+    await shortenMenu(page, locale)
+    const links = await page.getByRole("banner").getByRole("navigation").getByRole("link").all()
+    const tops = (await Promise.all(links.map(boxOf))).map(({ y }) => Math.round(y))
+    expect(new Set(tops).size, route).toBe(1)
+  }
+})
+
+test("keeps the text in place when the Geist arrives late (RF1)", async ({ page }) => {
+  await watchShifts(page)
+  let release = () => {}
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await page.route(isFont, async (route) => {
+    await held
+    await route.fallback()
+  })
+  const title = page.getByRole("heading", { level: 1 })
+  try {
+    await page.goto("/", { waitUntil: "domcontentloaded" })
+    await expect
+      .poll(() =>
+        page.evaluate(() => performance.getEntriesByName("first-contentful-paint").length)
+      )
+      .toBe(1)
+    const before = await title.boundingBox()
+    expect(await usedFonts(page, "h1")).toEqual([expect.stringMatching(/\*$/)])
+    const arrived = page.waitForResponse((answer) => isFont(new URL(answer.url())))
+    release()
+    await (await arrived).finished()
+    await page.evaluate(() => document.fonts.ready.then(() => undefined))
+    expect(await layoutShifts(page)).toBe(0)
+    expect(await title.boundingBox()).toEqual(before)
+  } finally {
+    release()
+  }
+})
+
 test("runs each theme control once with Space and with Enter (CA-34)", async ({ page }) => {
   await page.addInitScript(() => {
     const writes: string[] = []

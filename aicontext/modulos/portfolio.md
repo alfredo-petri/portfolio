@@ -51,12 +51,13 @@ Home, Sobre, Experiência, Projetos e Contato saem de `showcase/` só na Vercel,
 - **Idioma:** o chip `EN | PT-BR` segue a [regra do alternador](../internacionalizacao.md#critérios-para-a-web-e-o-cms).
 - **Contato:** a pergunta é a maior voz da página e cada canal é um bloco clicável com o endereço visível. LinkedIn vem primeiro e em destaque, seja qual for a ordem em `content.json`; os demais seguem a ordem do arquivo. O build recusa LinkedIn e GitHub fora de `https://` e e-mail que não seja `mailto:` com um só endereço, sem parâmetros.
 - **Cenas:** [`scenes.mjs`](../../showcase/scenes.mjs) insere no HTML os SVG de `showcase/scenes/`, sem requisição própria. As cores e o recorte ficam no fim de `style.css`. Regras visuais no [design system](../design-system.md#o-que-já-existe).
+- **Fontes:** o build copia para `/fonts/` a Geist Sans e a Geist Mono variáveis, só Latin, dos pacotes Fontsource de `apps/web`, com o hash do conteúdo no nome e a licença OFL ao lado. Sem os pacotes instalados, ele para antes de gravar. Só a Sans é pré-carregada. Os `@font-face` entram no início de `showcase.css` e repetem os de [`fonts.ts`](../../apps/web/src/styles/fonts.ts); um teste reprova se divergirem. O [`vercel-config.ts`](../../apps/web/src/deploy/vercel-config.ts) dá cache de um ano, imutável, só a `/fonts/*.woff2`.
 - Cenas e controles novos existem só nestas páginas. As páginas em Astro ainda estão em andamento e só substituem a vitrine na [troca conjunta](../../specs/005-site-publico.md#entregas-visuais-e-transição).
 - Na Home, entram até 3 projetos com texto no idioma e `featured: true`, na ordem do catálogo, filtrando os dois critérios antes do limite. Sem nenhum elegível, a seção de projetos e seu CTA são omitidos nesse idioma. Em Projetos, aparecem todos os itens com texto no idioma, sem filtro nem limite nesta versão. As dez páginas não têm RUM.
 - A [autorização por item e idioma](../../specs/005-site-publico.md#insumos-para-publicação) vale também para `showcase/content.json`. Nenhum dado privado entra ali, porque o repositório é público.
 - O teste [`scripts/showcase.test.mts`](../../scripts/showcase.test.mts) usa só dados fictícios, da massa em [`showcase-fixture.mts`](../../scripts/showcase-fixture.mts).
 - `pnpm build`, `pnpm dev` e as imagens Docker não usam `showcase/`.
-- Ao publicar as páginas em Astro, remover `showcase/`, o trecho do comando em [`vercel-config.ts`](../../apps/web/src/deploy/vercel-config.ts) (e gerar `vercel.json` de novo), a linha do `.dockerignore`, esta seção e a exceção da spec.
+- Ao publicar as páginas em Astro, remover `showcase/`, o trecho do comando e a regra de cache de `/fonts/` em [`vercel-config.ts`](../../apps/web/src/deploy/vercel-config.ts) (e gerar `vercel.json` de novo), a linha do `.dockerignore`, esta seção e a exceção da spec.
 
 ## Como verificar
 

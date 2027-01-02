@@ -228,7 +228,7 @@ A [validação editorial](#insumos-para-publicação) precede a inclusão no rep
 
 O proprietário autorizou publicar já, só na Vercel, uma versão estática provisória de Home, Sobre, Experiência, Projetos e Contato, com o conteúdo aprovado nos dois idiomas. Ela sai antes do aceite e das medições das páginas definitivas, que continuam obrigatórios para as páginas em Astro.
 
-- **Como sai:** o comando de build da Vercel roda `showcase/build.mjs` depois do Astro e substitui apenas os dez HTML e `sitemap-0.xml`, acrescentando a folha de estilo. Mantém 404, demais arquivos, `robots.txt`, redirecionamentos e os [caminhos registrados](#rotas-e-urls), sem blog. Prévia não é indexada.
+- **Como sai:** o comando de build da Vercel roda `showcase/build.mjs` depois do Astro e substitui apenas os dez HTML e `sitemap-0.xml`, acrescentando a folha de estilo e as fontes da marca. Mantém 404, demais arquivos, `robots.txt`, redirecionamentos e os [caminhos registrados](#rotas-e-urls), sem blog. Prévia não é indexada.
 - **O que não muda:** build do Astro, `apps/web/content/`, imagens Docker, CI e suas medições. Nenhuma evidência destas páginas vale como aceite das definitivas.
 - **Interface:** textos próprios nos dois idiomas, fora dos catálogos do Astro. O tema segue o sistema, inclusive sem JavaScript; até a [entrega visual](#entregas-visuais-e-transição), um `<select>` nativo opcional guarda outra escolha no navegador, na chave `theme`. Projetos não tem filtro nesta versão, e nenhuma das dez páginas tem RUM.
 - **Alcance:** enquanto durar, RG4, RG6, RG7, RP2, RP3, RN5, RN6 e a composição das páginas não se aplicam a esses dez HTML. As demais regras continuam valendo, inclusive privacidade e [autorização editorial por item e idioma](#insumos-para-publicação).

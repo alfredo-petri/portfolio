@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
+import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join, relative, resolve, sep } from "node:path"
 import { describe, it } from "node:test"
@@ -28,6 +30,7 @@ type Token = { kind: "open"; element: Element } | { kind: "close" | "text"; valu
 interface Output {
   files: string[]
   read: (file: string) => string
+  bytes: (file: string) => Buffer
 }
 
 const root = resolve(import.meta.dirname, "..")
@@ -56,9 +59,9 @@ const quietly = <T,>(code: string, run: () => T): T => {
 }
 
 // The URL keeps the untyped .mjs out of the type-check without declaring it here.
-const loadBuild = async (): Promise<BuildShowcase> => {
+const loadBuild = async (from = root): Promise<BuildShowcase> => {
   try {
-    const module = await import(pathToFileURL(join(root, "showcase/build.mjs")).href)
+    const module = await import(pathToFileURL(join(from, "showcase/build.mjs")).href)
     return module.buildShowcase
   } catch {
     throw new Error("build-module-unavailable")
@@ -82,6 +85,7 @@ const withShowcase = async (
       files,
       read: (file) =>
         quietly(`file-missing: ${file}`, () => readFileSync(join(outDir, file), "utf8")),
+      bytes: (file) => quietly(`file-missing: ${file}`, () => readFileSync(join(outDir, file))),
     })
   } finally {
     rmSync(outDir, { recursive: true, force: true })
@@ -805,6 +809,12 @@ describe("provisional static showcase", () => {
       { kind: "email", url: "https://example.com/mail", error: single },
       { kind: "email", url: "mailto:person@example.com?bcc=other@example.com", error: single },
       { kind: "email", url: "mailto:one@example.com,two@example.com", error: single },
+      { kind: "email", url: "mailto:one@example.com%2Ctwo@example.com", error: single },
+      { kind: "email", url: "mailto:one@example.com%2Ctwo", error: single },
+      { kind: "email", url: "mailto:person@example.com%0ABcc:other", error: single },
+      { kind: "email", url: "mailto:person@example.com;other", error: single },
+      { kind: "email", url: "mailto:person@example.com#other", error: single },
+      { kind: "email", url: "mailto:person@example", error: single },
     ]) {
       const data = createContent(SPECIAL)
       data.site.channels.en = [{ kind, url }]
@@ -854,7 +864,11 @@ describe("provisional static showcase", () => {
     ]
     await withShowcase(createContent(SPECIAL), false, ({ read }) => {
       const css = read("showcase.css")
-      check(!/url\(|@import/i.test(css), "stylesheet-loads-file")
+      check(!/@import/i.test(css), "stylesheet-loads-file")
+      check(
+        [...css.matchAll(/url\(([^)]*)\)/gi)].every(([, url]) => /^\/fonts\/[\w.-]+$/.test(url)),
+        "stylesheet-loads-other-file"
+      )
       for (const page of PAGES) {
         const code = codeOf(page)
         const html = read(fileOf(page.route))
@@ -911,6 +925,93 @@ describe("provisional static showcase", () => {
       // The print rule has the same specificity, so it only wins as the last one.
       const displays = [...css.matchAll(/\.alpine-scene \{[^}]*?\bdisplay: (\w+);/g)]
       check(displays.map(([, display]) => display).join() === "block,none", "scene-printed")
+    })
+  })
+
+  it("serves the Geist files of the Astro pages from the site itself", async () => {
+    const web = createRequire(join(root, "apps/web/package.json"))
+    const astro = readFileSync(join(root, "apps/web/src/styles/fonts.ts"), "utf8")
+    const range = /"(U\+[^"]+)"/.exec(astro)?.[1] ?? "no-range"
+    await withShowcase(createContent(SPECIAL), false, ({ files, read, bytes }) => {
+      const css = read("showcase.css")
+      const faces = [...css.matchAll(/@font-face\s*\{([^}]*)\}/g)].map(([, face]) => face)
+      const fonts = ["geist", "geist-mono"].map((name) => {
+        const source = `@fontsource-variable/${name}/files/${name}-latin-wght-normal.woff2`
+        check(astro.includes(`"${source}?url"`), `astro-font: ${name}`)
+        const original = quietly(`font-not-installed: ${name}`, () =>
+          readFileSync(web.resolve(source))
+        )
+        const hash = createHash("sha256").update(original).digest("hex").slice(0, 10)
+        const file = `fonts/${name}-latin-wght-normal.${hash}.woff2`
+        check(files.includes(file) && bytes(file).equals(original), `font-copy: ${name}`)
+        const license = read(`fonts/${name}-LICENSE.txt`)
+        check(/^Copyright .*Geist/.test(license), `copyright: ${name}`)
+        check(license.includes("SIL OPEN FONT LICENSE Version 1.1"), `license: ${name}`)
+        return `/${file}`
+      })
+      check(files.filter((file) => file.endsWith(".woff2")).length === 2, "font-count")
+      check(faces.length === 2, "face-count")
+      // `ch` follows the zero of the font, so the columns would change with it.
+      check(!/\d(?:ch|ex)\b/.test(css), "width-from-font")
+      for (const [index, family] of ["Geist Variable", "Geist Mono Variable"].entries()) {
+        const face = faces[index] ?? ""
+        check(face.includes(`font-family:"${family}"`), `family: ${family}`)
+        check(face.includes(`url(${fonts[index]}) format("woff2-variations")`), `src: ${family}`)
+        for (const rule of ["font-display:optional", "font-weight:100 900", "font-style:normal"]) {
+          check(face.includes(rule) && astro.includes(rule), `${rule}: ${family}`)
+        }
+        check(face.includes(`unicode-range:${range}`), `unicode-range: ${family}`)
+        check(new RegExp(`--font-\\w+: "${family}"`).test(css), `token: ${family}`)
+      }
+      for (const page of PAGES) {
+        const code = codeOf(page)
+        const html = read(fileOf(page.route))
+        const preloads = parse(html).links("preload")
+        check(preloads.length === 1, `preload-count: ${code}`)
+        const preload = preloads[0]?.attributes
+        check(preload?.get("href") === fonts[0], `preload-sans: ${code}`)
+        check(preload?.get("as") === "font", `preload-as: ${code}`)
+        check(preload?.get("type") === "font/woff2", `preload-type: ${code}`)
+        check(preload?.has("crossorigin") === true, `preload-crossorigin: ${code}`)
+        check(html.indexOf('"preload"') < html.indexOf('"stylesheet"'), `preload-late: ${code}`)
+      }
+    })
+  })
+
+  it("stops before writing anything when the fonts are not installed", async () => {
+    const data = createContent(SPECIAL)
+    const copy = mkdtempSync(join(tmpdir(), "portfolio-showcase-root-"))
+    const outDir = join(copy, "out")
+    try {
+      for (const file of ["build.mjs", "render.mjs", "scenes.mjs", "scenes", "style.css"]) {
+        cpSync(join(root, "showcase", file), join(copy, "showcase", file), { recursive: true })
+      }
+      cpSync(join(root, "apps/web/package.json"), join(copy, "apps/web/package.json"))
+      const buildShowcase = await loadBuild(copy)
+      assert.throws(
+        () => buildShowcase(outDir, data, { version: VERSION, preview: true }),
+        /^Error: Showcase font file .*geist-latin-wght-normal\.woff2 is not installed$/
+      )
+      check(!readdirSync(copy).includes("out"), "wrote-without-fonts")
+    } finally {
+      rmSync(copy, { recursive: true, force: true })
+    }
+  })
+
+  it("lets browsers keep only the hashed fonts on Vercel", async () => {
+    const { headers } = JSON.parse(readFileSync(join(root, "vercel.json"), "utf8"))
+    check(Array.isArray(headers) && headers.length === 1, "vercel-headers")
+    const [{ source, headers: values }] = headers
+    assert.deepEqual(values, [
+      { key: "Cache-Control", value: "public, max-age=31536000, immutable" },
+    ])
+    await withShowcase(createContent(SPECIAL), false, ({ files }) => {
+      const kept = files.filter((file) => new RegExp(`^${source}$`).test(`/${file}`))
+      check(kept.length === 2, "cached-count")
+      check(
+        kept.every((file) => /\.[\da-f]{10}\.woff2$/.test(file)),
+        "cached-without-hash"
+      )
     })
   })
 
