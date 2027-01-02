@@ -1,7 +1,7 @@
 // The start and the reload of portfolio.service use what was checked (CA-40, T41), even when the host
 // changes in the middle.
 import assert from "node:assert/strict"
-import { readFileSync, rmSync, writeFileSync } from "node:fs"
+import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, it } from "node:test"
 
@@ -39,10 +39,9 @@ describe(
         const up = calls.split("\n").filter((line) => line.includes(" up "))
         assert.equal(up.length, 1)
         assert.ok(
-          up[0]?.endsWith(
-            ` up -d --pull never --remove-orphans --wait ${PRODUCT_SERVICES.join(" ")}`
-          )
+          up[0]?.endsWith(` up -d --pull never --remove-orphans ${PRODUCT_SERVICES.join(" ")}`)
         )
+        assert.deepEqual(readdirSync(host.state), [], "a start that was confirmed leaves no record")
         // Neither in an argument, which any user of the machine can read, nor in the journal.
         assert.doesNotMatch(calls + stderr, /SENTINEL|fixture-/)
       })

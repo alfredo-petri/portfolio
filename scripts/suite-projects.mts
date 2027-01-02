@@ -134,7 +134,7 @@ const DATABASE = ["{apps,packages}/**/*.int.test.ts"]
 export const POSTGRES_IMAGE =
   "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
 export const RUNBOOK_FILE = "packages/operations/src/runbook.int.test.ts"
-export const RUNBOOK_PARTS = 3
+export const RUNBOOK_PARTS = 12
 export const runbookProject: Project = {
   name: "runbook",
   runner: "vitest",
@@ -153,13 +153,14 @@ export const runbookProject: Project = {
       file: RUNBOOK_FILE,
       groups: ["mistakes in the restoration runbook (Spec 004, 8.2)"],
       title: "knows every function that each scenario runs",
-      parts: ["1/3"],
+      parts: [`1/${RUNBOOK_PARTS}`],
       reason:
         "The function-reach trace runs once, in part 1; the other parts report it as skipped by design",
     },
   ],
   needs: { install: true },
-  timeout: 12,
+  // Provisional: an estimate until the CI measures these parts, and again when the runbook changes.
+  timeout: 75,
 }
 
 const usesDom = (source: string): boolean =>
@@ -220,7 +221,7 @@ const METADATA_PROJECTS: readonly Project[] = [
     runner: "node",
     summary: "Compose, systemd, firewall, Nginx and slot rules, with fakes and models",
     include: ["infra/*/test/unit/*.test.mts"],
-    division: { kind: "shards", total: 2 },
+    division: { kind: "shards", total: 3 },
     concurrency: 1,
     needs: { install: true },
     timeout: 10,

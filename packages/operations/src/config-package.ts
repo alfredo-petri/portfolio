@@ -3,7 +3,12 @@ import { lstatSync, readFileSync } from "node:fs"
 
 import { encryptAge } from "./crypto.ts"
 import { keyRefSchema } from "./formats.ts"
-import { assertNoSigningPrivateKey, canonicalSigningPublicKey } from "./private-key-guard.ts"
+import {
+  assertNoSigningPrivateKey,
+  canonicalSigningPublicKey,
+  CONFIG_PAYLOAD_TOO_LARGE,
+  MAX_CONFIG_PAYLOAD_BYTES,
+} from "./private-key-guard.ts"
 import { isObjectConflictError, isObjectNotFoundError, type S3ObjectStorage } from "./s3.ts"
 import { configPayloadSchema, type ConfigPayload } from "./restoration-config.ts"
 
@@ -48,6 +53,8 @@ export const readConfigPayloadFile = (
       `config payload file is not owned by the container user (expected UID ${expectedUid})`
     )
   }
+  // Indentation may double the size of the file, never more than this.
+  if (stat.size > 4 * MAX_CONFIG_PAYLOAD_BYTES) throw new Error(CONFIG_PAYLOAD_TOO_LARGE)
   let text: string
   try {
     text = readFileSync(path, "utf8")

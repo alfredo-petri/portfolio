@@ -67,11 +67,13 @@ describe("systemd-tmpfiles.d portfolio directories and ACLs (T02/T07/T44)", () =
     assert.ok(tmpfilesSourceErrors(loose).some((error) => /erasures/.test(error)))
   })
 
-  it("keeps the restorations and the isolated origins private", () => {
+  it("keeps the restorations, the isolated origins and the record of a start private", () => {
     for (const [name, loose] of [
       ["restoration", "0755 root root"],
       ["restoration", "0700 10005 10005"],
       ["origins", "0755 root root"],
+      ["start-guard", "0755 root root"],
+      ["start-guard", "0700 10005 10005"],
     ] as const) {
       const line = `d /var/lib/portfolio/${name} 0700 root root -`
       assert.ok(source.includes(`${line}\n`), line)
@@ -82,6 +84,60 @@ describe("systemd-tmpfiles.d portfolio directories and ACLs (T02/T07/T44)", () =
       ]) {
         assert.ok(tmpfilesSourceErrors(mutated).some((error) => error.includes(line)))
       }
+    }
+  })
+
+  it("has no line that cleans or makes again the record of a start, or what it is in", () => {
+    const path = "/var/lib/portfolio/start-guard"
+    for (const line of [
+      ...["D", "D!", "R", "R!", "r", "e", "q", "v", "L+", "C+", "f+", "x", "z", "Z", "a+"].map(
+        (type) => `${type} ${path} 0700 root root -`
+      ),
+      ...["d!", "d=", "d$"].map((type) => `${type} ${path} 0700 root root -`),
+      `d ${path} 0700 root root 30d`,
+      `d ${path} 0700 root root 0`,
+      `d ${path} 0755 root root -`,
+      `d ${path} 0700 10005 10005 -`,
+      `  R   ${path}`,
+      `R\t${path}`,
+      `R ${path}/`,
+      `R ${path}/attempt.json`,
+      `r ${path}/*`,
+      `d ${path}/work 0700 root root 1d`,
+      "d /var/lib/portfolio 0777 root root -",
+      "d /var/lib/portfolio 0755 10005 root -",
+      "d /var/lib/portfolio 0755 root 10005 -",
+      "d /var/lib/portfolio",
+      "d /var/lib/portfolio/ 0775 root root -",
+      "d /var/lib 0777 root root -",
+      "d / 0755 www-data root -",
+      "R /var/lib/portfolio",
+      "D /var/lib/portfolio 0755 root root -",
+      "d /var/lib/portfolio 0755 root root 10d",
+      "e /var/lib - - - 10d",
+      "R /var",
+      "D /",
+      "R /var/lib/portfolio/start-*",
+      "R /var/lib/port[f]olio",
+      "R /var/*/portfolio",
+      "R /var//lib/./portfolio/origins/../start-guard",
+      "R %S/portfolio/start-guard",
+      `R "${path}"`,
+      "R /var/lib/portfolio/start\\x2dguard",
+    ]) {
+      const errors = tmpfilesSourceErrors(`${source}${line}\n`)
+      assert.equal(errors.length, 1, line)
+      assert.match(errors[0] ?? "", /must not clean or change \/var\/lib\/portfolio\/start-guard/)
+      assert.equal(tmpfilesSourceErrors(`${line}\n${source}`).length, 1, `${line} first`)
+    }
+    for (const line of [
+      `# R ${path}`,
+      "d /var/lib 0755 root root -",
+      "d /var/lib/portfolio/start-guardian 0700 root root 1d",
+      "R /var/lib/portfolio/start",
+      "r /run/portfolio/*.tmp",
+    ]) {
+      assert.deepEqual(tmpfilesSourceErrors(`${source}${line}\n`), [], line)
     }
   })
 

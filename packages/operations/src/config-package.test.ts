@@ -1,4 +1,4 @@
-import { createPrivateKey } from "node:crypto"
+import { createHash, createPrivateKey } from "node:crypto"
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -11,6 +11,7 @@ import {
   uploadConfigPackage,
 } from "./config-package.ts"
 import { generateEd25519KeyPair } from "./crypto.ts"
+import { assertNoSigningPrivateKey, MAX_CONFIG_PAYLOAD_BYTES } from "./private-key-guard.ts"
 
 const roots: string[] = []
 afterEach(() => {
@@ -193,4 +194,28 @@ describe("config package rejects every private key encoding across the payload",
     expect(result).toMatchObject({ version: 4, status: "created" })
     expect(fake.puts()).toBe(1)
   })
+})
+
+describe("config payload inspection of large ordinary secrets", () => {
+  // The cost of the inspection depends on the bytes, not only on their size. These streams fit
+  // the payload limit and are ordinary random content; on the way they opened many decodings and
+  // reached the old depth and window limits.
+  const stream = (seed: string, size: number): Buffer =>
+    Buffer.concat(
+      Array.from({ length: Math.ceil(size / 32) }, (_value, index) =>
+        createHash("sha256").update(`${seed}:${index}`).digest()
+      )
+    ).subarray(0, size)
+  it.each(["59", "56", "110", "137", "188"])(
+    "accepts a 36 kB base64 secret of stream %s",
+    { timeout: 120_000 },
+    (seed) => {
+      const value = stream(seed, 36_000).toString("base64")
+      const payload = { version: 5, secrets: { VALUE: value }, signingPublicKeys: {} }
+      expect(Buffer.byteLength(JSON.stringify(payload))).toBeLessThanOrEqual(
+        MAX_CONFIG_PAYLOAD_BYTES
+      )
+      expect(() => assertNoSigningPrivateKey(payload)).not.toThrow()
+    }
+  )
 })

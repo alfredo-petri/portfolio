@@ -25,7 +25,9 @@ const units = REQUIRED_UNITS.map((name): [string, string] => [
 const required = [
   ...REQUIRED_UNITS.map((name) => `/etc/systemd/system/${name}`),
   "/etc/tmpfiles.d/portfolio.conf",
-  // Called by release-images.sh, which looks for it beside itself.
+  // Called by release-images.sh, which looks for them beside itself.
+  "/opt/portfolio/infra/compose/start-guard.py",
+  "/opt/portfolio/infra/compose/frozen-config.py",
   "/opt/portfolio/infra/compose/postgres-volume.sh",
   ...new Set(
     [productionSource(), ...units.map(([, text]) => text)]
@@ -53,21 +55,125 @@ const inventoryErrors = (entries: Entry[]): string[] => {
 }
 
 describe("preparation of the images in the infrastructure guide (CA-40)", () => {
-  it("checks the same Compose command and services as portfolio.service", () => {
-    const section = /^### Imagens antes de iniciar.*?(?=^### )/ms.exec(GUIDE)?.[0] ?? ""
-    const joined = section.replace(/\\\n\s*/g, "")
-    assert.ok(joined.includes(`services="${PRODUCT_SERVICES.join(" ")}"`))
-    const stack = units.find(([name]) => name === "portfolio.service")?.[1] ?? ""
-    const [, check = ""] = /^ExecStart=\/bin\/(sh \S*release-images\.sh .*)$/m.exec(stack) ?? []
+  const section = /^### Imagens antes de iniciar.*?(?=^### )/ms.exec(GUIDE)?.[0] ?? ""
+  const examples = [...section.matchAll(/```sh\n([^]*?)```/g)]
+    .map(([, code = ""]) => code.replace(/\\\n\s*/g, ""))
+    .join("\n")
+  const stack = units.find(([name]) => name === "portfolio.service")?.[1] ?? ""
+  const starts = [
+    ...stack.matchAll(/^Exec(Start|Reload)=\/bin\/(sh \S*release-images\.sh up .*)$/gm),
+  ]
+  const manualCompose = (command: string) =>
     // The unit has the second file in its environment, and the operator gives it to Compose.
-    const byHand = check
-      .replace("release-images.sh up ", "release-images.sh check ")
-      .replace("/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT}", "docker --context default")
+    command
+      .replace(
+        "/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT}",
+        'docker --context "$context"'
+      )
       .replace(" -f ", " --env-file /etc/portfolio/signoz.env -f ")
-      .replace(PRODUCT_SERVICES.join(" "), "$services")
-    assert.ok(byHand.startsWith("sh /opt/"), check)
-    assert.ok(joined.includes(byHand), byHand)
-    assert.ok(joined.indexOf("compose pull $services") < joined.indexOf(byHand))
+
+  it("checks the same Compose command and services as portfolio.service", () => {
+    assert.deepEqual(
+      starts.map(([, entry]) => entry),
+      ["Start", "Reload"]
+    )
+    assert.equal(starts[0]?.[2], starts[1]?.[2])
+    assert.doesNotMatch(stack, /^Exec.*\brelease-images\.sh[ \t]+prepare\b/m)
+    assert.equal([...examples.matchAll(/^ *context=default$/gm)].length, 1)
+    const [beforeCommands = ""] = section.split(/^ *```sh$/m)
+    assert.match(beforeCommands, /não está liberada para uso em produção antes do M2/)
+    assert.match(beforeCommands, /`pronto` confirma apenas o preparo das imagens/)
+    assert.match(examples, new RegExp(`^\\s*services="${PRODUCT_SERVICES.join(" ")}"\\s*$`, "m"))
+    const byHand = manualCompose(starts[0]?.[2] ?? "")
+      .replace("release-images.sh up ", "release-images.sh prepare ")
+      .replace(` -- ${PRODUCT_SERVICES.join(" ")}`, " -- $services")
+    assert.equal([...examples.matchAll(/\brelease-images\.sh[ \t]+prepare\b/g)].length, 1)
+    const preparations = [...examples.matchAll(/^ *(\S.*release-images\.sh prepare .+)$/gm)].map(
+      ([, command = ""]) => command.split(/\s+&&\s+/)[0]
+    )
+    assert.deepEqual(preparations, [byHand])
+    assert.doesNotMatch(examples, /(?:^|\s)pull(?:\s|$)/m, "no separate pull in the examples")
+  })
+
+  it("keeps the Compose function that the first installation uses to start just postgres", () => {
+    const command = starts[0]?.[2]?.split("release-images.sh up ")[1]?.split(" -- ")[0]
+    assert.ok(command, "the product unit supplies the Compose command")
+    const [, body] = /^ *compose\(\) \{\n *([^\n]+)\n *\}$/m.exec(examples) ?? []
+    assert.equal(body, `${manualCompose(command)} "$@"`)
+
+    const [, notice = "", bootstrap] =
+      /^\*\*Primeira instalação\.\*\*([^\n]*)\n\n```sh\n([^]*?)```/m.exec(GUIDE) ?? []
+    assert.match(notice, /bloqueada em produção até o M2/)
+    assert.match(notice, /`pronto` não autoriza criar o volume, subir o banco nem ativar a unidade/)
+    assert.ok(bootstrap, "the guide has a separate first-installation example")
+    assert.deepEqual(bootstrap.trim().split("\n"), [
+      'docker --context "$context" volume create portfolio_postgres-data',
+      "compose up --detach --wait postgres",
+    ])
+  })
+})
+
+describe("a start that waits for the operator, in the infrastructure guide (B2)", () => {
+  const section = /^### Partida sem confirmação \(B2\).*?(?=^### )/ms.exec(GUIDE)?.[0] ?? ""
+  const guard = "/usr/bin/python3 -I -B /opt/portfolio/infra/compose/start-guard.py"
+  const part = (title: string): string =>
+    new RegExp(`^#### ${title}\n.*?(?=^#{3,4} |(?![^]))`, "ms").exec(section)?.[0] ?? ""
+  const shell = [...section.matchAll(/```sh\n([^]*?)```/g)].map(([, code = ""]) => code).join("")
+
+  it("says that none of it is in production", () => {
+    assert.match(section, /nada disto está instalado nem ativo em host/i)
+    assert.match(section, /evidência da CI pendente/)
+  })
+
+  it("uses only the two commands of the guard, and never removes its record by hand", () => {
+    const calls = [...section.matchAll(/start-guard\.py (\w+)/g)].map(([, verb]) => verb)
+    assert.deepEqual([...new Set(calls)].sort(), ["reconcile", "status"])
+    assert.ok(shell.includes(`${guard} status\n`))
+    assert.ok(shell.includes(`${guard} reconcile <attempt>\n`))
+    assert.doesNotMatch(shell, /\b(?:rm|mv|truncate|restart)\b|start-guard\//)
+    assert.match(section, /Nunca apague[^.]*à mão/)
+  })
+
+  it("tells what to do in each stage and with each answer that the guard has", () => {
+    const source = readFileSync(join(ROOT, "infra/compose/start-guard.py"), "utf8")
+    const rows = (title: string) =>
+      [...part(title).matchAll(/^\| `(\w+)` \|/gm)].map(([, name = ""]) => name)
+    const stages = /^STAGES = [({]([^)}]*)[)}]/m.exec(source)?.[1]?.match(/\w+/g) ?? []
+    assert.ok(stages.length === 5, "the stages of the guard")
+    assert.deepEqual(rows("O que fazer em cada etapa").sort(), [...stages].sort())
+    assert.deepEqual(rows("O que a consulta responde"), ["0", "76", "75", "1"])
+  })
+
+  it("installs the unit, the scripts, tmpfiles.d and the runbook together, without a record", () => {
+    const text = part("Instalar ou trocar a guarda")
+    const files = [...text.matchAll(/`(\/[^`]+|~\/[^`]+)`/g)].map(([, file]) => file)
+    for (const file of [
+      ...["release-images.sh", "start-guard.py", "frozen-config.py", "postgres-volume.sh"].map(
+        (name) => `/opt/portfolio/infra/compose/${name}`
+      ),
+      ...["/etc/systemd/system/portfolio.service", "/etc/tmpfiles.d/portfolio.conf"],
+      "~/portfolio-restore.sh",
+    ]) {
+      assert.ok(files.includes(file), file)
+    }
+    assert.match(text, /não está liberada para produção/)
+    assert.match(text, /sem restauração em andamento/)
+    assert.match(text, /É proibido voltar a uma guarda anterior com marcador pendente/)
+    const order = [
+      ...[`${guard} status`, "systemd-tmpfiles --create /etc/tmpfiles.d/portfolio.conf"],
+      "systemctl daemon-reload",
+    ].map((command) => text.indexOf(command))
+    assert.ok(
+      order.every((at, index) => at > (order[index - 1] ?? 0)),
+      order.join()
+    )
+    assert.doesNotMatch(text, /systemctl (?:start|reload|restart|enable)\b/)
+  })
+
+  it("stops by hand the eight services that a failed start left, and looks again after the boot", () => {
+    const text = part("Parada manual")
+    assert.ok(text.includes(`compose stop ${PRODUCT_SERVICES.join(" ")}\n`))
+    assert.match(text, /depois do novo boot/)
   })
 })
 

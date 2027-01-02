@@ -67,8 +67,13 @@ export class SystemdMachine {
     const result = spawnSync(
       "docker",
       ["--context", dockerContext(), "exec", "--interactive", this.name, "sh", "-eu"],
-      { encoding: "utf8", env: cleanEnv(), input: script, timeout: 300_000 }
+      {
+        ...{ encoding: "utf8", env: cleanEnv(), input: script, timeout: 300_000 },
+        maxBuffer: 64 * 1024 * 1024,
+      }
     )
+    // Without a status, something here ended the command, and its answer may be only a part.
+    if (result.error) throw result.error
     if (!allowFailure && result.status !== 0) {
       const journal = this.run("journalctl --no-pager --lines 40", true).stdout
       throw new Error(`${script}\n${result.stdout}\n${result.stderr}\n${journal}`)

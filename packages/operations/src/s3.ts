@@ -29,6 +29,8 @@ export type S3ObjectStorage = {
   // Listing with the creation time of each object, which survives the object itself: lifecycle may
   // remove it between the listing and the next request.
   listObjects?(prefix: string): Promise<S3ListedObject[]>
+  // Clock of the storage at its last listing. The creation times of the objects come from it too.
+  listedAt?(): Date | null
   // Creation time of the stored object (S3 Last-Modified), used to measure prefix lock expiry from
   // the actual copy creation instead of the original snapshot date.
   objectModifiedAt?(key: string): Promise<Date>
@@ -139,6 +141,23 @@ export const isTransientObjectStorageError = (error: unknown): boolean => {
     if (cause !== undefined && cause !== error && isTransientObjectStorageError(cause)) return true
   }
   return false
+}
+
+export const DEFAULT_RETRY = { attempts: 3, delayMs: 100 } as const
+
+// Repeats an idempotent request while the failure is transient; the last failure is thrown as is.
+export const retryTransient = async <T>(
+  operation: () => Promise<T>,
+  { attempts, delayMs }: { attempts: number; delayMs: number } = DEFAULT_RETRY
+): Promise<T> => {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await operation()
+    } catch (error) {
+      if (!isTransientObjectStorageError(error) || attempt >= attempts) throw error
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs * attempt))
+    }
+  }
 }
 
 const parseErrorCode = (body: Uint8Array): string | undefined => {
@@ -259,6 +278,7 @@ export const sendSignedS3Request = async (
 export class S3Storage implements S3ObjectStorage {
   private readonly options: S3StorageOptions
   private readonly base: ReturnType<typeof validateBase>
+  private lastListing: Date | null = null
 
   constructor(options: S3StorageOptions) {
     this.options = options
@@ -327,6 +347,10 @@ export class S3Storage implements S3ObjectStorage {
     return metadata
   }
 
+  listedAt(): Date | null {
+    return this.lastListing
+  }
+
   async listKeys(prefix: string): Promise<string[]> {
     return (await this.listObjects(prefix)).map(({ key }) => key)
   }
@@ -342,6 +366,8 @@ export class S3Storage implements S3ObjectStorage {
         path: `/${this.base.bucket}`,
         query,
       })
+      const listedAt = new Date(response.headers.get("date") ?? Number.NaN)
+      this.lastListing = Number.isNaN(listedAt.getTime()) ? null : listedAt
       const text = new TextDecoder().decode(response.body)
       for (const [, content = ""] of text.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
         const key = /<Key>([\s\S]*?)<\/Key>/.exec(content)?.[1]

@@ -109,6 +109,8 @@ describe("local erasure destination", () => {
     expect(await destination.list!()).toEqual(
       [key, "b-envelope-only", "c-renamed-envelope", "d-empty", "e-file"].sort()
     )
+    // Never a batch, but never silent either.
+    expect(await destination.residues!()).toEqual(["a-ciphertext-residue"])
     for (const name of ["b-envelope-only", "c-renamed-envelope", "d-empty", "e-file"]) {
       await expect(destination.read(name), name).rejects.toThrow()
     }
