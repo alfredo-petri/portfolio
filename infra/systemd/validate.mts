@@ -108,6 +108,16 @@ const PRODUCT_START = [
   "-f /opt/portfolio/infra/compose/compose.production.yml --",
   ...PRODUCT_SERVICES,
 ].join(" ")
+// The guard of a start ends inside the first limit, and tells by its record what did not (Spec 004, 8.5, B2).
+const START_LIMITS = { TimeoutStartSec: "300", TimeoutStopSec: "90" }
+const START_RECORD = "/var/lib/portfolio/start-guard"
+// Any of these would end the guard sooner, leave its clients alive, take its refusal for a start or start
+// again without the operator.
+const NOT_FOR_START = [
+  ...["TimeoutSec", "TimeoutAbortSec", "TimeoutStartFailureMode", "TimeoutStopFailureMode"],
+  ...["RuntimeMaxSec", "KillMode", "KillSignal", "SendSIGKILL", "Restart"],
+  ...["RestartForceExitStatus", "SuccessExitStatus"],
+]
 const EVALUATOR = `/usr/bin/python3 ${EVALUATOR_SCRIPT}`
 
 export const REQUIRED_UNITS = [
@@ -182,8 +192,28 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
     if (!values(stack, "[Install]", "WantedBy").includes("multi-user.target")) {
       add("portfolio.service must be enabled at boot (WantedBy=multi-user.target)")
     }
-    if (!values(stack, "[Service]", "ExecStop").join(" ").includes(" down")) {
+    const stop = values(stack, "[Service]", "ExecStop").join(" ")
+    if (!stop.includes(" down")) {
       add("portfolio.service must stop the stack on stop")
+    }
+    if (
+      /start-guard|release-images/.test(stop) ||
+      values(stack, "[Service]", "ExecStopPost").length > 0
+    ) {
+      add("portfolio.service must stop the stack without the guard, which may refuse")
+    }
+    for (const [key, limit] of Object.entries(START_LIMITS)) {
+      if (values(stack, "[Service]", key).join("\n") !== limit) {
+        add(`portfolio.service must keep ${key}=${limit}`)
+      }
+    }
+    for (const key of NOT_FOR_START) {
+      if (values(stack, "[Service]", key).length > 0) {
+        add(`portfolio.service must not set ${key}: the guard has its own limits and its record`)
+      }
+    }
+    if (!hasAllTokens(values(stack, "[Unit]", "RequiresMountsFor"), [START_RECORD])) {
+      add(`portfolio.service must need the mount of ${START_RECORD}`)
     }
     if (
       !values(stack, "[Service]", "EnvironmentFile").some((path) => path.includes("portfolio.env"))

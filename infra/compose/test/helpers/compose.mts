@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
@@ -71,19 +71,40 @@ export type ComposeNetwork = {
   labels?: Record<string, string>
 }
 
+// A configuration of the client with nothing of the user but the place of the plugins, where Compose may
+// be. Docker looks in the usual places too, takes an empty DOCKER_CONFIG for none, and a relative one from
+// the folder of the caller, which is not the one of the client here.
+export const writeClientConfig = (directory: string): void => {
+  const own = resolve(process.env.DOCKER_CONFIG || join(process.env.HOME ?? "", ".docker"))
+  mkdirSync(directory)
+  writeFileSync(
+    join(directory, "config.json"),
+    JSON.stringify({ cliPluginsExtraDirs: [join(own, "cli-plugins")] })
+  )
+}
+
+// The client gets nothing of the shell or of the user, no .env, and has no daemon to ask. A caller only
+// chooses the values of the project.
 const runConfig = (
-  files: readonly string[],
-  env: Record<string, string>,
-  options: readonly string[] = []
+  directory: string,
+  args: readonly string[],
+  env: Record<string, string> = {}
 ): RenderedCompose => {
-  const args = ["compose", "--project-name", "portfolio-compose-test", "--profile", "*"]
-  for (const file of files) args.push("-f", file)
-  args.push("config", "--format", "json", ...options)
-  const clean = { ...process.env, ...FIXTURE_ENV, ...env }
-  delete clean.DOCKER_HOST
-  const result = spawnSync("docker", args, {
+  const config = join(directory, "docker")
+  const envFile = join(directory, "empty.env")
+  writeClientConfig(config)
+  writeFileSync(envFile, "")
+  const values = Object.entries(env).filter(([name]) => !/^(?:DOCKER|COMPOSE)_/.test(name))
+  const result = spawnSync("docker", ["compose", "--env-file", envFile, ...args], {
+    cwd: directory,
     encoding: "utf8",
-    env: clean,
+    env: {
+      ...Object.fromEntries(values),
+      PATH: process.env.PATH,
+      HOME: directory,
+      DOCKER_CONFIG: config,
+      DOCKER_HOST: "unix:///nonexistent/docker.sock",
+    },
     maxBuffer: 32 * 1024 * 1024,
   })
   if (result.status !== 0) {
@@ -92,26 +113,35 @@ const runConfig = (
   return JSON.parse(result.stdout) as RenderedCompose
 }
 
-// Renders a copy that is alone in its directory, so the file cannot take anything from another one.
-const renderProduction = (
-  source: string,
-  overrides: Record<string, unknown>,
-  env: Record<string, string>,
-  options: readonly string[] = []
-): RenderedCompose => {
+const inDirectory = <T,>(run: (directory: string) => T): T => {
   const directory = mkdtempSync(join(tmpdir(), "portfolio-compose-"))
   try {
-    const files = [join(directory, "compose.yml")]
-    writeFileSync(join(directory, "compose.yml"), source)
-    if (Object.keys(overrides).length > 0) {
-      files.push(join(directory, "override.yml"))
-      writeFileSync(join(directory, "override.yml"), JSON.stringify(overrides))
-    }
-    return runConfig(files, env, options)
+    return run(directory)
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
 }
+
+// Renders a copy that is alone in its directory, so the file cannot take anything from another one.
+const renderProduction = (
+  sourceIn: (directory: string) => string,
+  overrides: Record<string, unknown>,
+  env: Record<string, string>,
+  options: readonly string[] = []
+): RenderedCompose =>
+  inDirectory((directory) => {
+    const files = ["-f", join(directory, "compose.yml")]
+    writeFileSync(join(directory, "compose.yml"), sourceIn(directory))
+    if (Object.keys(overrides).length > 0) {
+      files.push("-f", join(directory, "override.yml"))
+      writeFileSync(join(directory, "override.yml"), JSON.stringify(overrides))
+    }
+    const project = ["--project-name", "portfolio-compose-test", "--profile", "*", ...files]
+    return runConfig(directory, [...project, "config", "--format", "json", ...options], {
+      ...FIXTURE_ENV,
+      ...env,
+    })
+  })
 
 export const productionCompose = (
   overrides: Record<string, Partial<ComposeService>> = {},
@@ -119,7 +149,9 @@ export const productionCompose = (
   networks: Record<string, unknown> = {}
 ): RenderedCompose =>
   renderProduction(
-    productionSource(),
+    // The environment files of the host are never read: these do not exist.
+    (directory) =>
+      productionSource().replaceAll("- path: /etc/portfolio/", `- path: ${directory}/env/`),
     {
       ...(Object.keys(overrides).length > 0 ? { services: overrides } : {}),
       ...(Object.keys(networks).length > 0 ? { networks } : {}),
@@ -129,31 +161,14 @@ export const productionCompose = (
 
 // The same file before the interpolation, with the variables that each value comes from.
 export const productionReferences = (source: string = productionSource()): RenderedCompose =>
-  renderProduction(source, {}, {}, ["--no-interpolate", "--no-env-resolution"])
+  renderProduction(() => source, {}, {}, ["--no-interpolate", "--no-env-resolution"])
 
 export const productionSource = (): string => readFileSync(PRODUCTION_COMPOSE, "utf8")
 
 export const DEVELOPMENT_COMPOSE = join(ROOT, "infra/compose/compose.development.yml")
 
-export const developmentCompose = (): RenderedCompose => {
-  const clean = { ...process.env }
-  delete clean.DOCKER_HOST
-  const result = spawnSync(
-    "docker",
-    [
-      "compose",
-      "--project-name",
-      "portfolio-dev-compose-test",
-      "-f",
-      DEVELOPMENT_COMPOSE,
-      "config",
-      "--format",
-      "json",
-    ],
-    { encoding: "utf8", env: clean, maxBuffer: 32 * 1024 * 1024 }
-  )
-  if (result.status !== 0) {
-    throw new Error(`docker compose config failed:\n${result.stderr}\n${result.stdout}`)
-  }
-  return JSON.parse(result.stdout) as RenderedCompose
-}
+export const developmentCompose = (): RenderedCompose =>
+  inDirectory((directory) => {
+    const project = ["--project-name", "portfolio-dev-compose-test", "-f", DEVELOPMENT_COMPOSE]
+    return runConfig(directory, [...project, "config", "--format", "json"])
+  })

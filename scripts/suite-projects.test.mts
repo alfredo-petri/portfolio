@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { dirname, join, relative, resolve } from "node:path"
 import { describe, it } from "node:test"
 import * as ts from "typescript"
 
@@ -200,14 +200,42 @@ describe("test projects of the repository", () => {
     assert.equal(new Set(jobs.map(({ name }) => slug(name))).size, jobs.length)
   })
 
-  it("keeps compose and deploy in five parts and infra in two", () => {
+  it("keeps compose and deploy in five parts and infra in three", () => {
     const total = (name: string): number | undefined => {
       const division = PROJECTS.find((item) => item.name === name)?.division
       return division && division.kind !== "variants" ? division.total : undefined
     }
     assert.equal(total("compose"), 5)
     assert.equal(total("deploy"), 5)
-    assert.equal(total("infra"), 2)
+    assert.equal(total("infra"), 3)
+  })
+
+  it("proves the guarded start apart, and its boots with and without KVM", () => {
+    const folder = "infra/compose/test/integration"
+    const byFile = classify(readSources())
+    const guard = byFile.get("guard") ?? []
+    assert.equal(guard.length, 4)
+    assert.ok(guard.every((file) => file.startsWith(`${folder}/start-guard`)))
+    assert.ok(!(byFile.get("compose") ?? []).some((file) => file.includes("start-guard")))
+    assert.deepEqual(
+      units
+        .filter((unit) => unit.project === "guard")
+        .map((unit) => [unit.part, unit.files.length]),
+      [1, 2, 3, 4].map((part) => [`${part}/4`, 1])
+    )
+    // No runner can leave the emulation without a proof, whatever it finds.
+    const machine = PROJECTS.find(({ name }) => name === "machine")
+    assert.ok(machine)
+    assert.deepEqual(
+      units
+        .filter((unit) => unit.project === "machine")
+        .map((unit) => [unit.part, unit.files, childEnv(machine, unit, {}).PORTFOLIO_MACHINE]),
+      ["automatic", "emulation"].map((mode) => [
+        mode,
+        [`${folder}/start-guard-boot.integration.test.mts`],
+        mode,
+      ])
+    )
   })
 
   it("measures only files that exist", () => {
@@ -346,6 +374,25 @@ describe("test projects of the repository", () => {
     )
   })
 
+  it("traces the stages only in the database tests and keeps the evidence last in every project", async () => {
+    const { default: config } = await import("../vitest.config.mts")
+    const setups = config.test.projects.flatMap(({ test: { name, setupFiles } }) =>
+      setupFiles === undefined
+        ? []
+        : [[name, setupFiles.map((file) => relative(ROOT, resolve(ROOT, file)))] as const]
+    )
+    const evidence = "scripts/suite-vitest-evidence-setup.mts"
+    assert.deepEqual(Object.fromEntries(setups), {
+      functional: ["scripts/suite-functional-setup.mts", evidence],
+      process: [evidence],
+      db: ["packages/operations/src/testing/stage-trace.ts", evidence],
+      runbook: [evidence],
+    })
+    for (const file of setups.flatMap(([, files]) => files)) {
+      assert.ok(existsSync(join(ROOT, file)), file)
+    }
+  })
+
   it("reserves the runbook sweep as declared slices only while its file exists", () => {
     assert.equal(
       projectsFor([]).some(({ name }) => name === "runbook"),
@@ -359,16 +406,27 @@ describe("test projects of the repository", () => {
       PROJECTS.some(({ name }) => name === "runbook"),
       existsSync(join(ROOT, RUNBOOK_FILE))
     )
-    assert.equal(RUNBOOK_PARTS, 3)
+    assert.equal(RUNBOOK_PARTS, 12)
+    assert.deepEqual(
+      runbookProject.exclusive?.map(({ parts }) => parts),
+      [["1/12"]]
+    )
+    // Only the sweep and the boots of a virtual machine by emulation need more than 20 minutes.
+    assert.equal(runbookProject.timeout, 75)
+    assert.deepEqual(
+      PROJECTS.filter(({ timeout }) => timeout > 20).map(({ name }) => name),
+      ["machine", "runbook"]
+    )
+    const indexes = Array.from({ length: RUNBOOK_PARTS }, (_, at) => at + 1)
     const slices = divide(runbookProject, [RUNBOOK_FILE], {})
     assert.deepEqual(
       slices.map(({ part, env }) => [part, env]),
-      [1, 2, 3].map((index) => [
-        `${index}/3`,
+      indexes.map((index) => [
+        `${index}/12`,
         {
           PORTFOLIO_RUNBOOK_MUTANTS: "all",
           PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: String(index),
-          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
+          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "12",
         },
       ])
     )
@@ -376,22 +434,28 @@ describe("test projects of the repository", () => {
       const environment = childEnv(runbookProject, slice)
       assert.equal(environment.PORTFOLIO_RUNBOOK_MUTANTS, "all")
       assert.equal(environment.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX, String(index + 1))
-      assert.equal(environment.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, "3")
+      assert.equal(environment.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, "12")
     }
     const fixture =
       "process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL"
     const planned = planJobs(new Map([[RUNBOOK_FILE, fixture]]), {}, [runbookProject])
     assert.deepEqual(
       planned.map(({ name, units: [unit] }) => [name, unit?.env]),
-      [1, 2, 3].map((index) => [
-        `runbook ${index}/3`,
+      indexes.map((index) => [
+        `runbook ${index}/12`,
         {
           PORTFOLIO_RUNBOOK_MUTANTS: "all",
           PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: String(index),
-          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
+          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "12",
         },
       ])
     )
+    // With two digits, no part takes the report of another one.
+    assert.deepEqual(
+      planned.map(({ name }) => slug(name)),
+      indexes.map((index) => `runbook-${index}-12`)
+    )
+    assert.ok(planned.every(({ timeout, units }) => timeout === 75 && units.length === 1))
     const source =
       "process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL"
     classify(new Map([[RUNBOOK_FILE, source]]), [runbookProject])

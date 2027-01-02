@@ -19,7 +19,7 @@ import { describe, it } from "node:test"
 import { goodParts, handOver } from "./measurement-fixture.mts"
 import { ADOPTION_GUARD_FILES, ADOPTION_REFERENCE, BOOTSTRAP_BASE_SHA } from "./suite-baseline.mts"
 import { compileInventory, type FileReport, type JobReport } from "./suite-report.mts"
-import { ROOT } from "./suite-projects.mts"
+import { ROOT, RUNBOOK_PARTS } from "./suite-projects.mts"
 
 const cleanGitEnvironment = (): NodeJS.ProcessEnv =>
   Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
@@ -1353,9 +1353,10 @@ require("node:module").syncBuiltinESMExports()
       const [report] = generateReports(root)
       assert.ok(report)
       const runbookUnits = report.units.filter(({ project }) => project === "runbook")
+      const parts = Array.from({ length: RUNBOOK_PARTS }, (_, at) => `${at + 1}/${RUNBOOK_PARTS}`)
       assert.deepEqual(
         runbookUnits.map(({ part }) => part),
-        ["1/3", "2/3", "3/3"]
+        parts
       )
       const traceTitle = "knows every function that each scenario runs"
       assert.deepEqual(
@@ -1369,11 +1370,7 @@ require("node:module").syncBuiltinESMExports()
             outcomes.find(({ title }) => title === traceTitle)?.status,
           ]
         }),
-        [
-          ["1/3", "passed", "passed"],
-          ["2/3", "passed", "skipped"],
-          ["3/3", "passed", "skipped"],
-        ]
+        parts.map((part, at) => [part, "passed", at === 0 ? "passed" : "skipped"])
       )
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -2324,9 +2321,10 @@ describe("CLI pre-push checkout protection", () => {
       }
       for (const args of [
         ["run", "--report", "runbook"],
-        ["job", "runbook 1/3"],
-        ["job", "runbook 2/3"],
-        ["job", "runbook 3/3"],
+        ...Array.from({ length: RUNBOOK_PARTS }, (_, at) => [
+          "job",
+          `runbook ${at + 1}/${RUNBOOK_PARTS}`,
+        ]),
       ]) {
         const result = spawnSync(process.execPath, ["scripts/suite-run.mts", ...args], {
           cwd: root,

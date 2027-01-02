@@ -9,9 +9,11 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
+import { createServer, type AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -38,10 +40,14 @@ import { createLocalErasureDestination } from "./erasure-destination.ts"
 import { exportErasureBatch } from "./erasure-export.ts"
 import { createLocalBackup } from "./local-backup.ts"
 import { parseErasureEnvelope, type ErasureEntry } from "./formats.ts"
+import { listRejectedBatches } from "./rejected-batches.ts"
 import {
+  inspectRestorationBundle,
   restoreIsolatedDatabase,
   validateRestorationBundle,
+  type PersistedFinalExport,
   type RestorationBundleOptions,
+  type RestorationInspectionOptions,
   type RestorationSource,
   type RestorationTargetOptions,
   type RestorationAlert,
@@ -1871,7 +1877,7 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
           erasureSources: [{ kind: "erasures", destination: world.destination }],
         })
       )
-      expect(validated.batches.some((batch) => batch.source === "final")).toBe(true)
+      expect(validated.finalBatch?.source).toBe("final")
     } finally {
       await dropDatabase(adminUrl, name)
     }
@@ -1938,8 +1944,9 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
       erasureSources: [{ kind: "erasures", destination: unionDestination }],
     })
     const validated = await validateRestorationBundle(bundle)
-    const finalBatch = validated.batches.find((batch) => batch.source === "final")
-    expect(finalBatch).toBeDefined()
+    const finalBatch = validated.finalBatch
+    expect(finalBatch).not.toBeNull()
+    expect(finalBatch!.source).toBe("final")
     expect(finalBatch!.envelope.sequence).toBe("6")
     expect(finalBatch!.entries.map((entry) => entry.operationId).sort()).toEqual(
       [opA, opB, regressedEntry.operationId].sort()
@@ -2127,7 +2134,15 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
     })
     const restored = await restoreIntoNewDatabase(world, database, bundle(), { bootstrap: false })
     await dropDatabase(restored.adminUrl, restored.name)
-    expect(alerts).toEqual([])
+    expect(alerts).toEqual([
+      {
+        code: "erasure-batch-incomplete",
+        source: "erasures",
+        key: "20261224T095000000Z-residue",
+      },
+    ])
+    alerts.length = 0
+    rmSync(join(world.erasures, "20261224T095000000Z-residue"), { recursive: true })
 
     copyInto("20261224T095500000Z-envelope", "envelope.json")
     await expect(validateRestorationBundle(bundle())).rejects.toThrow()
@@ -2138,6 +2153,160 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
         key: "20261224T095500000Z-envelope",
       },
     ])
+  })
+
+  it("refuses a ciphertext-only batch newer than the last valid one and names it", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId)
+    const backup = await takeBackup(world, database.backupUrl)
+    world.clock.set("2026-12-24T10:05:00.000Z")
+    const valid = await world.destination.write(
+      await exportErasureBatch({
+        connectionString: database.backupUrl,
+        clock: world.clock,
+        ageRecipient: world.age.recipient,
+        signingPrivateKey: world.signing.privateKey,
+        keyRef: "host-ed25519:test-1",
+      })
+    )
+    const residue = (name: string): void => {
+      mkdirSync(join(world.erasures, name), { mode: 0o700 })
+      copyFileSync(
+        join(world.erasures, valid.key, "ciphertext.age"),
+        join(world.erasures, name, "ciphertext.age")
+      )
+    }
+    const alerts: RestorationAlert[] = []
+    const lossAt = new Date("2026-12-24T10:10:00.000Z")
+    const validate = (source: RestorationSource) => {
+      alerts.length = 0
+      return validateRestorationBundle({
+        ...buildBundle(world, database, backup, { source }),
+        alert: (alert) => alerts.push(alert),
+      })
+    }
+    const incomplete = (key: string) => ({
+      code: "erasure-batch-incomplete",
+      source: "erasures",
+      key,
+    })
+
+    residue("20261224T100459999Z-older")
+    const accepted = await validate({ kind: "total-loss", lossAt })
+    expect(accepted.coverage.totalLossException).toBe(false)
+    expect(alerts).toEqual([incomplete("20261224T100459999Z-older")])
+
+    for (const newer of ["20261224T100500000Z-same", "20261224T100700000Z-newer", "unknown-age"]) {
+      residue(newer)
+      await expect(validate({ kind: "total-loss", lossAt }), newer).rejects.toThrow(
+        `newer than the last valid one: ${newer}`
+      )
+      expect(alerts).toContainEqual(incomplete(newer))
+      rmSync(join(world.erasures, newer), { recursive: true })
+    }
+
+    // Only the audited total-loss exception of the owner accepts the interval it leaves uncovered.
+    residue("20261224T100700000Z-newer")
+    const audit: TotalLossAuditRecord[] = []
+    const excepted = await validate({
+      kind: "total-loss",
+      lossAt,
+      confirmation: totalLossConfirmation(audit),
+    })
+    expect(excepted.coverage.totalLossException).toBe(true)
+    expect(audit[0]!.exception).toContain("20261224T100700000Z-newer")
+    expect(audit[0]!.uncoveredFrom).toBe("2026-12-24T10:05:00.000Z")
+  })
+
+  it("covers a batch set aside only by its signed sequence, the final export or the owner after a total loss", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId)
+    const backup = await takeBackup(world, database.backupUrl)
+    world.clock.set("2026-12-24T10:05:00.000Z")
+    const valid = await world.destination.write(
+      await exportErasureBatch({
+        connectionString: database.backupUrl,
+        clock: world.clock,
+        ageRecipient: world.age.recipient,
+        signingPrivateKey: world.signing.privateKey,
+        keyRef: "host-ed25519:test-1",
+      })
+    )
+    const { signature, ...known } = JSON.parse(
+      readFileSync(join(world.erasures, valid.key, "envelope.json"), "utf8")
+    ) as { signature: string; sequence: string }
+    // Its name is older than the valid batch, and only its envelope says what it knew.
+    const key = "20260101T000000000Z-damaged"
+    const directory = join(world.root, "rejected", "erasures", key)
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    writeFileSync(join(directory, "ciphertext.age"), "partial")
+    const claims = { ...known, coverageAt: "2026-01-01T00:00:00.000Z" }
+    const signed = (sequence: string): string =>
+      JSON.stringify(signJson({ ...claims, sequence }, world.signing.privateKey))
+    const above = String(BigInt(known.sequence) + 1n)
+    const validate = (envelope: string | null, source?: RestorationSource) => {
+      rmSync(join(directory, "envelope.json"), { force: true })
+      if (envelope !== null) writeFileSync(join(directory, "envelope.json"), envelope)
+      const bundle = buildBundle(world, database, backup, {
+        ...(source ? { source } : { finalAt: "2026-12-24T10:11:00.000Z" }),
+      })
+      return validateRestorationBundle({
+        ...bundle,
+        rejectedBatches: listRejectedBatches(world.root, bundle.signingPublicKeys),
+      })
+    }
+    const loss = { kind: "total-loss" as const, lossAt: new Date("2026-12-24T10:10:00.000Z") }
+    const refusal = `covers one that was set aside: erasures/${key}`
+    const unproven = [null, "", "{", JSON.stringify({ ...claims, signature })]
+
+    expect((await validate(signed(known.sequence), loss)).coverage.totalLossException).toBe(false)
+    for (const envelope of [...unproven, signed(above)]) {
+      await expect(validate(envelope, loss), String(envelope)).rejects.toThrow(refusal)
+      const audit: TotalLossAuditRecord[] = []
+      const accepted = await validate(envelope, {
+        ...loss,
+        confirmation: totalLossConfirmation(audit),
+      })
+      expect(accepted.coverage.totalLossException).toBe(true)
+      expect(audit[0]!.exception).toContain(refusal)
+    }
+    // The original database answers for what nobody can read, but not for a sequence that it lost.
+    for (const envelope of unproven) {
+      expect((await validate(envelope)).coverage.totalLossException).toBe(false)
+    }
+    await expect(validate(signed(above))).rejects.toThrow(refusal)
+  })
+
+  it("refuses the same key with two envelopes in two sources, and accepts the same batch twice", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId)
+    const backup = await takeBackup(world, database.backupUrl)
+    const [key] = await world.destination.list!()
+    const local = createLocalErasureDestination(join(world.root, "local"))
+    const other = await writeCraftedBatch(world, local, [], "0", "2026-12-24T10:05:00.000Z")
+    const target = join(world.root, "local", key!)
+    const alerts: RestorationAlert[] = []
+    const validate = () =>
+      validateRestorationBundle({
+        ...buildBundle(world, database, backup, {
+          source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:10:00.000Z") },
+          erasureSources: [
+            { kind: "erasures", destination: world.destination },
+            { kind: "local", destination: local },
+          ],
+        }),
+        alert: (alert) => alerts.push(alert),
+      })
+    renameSync(join(world.root, "local", other.key), target)
+    await expect(validate()).rejects.toThrow(`erasure batch ${key} has two signed versions`)
+    expect(alerts).toContainEqual({ code: "erasure-batch-rejected", source: "local", key })
+    for (const file of ["envelope.json", "ciphertext.age"]) {
+      copyFileSync(join(world.erasures, key!, file), join(target, file))
+    }
+    expect((await validate()).batches.map(({ source }) => source)).toEqual(["erasures", "local"])
   })
 
   it("alerts and blocks the whole union when one batch is rejected despite another valid batch", async () => {
@@ -2719,6 +2888,277 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
   })
 })
 
+describe("effects of a restoration belong to its execution (Spec 004, 8.1/8.2, T31/T41)", () => {
+  const database = setupTestDatabase()
+
+  // An original database that is still there, and everything that somebody asks of it.
+  const observed = async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId, { status: "succeeded" })
+    const backup = await takeBackup(world, database.backupUrl)
+    world.clock.set("2026-12-24T10:11:00.000Z")
+    const batch = await exportErasureBatch({
+      connectionString: database.backupUrl,
+      clock: world.clock,
+      ageRecipient: world.age.recipient,
+      signingPrivateKey: world.signing.privateKey,
+      keyRef: "host-ed25519:test-1",
+    })
+    const events: string[] = []
+    const note = <T>(name: string, value: T): T => {
+      events.push(name)
+      return value
+    }
+    const source: Extract<RestorationSource, { kind: "available" }> = {
+      kind: "available",
+      stoppedAt: new Date("2026-12-24T10:10:00.000Z"),
+      exportFinal: async () => note("export", batch),
+      recomposeFinal: async () => note("recompose", batch),
+      auditRecomposition: () => note("audit recomposition", undefined),
+      destination: {
+        ...world.destination,
+        write: (one) => note("write", world.destination.write(one)),
+        read: (key) => note("read back", world.destination.read(key)),
+      },
+    }
+    const bundle: RestorationBundleOptions = {
+      ...buildBundle(world, database, backup, { source }),
+      preserveCurrentState: async () => note("preserve", undefined),
+    }
+    return { world, bundle, source, batch, events, backup }
+  }
+  const target = (world: World, connectionString: string, events: string[]) => ({
+    connectionString,
+    expectedMigrationsHash: "0".repeat(32),
+    migrate: async () => void events.push("migrate"),
+    bootstrapOwner: async () => void events.push("bootstrap"),
+    pgRestoreBinary: world.tools.pgRestore,
+    tempRoot: join(world.root, "tmp-effects"),
+  })
+  const incident = { confirmed: true, evidence: "GitHub OAuth grant revoked (204)" }
+  // A database that nobody may ask anything.
+  const listening = async () => {
+    let connections = 0
+    const server = createServer((socket) => {
+      connections += 1
+      socket.destroy()
+    })
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+    const { port } = server.address() as AddressInfo
+    return {
+      url: `postgres://nobody@127.0.0.1:${port}/none`,
+      connections: () => connections,
+      close: () => new Promise((resolve) => server.close(resolve)),
+    }
+  }
+
+  it("still exports, writes and reads back the final batch when it runs for real", async () => {
+    const { bundle, events, batch } = await observed()
+    const validated = await validateRestorationBundle(bundle)
+    expect(events).toEqual(["preserve", "export", "write", "read back"])
+    expect(validated.finalBatch!.envelope).toEqual(batch.envelope)
+  })
+
+  it("reads a final batch that is already persisted, and asks nothing of anybody", async () => {
+    const { world, bundle, source, batch, events } = await observed()
+    const { key } = await world.destination.write(batch)
+    const { source: _source, preserveCurrentState: _preserve, ...rest } = bundle
+    const before = await world.destination.list!()
+    const reads: string[] = []
+    const inspect = (change: Partial<PersistedFinalExport> = {}) =>
+      inspectRestorationBundle({
+        ...rest,
+        erasureSources: [
+          {
+            kind: "erasures",
+            destination: {
+              ...source.destination,
+              read: (one) => {
+                reads.push(one)
+                return world.destination.read(one)
+              },
+            },
+          },
+        ],
+        source: { kind: "persisted", stoppedAt: source.stoppedAt, key, ...change },
+      })
+    const inspected = await inspect()
+    expect(inspected.finalBatch).toMatchObject({ source: "final", key, envelope: batch.envelope })
+    expect(inspected.coverage.totalLossException).toBe(false)
+    expect(reads).toContain(key)
+    // The same as the execution finds, once the batch is where it belongs.
+    const executed = await validateRestorationBundle({
+      ...bundle,
+      source: { ...source, destination: { ...source.destination, write: async () => ({ key }) } },
+    })
+    expect(inspected.erasures).toEqual(executed.erasures)
+    expect(inspected.coverage).toEqual(executed.coverage)
+    events.length = 0
+
+    // Every refusal of the final export stays, and none of them leaves anything behind.
+    await expect(inspect({ key: "20261224T101100000Z-unknown" })).rejects.toThrow(
+      "final erasure export from the original database failed"
+    )
+    await expect(inspect({ stoppedAt: new Date("2026-12-24T10:12:00.000Z") })).rejects.toThrow(
+      "final erasure export coverage precedes the write stop"
+    )
+    // Another batch under the same key, between the union and the export, is not the same evidence.
+    const other = await makeCraftedBatch(world, [], "0", "2026-12-24T10:13:00.000Z")
+    let times = 0
+    const { erasureSources: _sources, ...unchanged } = rest
+    await expect(
+      inspectRestorationBundle({
+        ...unchanged,
+        erasureSources: [
+          {
+            kind: "erasures",
+            destination: {
+              ...world.destination,
+              read: async (one) =>
+                one === key && (times += 1) > 1 ? other : world.destination.read(one),
+            },
+          },
+        ],
+        source: { kind: "persisted", stoppedAt: source.stoppedAt, key },
+      })
+    ).rejects.toThrow("persisted final erasure batch differs from the one of the union")
+    const ahead = await writeCraftedBatch(
+      world,
+      world.destination,
+      [
+        {
+          ...{ organizationId: randomUUID(), operationId: randomUUID(), messageId: randomUUID() },
+          ...{ occurredAt: "2026-12-24T09:00:00.000Z", state: "done", stateVersion: 2 },
+          ...{ reason: null, sequence: "999999" },
+        },
+      ],
+      "999999",
+      "2026-12-24T10:05:00.000Z"
+    )
+    await expect(inspect()).rejects.toThrow("final erasure export sequence regressed")
+    rmSync(join(world.erasures, ahead.key), { recursive: true })
+    expect(await world.destination.list!()).toEqual(before)
+    expect(events).toEqual([])
+  })
+
+  it("does not simulate with a source that has effects", async () => {
+    const { bundle, events, world } = await observed()
+    const before = await world.destination.list!()
+    const simulated = { ...bundle, performEffects: false } as RestorationBundleOptions
+    await expect(validateRestorationBundle(simulated)).rejects.toThrow(
+      "restoration effects cannot be left out of its execution"
+    )
+    await expect(
+      inspectRestorationBundle(bundle as unknown as RestorationInspectionOptions)
+    ).rejects.toThrow("restoration inspection needs a final export that is already persisted")
+    expect(events).toEqual([])
+    expect(await world.destination.list!()).toEqual(before)
+  })
+
+  // Without the batches, only the audited exception of the owner accepts the loss.
+  const uncoveredLoss = (
+    world: World,
+    backup: Awaited<ReturnType<typeof takeBackup>>,
+    confirmation: TotalLossConfirmation
+  ) => ({
+    ...buildBundle(world, database, backup, {
+      erasureSources: [
+        {
+          kind: "erasures",
+          destination: createLocalErasureDestination(join(world.root, "no-batches")),
+        },
+      ],
+    }),
+    source: {
+      kind: "total-loss" as const,
+      lossAt: new Date("2026-12-24T10:10:00.000Z"),
+      confirmation,
+    },
+  })
+  // Refused with nothing done and nobody asked, but without the dump that a dead restoration left.
+  const refusesToRun = async (
+    { world, events }: Awaited<ReturnType<typeof observed>>,
+    bundle: object,
+    reason: string
+  ): Promise<void> => {
+    const nobody = await listening()
+    const planted = join(world.root, "tmp-effects", "portfolio-restore-planted")
+    mkdirSync(planted, { recursive: true, mode: 0o700 })
+    writeFileSync(join(planted, "database.dump"), "PGDMP PLAINTEXT PII", { mode: 0o600 })
+    const before = await world.destination.list!()
+    try {
+      await expect(
+        restoreIsolatedDatabase({
+          bundle: bundle as RestorationBundleOptions,
+          incident,
+          target: target(world, nobody.url, events),
+        })
+      ).rejects.toThrow(reason)
+      expect([events, nobody.connections()]).toEqual([[], 0])
+      expect(await world.destination.list!()).toEqual(before)
+      expect(readdirSync(join(world.root, "tmp-effects"))).toEqual([])
+    } finally {
+      await nobody.close()
+    }
+  }
+
+  it("does not run without its effects", async () => {
+    const all = await observed()
+    const { world, bundle, events, backup } = all
+    const audit: TotalLossAuditRecord[] = []
+    const uncovered = uncoveredLoss(world, backup, totalLossConfirmation(audit))
+    const reason = "restoration effects cannot be left out of its execution"
+    for (const one of [uncovered, bundle]) {
+      await refusesToRun(all, { ...one, performEffects: false }, reason)
+    }
+    expect(audit).toEqual([])
+    // When nobody can write the audit it does not get to the database either.
+    const failing = {
+      ...totalLossConfirmation(audit),
+      audit: () => Promise.reject(new Error("the audit was not written")),
+    }
+    await refusesToRun(all, uncoveredLoss(world, backup, failing), "the audit was not written")
+    // The same exception, with its audit, does.
+    const nobody = await listening()
+    try {
+      await expect(
+        restoreIsolatedDatabase({
+          bundle: uncovered,
+          incident,
+          target: target(world, nobody.url, events),
+        })
+      ).rejects.toThrow()
+      expect(audit).toHaveLength(1)
+      expect(nobody.connections()).toBeGreaterThan(0)
+      expect(events).toEqual([])
+    } finally {
+      await nobody.close()
+    }
+  })
+
+  it("does not run with an export that is only read", async () => {
+    const all = await observed()
+    const { key } = await all.world.destination.write(all.batch)
+    const source: PersistedFinalExport = { kind: "persisted", key, stoppedAt: all.source.stoppedAt }
+    await refusesToRun(
+      all,
+      { ...all.bundle, source },
+      "restoration source must be the accessible original database or its total loss"
+    )
+  })
+
+  it("shows the exception of a total loss, and leaves its audit to the execution", async () => {
+    const { world, backup } = await observed()
+    const audit: TotalLossAuditRecord[] = []
+    const uncovered = uncoveredLoss(world, backup, totalLossConfirmation(audit))
+    const { totalLossAudit, coverage } = await inspectRestorationBundle(uncovered)
+    expect(totalLossAudit).toMatchObject({ kind: "total-loss", owner: "Synthetic Owner" })
+    expect(coverage.totalLossException).toBe(true)
+    expect(audit).toEqual([])
+  })
+})
+
 describe("legacy 0.4.2 backup restoration (Spec 004, 8.1/8.2, T31)", () => {
   const database = setupTestDatabase()
 
@@ -3278,6 +3718,15 @@ sleep 30
               window: { from: "2026-12-23T00:00:00.000Z", to: "2026-12-24T09:00:00.000Z" },
             },
           },
+          incident: { confirmed: true, evidence: "GitHub OAuth grant revoked (204)" },
+          target,
+        })
+      ).rejects.toThrow(/already running|operation lock/)
+      expect(existsSync(activeDumpPath)).toBe(true)
+      // Nor by one that is refused for what it asks.
+      await expect(
+        restoreIsolatedDatabase({
+          bundle: { ...bundle, performEffects: false } as RestorationBundleOptions,
           incident: { confirmed: true, evidence: "GitHub OAuth grant revoked (204)" },
           target,
         })

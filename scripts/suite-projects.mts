@@ -19,6 +19,7 @@ export type OutcomeStatus = "passed" | "failed" | "skipped" | "todo"
 // temporary paths, CI tokens and shard index/total pairs are deliberately absent.
 export const CONTEXT_ENVIRONMENT_KEYS = [
   "ASTRO_TELEMETRY_DISABLED",
+  "PORTFOLIO_MACHINE",
   "PORTFOLIO_NGINX_IMAGE",
   "PORTFOLIO_RUNBOOK_MUTANTS",
 ] as const
@@ -128,13 +129,15 @@ export type Project = {
 
 const UNIT = ["{apps,packages}/**/*.test.{ts,tsx}"]
 const DATABASE = ["{apps,packages}/**/*.int.test.ts"]
+const START_GUARD = "infra/compose/test/integration/start-guard*.integration.test.mts"
+const START_GUARD_BOOT = "infra/compose/test/integration/start-guard-boot.integration.test.mts"
 
 // The mutation sweep of the restoration runbook (#36) divides itself with two variables. The
 // project is reserved and only exists once its file is in the tree: no empty project is declared.
 export const POSTGRES_IMAGE =
   "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
 export const RUNBOOK_FILE = "packages/operations/src/runbook.int.test.ts"
-export const RUNBOOK_PARTS = 3
+export const RUNBOOK_PARTS = 12
 export const runbookProject: Project = {
   name: "runbook",
   runner: "vitest",
@@ -153,13 +156,14 @@ export const runbookProject: Project = {
       file: RUNBOOK_FILE,
       groups: ["mistakes in the restoration runbook (Spec 004, 8.2)"],
       title: "knows every function that each scenario runs",
-      parts: ["1/3"],
+      parts: [`1/${RUNBOOK_PARTS}`],
       reason:
         "The function-reach trace runs once, in part 1; the other parts report it as skipped by design",
     },
   ],
   needs: { install: true },
-  timeout: 12,
+  // Provisional: an estimate until the CI measures these parts, and again when the runbook changes.
+  timeout: 75,
 }
 
 const usesDom = (source: string): boolean =>
@@ -203,7 +207,8 @@ const METADATA_PROJECTS: readonly Project[] = [
     division: { kind: "shards", total: 1 },
     job: "fast",
     needs: { install: true },
-    timeout: 10,
+    // The preparation of the restoration runbook alone took from 1.5 to more than 5 minutes.
+    timeout: 15,
   },
   {
     name: "tooling",
@@ -220,7 +225,7 @@ const METADATA_PROJECTS: readonly Project[] = [
     runner: "node",
     summary: "Compose, systemd, firewall, Nginx and slot rules, with fakes and models",
     include: ["infra/*/test/unit/*.test.mts"],
-    division: { kind: "shards", total: 2 },
+    division: { kind: "shards", total: 3 },
     concurrency: 1,
     needs: { install: true },
     timeout: 10,
@@ -263,10 +268,42 @@ const METADATA_PROJECTS: readonly Project[] = [
     runner: "node",
     summary: "Compose stacks, telemetry, firewall and units under systemd in containers",
     include: ["infra/compose/test/integration/*.test.mts"],
+    exclude: [START_GUARD],
     division: { kind: "shards", total: 5 },
     concurrency: 1,
     needs: { docker: true, postgresImage: true },
     timeout: 20,
+  },
+  {
+    name: "guard",
+    runner: "node",
+    summary:
+      "Crashes, signals, times and recovery of a guarded start, with real systemd and Docker",
+    include: [START_GUARD],
+    exclude: [START_GUARD_BOOT],
+    // One file in each part: they wait for real limits, and none shares its machine.
+    division: { kind: "shards", total: 4 },
+    concurrency: 1,
+    needs: { docker: true, postgresImage: true },
+    timeout: 20,
+  },
+  {
+    name: "machine",
+    runner: "node",
+    summary: "Guarded start across two boots of a virtual machine, with KVM and by emulation",
+    include: [START_GUARD_BOOT],
+    // The first one also runs by emulation where there is no KVM. The second one always does, so that the
+    // way out of a runner without KVM is known to work, and how long it takes.
+    division: {
+      kind: "variants",
+      variants: {
+        automatic: { PORTFOLIO_MACHINE: "automatic" },
+        emulation: { PORTFOLIO_MACHINE: "emulation" },
+      },
+    },
+    concurrency: 1,
+    needs: { docker: true },
+    timeout: 45,
   },
   {
     name: "deploy",

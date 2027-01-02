@@ -65,7 +65,7 @@ export default {
           root: ROOT,
           environment: "node",
           include: filesOf("db"),
-          setupFiles: [evidenceSetup],
+          setupFiles: ["./packages/operations/src/testing/stage-trace.ts", evidenceSetup],
           globalSetup: ["./packages/db/src/testing/global-setup.ts"],
           testTimeout: 30_000,
           hookTimeout: 60_000,

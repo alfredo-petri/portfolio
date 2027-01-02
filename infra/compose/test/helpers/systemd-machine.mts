@@ -23,9 +23,11 @@ export class SystemdMachine {
   readonly directory: string
   // Files to copy into the machine, from its root.
   readonly tree: string
-  private readonly image: string
-  private readonly stage: string
-  private readonly options: readonly string[]
+  protected readonly image: string
+  protected readonly stage: string
+  protected readonly options: readonly string[]
+  // Of one script, in milliseconds.
+  protected limit = 300_000
 
   constructor(purpose: string, stage: string, options: readonly string[]) {
     this.name = uniqueName(purpose)
@@ -36,10 +38,19 @@ export class SystemdMachine {
     this.options = options
   }
 
-  async start(): Promise<void> {
+  protected build(): void {
     docker(["build", "--quiet", "--target", this.stage, "--tag", this.image, SYSTEMD_FIXTURE], {
       timeout: 600_000,
     })
+  }
+
+  // The command of the container that takes a script on its standard input.
+  protected shell(): readonly string[] {
+    return ["sh", "-eu"]
+  }
+
+  async start(): Promise<void> {
+    this.build()
     docker([
       ...["run", "--detach", "--name", this.name, "--network", "none", "--cgroupns", "private"],
       ...this.options,
@@ -66,9 +77,14 @@ export class SystemdMachine {
   ): { status: number | null; stdout: string; stderr: string } {
     const result = spawnSync(
       "docker",
-      ["--context", dockerContext(), "exec", "--interactive", this.name, "sh", "-eu"],
-      { encoding: "utf8", env: cleanEnv(), input: script, timeout: 300_000 }
+      ["--context", dockerContext(), "exec", "--interactive", this.name, ...this.shell()],
+      {
+        ...{ encoding: "utf8", env: cleanEnv(), input: script, timeout: this.limit },
+        maxBuffer: 64 * 1024 * 1024,
+      }
     )
+    // Without a status, something here ended the command, and its answer may be only a part.
+    if (result.error) throw result.error
     if (!allowFailure && result.status !== 0) {
       const journal = this.run("journalctl --no-pager --lines 40", true).stdout
       throw new Error(`${script}\n${result.stdout}\n${result.stderr}\n${journal}`)

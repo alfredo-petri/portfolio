@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import {
   inspectOriginIsolation,
   isHardwareBacked,
+  isVolumeMount,
   parseMountInfo,
   relateLocations,
   removeTreeWithinMount,
@@ -107,6 +108,36 @@ describe("data locations behind mounts", () => {
     expect(isHardwareBacked("9:9", sys)).toBe(false)
   })
 
+  it("tells a volume in use from the view that host services have of the disk", () => {
+    const table = (...lines: string[]) =>
+      parseMountInfo(
+        lines
+          .map((line, index) => {
+            const [device, root, mountPoint, type] = line.split(" ")
+            return `${index + 1} 0 ${device} ${root} ${mountPoint} rw - ${type} source rw`
+          })
+          .join("\n")
+      )
+    const inUse = (host: string, ...lines: string[]): boolean => {
+      const mounts = table(...lines)
+      return isVolumeMount(mounts.at(-1)!, mounts, table(host)[0]!)
+    }
+    const host = "8:1 / / ext4"
+    // Services of the host: the plain namespace, a private one, a second disk and a snap.
+    expect(inUse(host, host)).toBe(false)
+    expect(inUse(host, host, "8:1 /var /var ext4")).toBe(false)
+    expect(inUse(host, host, "8:17 / /srv ext4")).toBe(false)
+    expect(inUse(host, "7:1 / / squashfs", "8:1 / /var/lib/snapd/hostfs ext4")).toBe(false)
+    expect(inUse("0:30 /@ / btrfs", "0:30 /@ / btrfs", "0:30 /@/var /var btrfs")).toBe(false)
+    // Containers, whatever their root filesystem, and a bind to another path.
+    const volume = "8:1 /docker/volumes/origin/_data /var/lib/postgresql ext4"
+    expect(inUse(host, "0:50 / / overlay", volume)).toBe(true)
+    expect(inUse(host, "8:1 /docker/vfs/dir/a / ext4", volume)).toBe(true)
+    expect(inUse(host, host, volume)).toBe(true)
+    expect(inUse(host, "0:50 / / overlay", "8:17 / /var/lib/postgresql ext4")).toBe(true)
+    expect(inUse(host, "0:50 / / overlay", "8:1 /var /var ext4")).toBe(true)
+  })
+
   it("resolves links whose destination no longer exists", () => {
     const root = makeRoot()
     symlinkSync(join(root, "gone"), join(root, "first"))
@@ -137,7 +168,9 @@ describe("origin inspection", () => {
     const target = join(root, "origin")
     mkdirSync(target)
     writeFileSync(join(target, "data"), "kept")
-    expect(() => removeTreeWithinMount(target, { dev: "1", ino: "1" })).toThrow()
+    expect(() =>
+      removeTreeWithinMount(target, { dev: "1", ino: "1", birthtime: null, fingerprint: "" })
+    ).toThrow()
     expect(
       inspectOriginIsolation({ targetPath: target, stateDirectory: join(root, "state") })
     ).toBe("isolated")

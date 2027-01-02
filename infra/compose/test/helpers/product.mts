@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -14,11 +15,14 @@ import { delimiter, join, resolve } from "node:path"
 import type { TestContext } from "node:test"
 
 import { runProcess } from "./alerting.mts"
+import { PRODUCT_SERVICES } from "../../../systemd/validate.mts"
 import { FIXTURE_ENV, PRODUCTION_COMPOSE, type RenderedCompose } from "./compose.mts"
 
 const COMPOSE = resolve(import.meta.dirname, "../..")
 const UNIT = readFileSync(resolve(COMPOSE, "../systemd/portfolio.service"), "utf8")
 export const MARKED = `ghcr.io/alfredo-petri/portfolio-web@sha256:${"b".repeat(64)}`
+// The identifier of a container that is not of the product.
+export const FOREIGN = "0f".repeat(32)
 export const SECRET = 'SENTINEL_$x${y}$$z "quoted"'
 
 const realDocker = (process.env.PATH ?? "")
@@ -29,6 +33,8 @@ const realDocker = (process.env.PATH ?? "")
 export type Host = {
   root: string
   etc: string
+  // The folder of the record of start-guard.py.
+  state: string
   compose: string
   environment: Record<string, string>
 }
@@ -39,13 +45,18 @@ export const install = (t: TestContext): Host => {
   const etc = join(root, "etc")
   const project = join(root, "opt")
   const compose = join(project, "infra/compose/compose.production.yml")
+  const state = join(root, "state")
   mkdirSync(etc)
+  mkdirSync(state, { mode: 0o700 })
   mkdirSync(join(root, "bin"))
   mkdirSync(join(project, "infra/compose"), { recursive: true })
-  for (const name of ["release-images.sh", "postgres-volume.sh"]) {
+  for (const name of [
+    ...["release-images.sh", "start-guard.py", "frozen-config.py", "postgres-volume.sh"],
+  ]) {
     const text = readFileSync(join(COMPOSE, name), "utf8")
       .replaceAll("/etc/portfolio", etc)
       .replaceAll("/opt/portfolio", project)
+      .replaceAll("/var/lib/portfolio/start-guard", state)
     writeFileSync(join(project, "infra/compose", name), text)
   }
   writeFileSync(
@@ -53,7 +64,7 @@ export const install = (t: TestContext): Host => {
     readFileSync(PRODUCTION_COMPOSE, "utf8").replaceAll("/etc/portfolio/", `${etc}/`)
   )
   writeFileSync(join(etc, "api.env"), `TOKEN='${SECRET}'\n`)
-  return { root, etc, compose, environment: { ...FIXTURE_ENV } }
+  return { root, etc, state, compose, environment: { ...FIXTURE_ENV } }
 }
 
 const envText = (values: Record<string, string>) =>
@@ -70,6 +81,7 @@ type Engine = {
   foreign?: "before" | "after"
 }
 
+// Every call is a host without a start that waits for a reconciliation.
 export const start = async (
   host: Host,
   key: "start" | "reload",
@@ -80,8 +92,9 @@ export const start = async (
     foreign,
   }: Engine = {}
 ) => {
-  const { root, etc } = host
-  const listed = `[ ! -e ${root}/stopped ] && echo 'id-foreign|intruder|//'`
+  const { root, etc, state } = host
+  for (const name of readdirSync(state)) rmSync(join(state, name))
+  const listed = `[ ! -e ${root}/stopped ] && echo '${FOREIGN} other'`
   const intruder = {
     none: ":",
     before: listed,
@@ -119,10 +132,12 @@ case " $* " in
     [ "\${!#}" = "${MARKED}" ] && printf 'label:"io.portfolio.content":"test"\\n'
     echo end
     ;;
+  *" context inspect "*) echo unix:///run/docker.sock ;;
+  *" --filter label=com.docker.compose.project=portfolio "*) printf '%s\\n' ${PRODUCT_SERVICES.join(" ")} ;;
   *" volume ls "*) printf '%s\\n' ${volumes.join(" ")} ;;
-  *" stop id-foreign "*) : > ${root}/stopped ;;
+  *" stop ${FOREIGN} "*) : > ${root}/stopped ;;
   *" ps "*)
-    [ -e ${root}/running ] && echo 'id|portfolio-postgres-1|portfolio/postgres/False'
+    [ -e ${root}/running ] && echo '${"a1".repeat(32)} product'
     ${intruder}
     ;;
 esac
